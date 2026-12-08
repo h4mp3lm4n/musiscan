@@ -1,66 +1,66 @@
 import type { VerovioToolkit } from 'verovio/esm';
 
-const SMT_GGUF_URL =
-  'https://huggingface.co/cstr/smt-fp-grandstaff-GGUF/resolve/main/smt-fp-grandstaff-q8_0.gguf';
-
-interface CrispWrapper {
-  recognize(
-    source: Blob | ImageData | HTMLImageElement | string,
-    options?: { maxWidth?: number; maxHeight?: number }
-  ): Promise<{ text: string; confidence: number }>;
-  dispose(): void;
-}
-
-interface CrispWrapperStatic {
-  create(opts: {
-    modelUrl: string;
-    modelPath?: string;
-    nThreads?: number;
-    maxTokens?: number;
-    onProgress?: (p: number) => void;
-  }): Promise<CrispWrapper>;
-}
-
-declare global {
-  interface Window {
-    CRISPEMBED_MODULE_OPTS?: Record<string, unknown>;
-    CrispEmbedOCRWrapper?: CrispWrapperStatic;
-  }
-}
-
-let scriptsLoaded = false;
-let ocrInstancePromise: Promise<CrispWrapper> | null = null;
+let omrWorker: Worker | null = null;
+let reqCounter = 0;
 let verovioToolkitPromise: Promise<VerovioToolkit> | null = null;
 
-function loadClassicScript(src: string): Promise<void> {
-  return new Promise((resolve, reject) => {
-    const existing = document.querySelector(`script[src="${src}"]`);
-    if (existing) {
-      resolve();
-      return;
-    }
-    const s = document.createElement('script');
-    s.src = src;
-    s.async = false;
-    s.onload = () => resolve();
-    s.onerror = () => reject(new Error(`Script konnte nicht geladen werden: ${src}`));
-    document.head.appendChild(s);
-  });
+function getOrCreateWorker(): Worker {
+  if (!omrWorker) {
+    omrWorker = new Worker('./wasm/omr-worker.js');
+  }
+  return omrWorker;
 }
 
-async function ensureCrispEmbedLoaded(): Promise<CrispWrapperStatic> {
-  if (!scriptsLoaded) {
-    window.CRISPEMBED_MODULE_OPTS = {
-      locateFile: (file: string) => `./wasm/${file}`,
+function resetWorker(): void {
+  if (omrWorker) {
+    try {
+      omrWorker.terminate();
+    } catch {
+      // ignore
+    }
+    omrWorker = null;
+  }
+}
+
+function runWorkerRecognize(
+  imageBlob: Blob,
+  onStatus?: (msg: string) => void
+): Promise<{ text: string; confidence: number }> {
+  return new Promise((resolve, reject) => {
+    const worker = getOrCreateWorker();
+    const id = ++reqCounter;
+
+    const cleanup = () => {
+      worker.removeEventListener('message', onMsg);
+      worker.removeEventListener('error', onErr);
     };
-    await loadClassicScript('./wasm/crispembed_ocr.js');
-    await loadClassicScript('./wasm/crispembed-ocr.js');
-    scriptsLoaded = true;
-  }
-  if (!window.CrispEmbedOCRWrapper) {
-    throw new Error('CrispEmbed WASM OMR-Engine konnte nicht initialisiert werden.');
-  }
-  return window.CrispEmbedOCRWrapper;
+
+    const onMsg = (ev: MessageEvent) => {
+      const data = ev.data || {};
+      if (data.id !== id) return;
+      if (data.type === 'status') {
+        onStatus?.(data.message);
+      } else if (data.type === 'result') {
+        cleanup();
+        resolve({ text: data.text || '', confidence: data.confidence ?? 0 });
+      } else if (data.type === 'error') {
+        cleanup();
+        // Reset worker so a retry always starts with a clean WASM state (no stuck assertions)
+        resetWorker();
+        reject(new Error(data.error || 'WASM-OMR fehlgeschlagen.'));
+      }
+    };
+
+    const onErr = (ev: ErrorEvent) => {
+      cleanup();
+      resetWorker();
+      reject(new Error(ev.message || 'WASM-Worker abgestürzt (wird beim nächsten Versuch neu gestartet).'));
+    };
+
+    worker.addEventListener('message', onMsg);
+    worker.addEventListener('error', onErr);
+    worker.postMessage({ id, type: 'recognize', imageBlob });
+  });
 }
 
 async function getVerovio(): Promise<VerovioToolkit> {
@@ -85,10 +85,8 @@ function normalizeBekernToKern(raw: string): string {
     .replace(/<t>/g, '\t')
     .replace(/<s>/g, ' ')
     .replace(/\r\n/g, '\n')
+    .replace(/[@·•]/g, '')
     .trim();
-
-  // Strip bekern-specific visual markers (e.g. @) if present
-  text = text.replace(/@/g, '');
 
   const lines = text
     .split('\n')
@@ -96,18 +94,17 @@ function normalizeBekernToKern(raw: string): string {
     .filter(Boolean);
 
   if (lines.length === 0) {
-    throw new Error('WASM-OMR hat keine Notensymbole erkannt.');
+    throw new Error('WASM-OMR hat keine Notensymbole auf diesem Bild erkannt.');
   }
 
-  // Ensure valid Humdrum **kern spine header & terminator
-  const firstCols = lines[0].split('\t').length;
-  const hasHeader = lines[0].startsWith('**kern') || lines[0].startsWith('**ekern');
+  const firstCols = Math.max(1, lines[0].split('\t').length);
+  const hasHeader = lines[0].startsWith('**kern') || lines[0].startsWith('**ekern') || lines[0].startsWith('**bekern');
   const normalizedLines: string[] = [];
 
   if (!hasHeader) {
     normalizedLines.push(Array(firstCols).fill('**kern').join('\t'));
   } else {
-    lines[0] = lines[0].replace(/\*\*ekern/g, '**kern');
+    lines[0] = lines[0].replace(/\*\*(be|e)?kern/g, '**kern');
   }
 
   for (const line of lines) {
@@ -166,7 +163,6 @@ export function mergeMusicXmlStrings(xmlList: string[], projectTitle: string): s
   const baseDoc = parser.parseFromString(valid[0], 'application/xml');
   const baseRoot = baseDoc.documentElement;
 
-  // Set title
   let work = baseRoot.querySelector('work');
   if (!work) {
     work = baseDoc.createElement('work');
@@ -230,45 +226,15 @@ export async function recognizeImageInBrowser(
   imageBlob: Blob,
   onStatus?: (msg: string) => void
 ): Promise<{ musicxml: string; midiBlob: Blob | null; confidence: number; rawKern: string }> {
-  if (!ocrInstancePromise) {
-    ocrInstancePromise = (async () => {
-      onStatus?.('Lade WASM OMR-Engine (CrispEmbed)…');
-      const Wrapper = await ensureCrispEmbedLoaded();
-      return Wrapper.create({
-        modelUrl: SMT_GGUF_URL,
-        maxTokens: 2048,
-        nThreads: 1,
-        onProgress: (p) => {
-          const pct = Math.round(p * 100);
-          onStatus?.(`Lade SMT++ Notenmodell (16 MB, wird lokal gecacht): ${pct}%`);
-        },
-      });
-    })().catch((err) => {
-      ocrInstancePromise = null;
-      throw err;
-    });
-  }
-
-  const ocr = await ocrInstancePromise;
-  onStatus?.('Erkenne Noten direkt im Browser (SMT++ WASM)…');
-  const { text, confidence } = await ocr.recognize(imageBlob, { maxWidth: 1600, maxHeight: 2200 });
-
+  const { text, confidence } = await runWorkerRecognize(imageBlob, onStatus);
   const kern = normalizeBekernToKern(text);
-  onStatus?.('Konvertiere Noten zu MusicXML & MIDI (Verovio WASM)…');
 
-  const tk = await getVerovio();
-  const ok = tk.loadData(kern);
-  if (!ok) {
-    throw new Error('Verovio konnte die erkannte Notation nicht in MusicXML umwandeln.');
-  }
-
-  // Convert **kern -> MEI -> MusicXML isn't direct in all Verovio builds; check renderToMIDI + MusicXML
-  // Verovio natively exports MEI and MIDI; we also check if MusicXML export is supported or convert MEI/kern cleanly.
-  const midiB64 = tk.renderToMIDI();
-  const midiBlob = midiB64 ? base64ToBlob(midiB64, 'audio/midi') : null;
-
-  // Build clean MusicXML from **kern directly (lightweight deterministic converter!)
+  onStatus?.('Erzeuge MusicXML & MIDI…');
   const musicxml = kernToMusicXml(kern);
+
+  // Non-fatal MIDI export via Verovio (never aborts recognition if Verovio rejects quirky tokens)
+  const midiBlob = await musicXmlToMidiInBrowser(musicxml);
+
   return { musicxml, midiBlob, confidence, rawKern: kern };
 }
 
@@ -277,11 +243,13 @@ export async function recognizeImageInBrowser(
  * renders recognized SMT++ scores cleanly 100% inside the browser.
  */
 function kernToMusicXml(kern: string): string {
-  const lines = kern.split('\n').map((l) => l.trim()).filter(Boolean);
+  const lines = kern
+    .split('\n')
+    .map((l) => l.trim())
+    .filter(Boolean);
   const headerIdx = lines.findIndex((l) => l.startsWith('**kern'));
-  const colCount = headerIdx >= 0 ? lines[headerIdx].split('\t').length : 1;
+  const colCount = headerIdx >= 0 ? Math.max(1, lines[headerIdx].split('\t').length) : 1;
 
-  // Map spines (usually 2 for piano grand staff: col 0 = bass, col 1 = treble)
   const staves: Array<{
     clef: { sign: string; line: number };
     fifths: number;
@@ -296,18 +264,19 @@ function kernToMusicXml(kern: string): string {
     measures: [[]],
   }));
 
-  const parseKernToken = (tok: string): { step: string; alter: number; octave: number; dur: number; isRest: boolean; dotted: boolean } | null => {
-    const clean = tok.replace(/[()[\]{}JLk~;_'"^`&]/g, '').trim();
+  const parseKernToken = (
+    tok: string
+  ): { step: string; alter: number; octave: number; dur: number; isRest: boolean } | null => {
+    const clean = tok.replace(/[()[\]{}JLk~;_'"^`&\\/:<>]/g, '').trim();
     if (!clean || clean === '.') return null;
     const durMatch = clean.match(/^(\d+)(\.?)/);
     const denom = durMatch ? parseInt(durMatch[1], 10) : 4;
     const dotted = Boolean(durMatch?.[2]);
-    // Divisions = 24 per quarter note
     const baseDur = Math.max(1, Math.round((4 / Math.max(1, denom)) * 24));
     const dur = dotted ? Math.round(baseDur * 1.5) : baseDur;
 
     if (clean.includes('r')) {
-      return { step: 'C', alter: 0, octave: 4, dur, isRest: true, dotted };
+      return { step: 'C', alter: 0, octave: 4, dur, isRest: true };
     }
 
     const pitchMatch = clean.match(/([A-Ga-g]+)([#-]*)/);
@@ -319,7 +288,7 @@ function kernToMusicXml(kern: string): string {
     const isLower = ch === ch.toLowerCase();
     const octave = isLower ? 3 + letters.length : 4 - letters.length;
     const alter = (acc.match(/#/g)?.length ?? 0) - (acc.match(/-/g)?.length ?? 0);
-    return { step, alter, octave: Math.max(1, Math.min(7, octave)), dur, isRest: false, dotted };
+    return { step, alter, octave: Math.max(1, Math.min(7, octave)), dur, isRest: false };
   };
 
   for (let i = Math.max(0, headerIdx + 1); i < lines.length; i++) {
@@ -380,7 +349,6 @@ function kernToMusicXml(kern: string): string {
     });
   }
 
-  // Order treble first if 2 staves (standard MusicXML piano order)
   const ordered = staves.length === 2 ? [staves[1], staves[0]] : staves;
 
   const partList = ordered
