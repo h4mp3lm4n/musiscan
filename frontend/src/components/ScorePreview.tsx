@@ -190,6 +190,15 @@ export const ScorePreview: React.FC<ScorePreviewProps> = ({
     bpmRef.current = bpm;
   }, [bpm]);
 
+  // Auto-switch displayMode if the active piece has only a scan (e.g. handwritten manuscript) or only MusicXML
+  useEffect(() => {
+    if (!musicXmlUrl && originalImageUrl) {
+      setDisplayMode('scan');
+    } else if (musicXmlUrl && !originalImageUrl) {
+      setDisplayMode('score');
+    }
+  }, [musicXmlUrl, originalImageUrl]);
+
   // Smart responsive auto-zoom on resize / mobile rotation
   useEffect(() => {
     if (zoomMode !== 'auto') return;
@@ -380,7 +389,12 @@ export const ScorePreview: React.FC<ScorePreviewProps> = ({
 
         osmdRef.current = osmd;
         await osmd.load(xmlText);
-        if (cancelled) return;
+        if (cancelled || !containerRef.current) return;
+        // Wait a frame if container has not been laid out yet to prevent OSMD width=0 errors
+        if (containerRef.current.clientWidth === 0) {
+          await new Promise((r) => requestAnimationFrame(r));
+        }
+        if (cancelled || !containerRef.current || containerRef.current.clientWidth === 0) return;
         osmd.zoom = zoom;
         osmd.render();
 

@@ -108,22 +108,29 @@ export const App: React.FC = () => {
 
   const loadInitial = useCallback(async () => {
     setErrorBanner(null);
-    try {
-      const [caps, list, tax] = await Promise.all([
-        api.getCapabilities(),
-        api.listProjects(),
-        api.getTaxonomy(),
-      ]);
-      setBackendConnected(true);
-      setCapabilities(caps);
-      setSelectedEngine(caps.recommended_engine);
-      setProjects(list);
-      setTaxonomy(tax);
-      setActiveProject(list[0] ?? null);
-      setSelectedPageId(list[0]?.pages[0]?.id ?? null);
-      return;
-    } catch {
-      // Standalone Browser/WASM + IndexedDB mode (GitHub Pages)
+    const configuredOrigin = getBackendOrigin();
+    const isLocalHost =
+      window.location.hostname === 'localhost' || window.location.hostname === '127.0.0.1';
+
+    // Only probe HTTP backend if explicitly configured or running on localhost (avoids 404 spam on GitHub Pages)
+    if (configuredOrigin || isLocalHost) {
+      try {
+        const [caps, list, tax] = await Promise.all([
+          api.getCapabilities(),
+          api.listProjects(),
+          api.getTaxonomy(),
+        ]);
+        setBackendConnected(true);
+        setCapabilities(caps);
+        setSelectedEngine(caps.recommended_engine);
+        setProjects(list);
+        setTaxonomy(tax);
+        setActiveProject(list[0] ?? null);
+        setSelectedPageId(list[0]?.pages[0]?.id ?? null);
+        return;
+      } catch {
+        // Fallback to standalone Browser/WASM + IndexedDB mode
+      }
     }
 
     setBackendConnected(false);
