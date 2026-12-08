@@ -2,7 +2,6 @@ import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import {
   Camera,
   Cpu,
-  Download,
   FileMusic,
   FolderPlus,
   ImagePlus,
@@ -18,13 +17,15 @@ import {
   AlertCircle,
   Clock,
   Smartphone,
-  Layers,
-  Eye,
   Upload,
   Search,
   Award,
   Globe,
   Settings,
+  Library,
+  ScanLine,
+  Headphones,
+  Edit3,
 } from 'lucide-react';
 import { api, getBackendOrigin, setBackendOrigin } from './api';
 import { localStore } from './browser/localStore';
@@ -40,12 +41,15 @@ import type {
   SystemCapabilities,
 } from './types';
 
+type AppTab = 'library' | 'scan' | 'practice';
+
 interface BeforeInstallPromptEvent extends Event {
   prompt: () => Promise<void>;
   userChoice: Promise<{ outcome: 'accepted' | 'dismissed' }>;
 }
 
 export const App: React.FC = () => {
+  const [activeTab, setActiveTab] = useState<AppTab>('library');
   const [backendConnected, setBackendConnected] = useState(false);
   const [capabilities, setCapabilities] = useState<SystemCapabilities | null>(null);
   const [taxonomy, setTaxonomy] = useState<LibraryTaxonomy>({
@@ -57,9 +61,8 @@ export const App: React.FC = () => {
   const [activeProject, setActiveProject] = useState<ProjectInfo | null>(null);
   const [selectedEngine, setSelectedEngine] = useState<EngineMode>('pro');
   const [selectedPageId, setSelectedPageId] = useState<string | null>(null);
-  const [previewMode, setPreviewMode] = useState<'merged' | 'page'>('merged');
 
-  // Resolved URLs for active project (works identically for backend HTTP URLs & IndexedDB blob URLs)
+  // Resolved URLs for active project
   const [pageImageUrls, setPageImageUrls] = useState<Record<string, string>>({});
   const [activeUrls, setActiveUrls] = useState<{
     mergedXml: string | null;
@@ -71,8 +74,9 @@ export const App: React.FC = () => {
   // Library filtering & grouping
   const [groupBy, setGroupBy] = useState<GroupByMode>('none');
   const [searchQuery, setSearchQuery] = useState('');
-
   const [newProjectName, setNewProjectName] = useState('');
+
+  // Modals & UI state
   const [showCamera, setShowCamera] = useState(false);
   const [showServerSettings, setShowServerSettings] = useState(false);
   const [backendUrlInput, setBackendUrlInput] = useState(getBackendOrigin());
@@ -93,21 +97,17 @@ export const App: React.FC = () => {
     return () => window.removeEventListener('beforeinstallprompt', handler);
   }, []);
 
-  const refreshTaxonomy = useCallback(
-    async (useRemote: boolean) => {
-      try {
-        const tax = useRemote ? await api.getTaxonomy() : await localStore.getTaxonomy();
-        setTaxonomy(tax);
-      } catch {
-        // ignore
-      }
-    },
-    []
-  );
+  const refreshTaxonomy = useCallback(async (useRemote: boolean) => {
+    try {
+      const tax = useRemote ? await api.getTaxonomy() : await localStore.getTaxonomy();
+      setTaxonomy(tax);
+    } catch {
+      // ignore
+    }
+  }, []);
 
   const loadInitial = useCallback(async () => {
     setErrorBanner(null);
-    // Try remote/local Python backend first if configured or same-origin /api responds
     try {
       const [caps, list, tax] = await Promise.all([
         api.getCapabilities(),
@@ -123,7 +123,7 @@ export const App: React.FC = () => {
       setSelectedPageId(list[0]?.pages[0]?.id ?? null);
       return;
     } catch {
-      // Seamless fallback: 100% standalone Browser/WASM + IndexedDB mode (GitHub Pages!)
+      // Standalone Browser/WASM + IndexedDB mode (GitHub Pages)
     }
 
     setBackendConnected(false);
@@ -141,7 +141,6 @@ export const App: React.FC = () => {
     void loadInitial();
   }, [loadInitial]);
 
-  // Resolve image & score URLs whenever activeProject or selectedPageId changes
   const selectedPage =
     activeProject?.pages.find((p) => p.id === selectedPageId) ?? activeProject?.pages[0] ?? null;
 
@@ -224,9 +223,7 @@ export const App: React.FC = () => {
     if (!installPrompt) return;
     await installPrompt.prompt();
     const res = await installPrompt.userChoice;
-    if (res.outcome === 'accepted') {
-      setInstallPrompt(null);
-    }
+    if (res.outcome === 'accepted') setInstallPrompt(null);
   };
 
   const handleCreateProject = async (e?: React.FormEvent) => {
@@ -240,7 +237,7 @@ export const App: React.FC = () => {
       syncProject(created);
       setNewProjectName('');
       setSelectedPageId(null);
-      setPreviewMode('merged');
+      setActiveTab('scan');
       void refreshTaxonomy(backendConnected);
     } catch (err) {
       setErrorBanner(err instanceof Error ? err.message : 'Projekt konnte nicht erstellt werden.');
@@ -251,11 +248,8 @@ export const App: React.FC = () => {
     if (!window.confirm('Dieses Projekt inklusive aller Seiten wirklich löschen?')) return;
     setErrorBanner(null);
     try {
-      if (backendConnected) {
-        await api.deleteProject(projectId);
-      } else {
-        await localStore.deleteProject(projectId);
-      }
+      if (backendConnected) await api.deleteProject(projectId);
+      else await localStore.deleteProject(projectId);
       const remaining = projects.filter((p) => p.id !== projectId);
       setProjects(remaining);
       if (activeProject?.id === projectId) {
@@ -287,6 +281,7 @@ export const App: React.FC = () => {
       if (!selectedPageId && updated.pages.length > 0) {
         setSelectedPageId(updated.pages[0].id);
       }
+      setActiveTab('scan');
     } catch (err) {
       setErrorBanner(err instanceof Error ? err.message : 'Upload fehlgeschlagen.');
     } finally {
@@ -310,7 +305,7 @@ export const App: React.FC = () => {
         ? await api.importScore(target.id, file)
         : await localStore.importScore(target.id, file);
       syncProject(updated);
-      setPreviewMode('merged');
+      setActiveTab('practice');
       void refreshTaxonomy(backendConnected);
     } catch (err) {
       setErrorBanner(err instanceof Error ? err.message : 'Import fehlgeschlagen.');
@@ -386,7 +381,9 @@ export const App: React.FC = () => {
             (msg) => setBusyMessage(msg)
           );
       syncProject(updated);
-      setPreviewMode('merged');
+      if (updated.has_merged_musicxml) {
+        setActiveTab('practice');
+      }
     } catch (err) {
       setErrorBanner(err instanceof Error ? err.message : 'Erkennung fehlgeschlagen.');
     } finally {
@@ -394,23 +391,21 @@ export const App: React.FC = () => {
     }
   };
 
-  const handleRecognizeSingle = async (page: PageInfo, engineOverride?: EngineMode) => {
+  const handleRecognizeSingle = async (page: PageInfo) => {
     if (!activeProject) return;
-    const engineToUse = engineOverride ?? selectedEngine;
     setErrorBanner(null);
     setBusyMessage(`Erkenne „${page.filename}“…`);
     try {
       const updated = backendConnected
-        ? await api.recognizePage(activeProject.id, page.id, engineToUse)
+        ? await api.recognizePage(activeProject.id, page.id, selectedEngine)
         : await localStore.recognizePage(
             activeProject.id,
             page.id,
-            engineToUse,
+            selectedEngine,
             (msg) => setBusyMessage(msg)
           );
       syncProject(updated);
       setSelectedPageId(page.id);
-      setPreviewMode('page');
     } catch (err) {
       setErrorBanner(err instanceof Error ? err.message : 'Erkennung fehlgeschlagen.');
     } finally {
@@ -418,7 +413,6 @@ export const App: React.FC = () => {
     }
   };
 
-  // Filtered & grouped library view
   const groupedProjects = useMemo(() => {
     const q = searchQuery.trim().toLowerCase();
     const filtered = projects.filter((p) => {
@@ -443,16 +437,11 @@ export const App: React.FC = () => {
     };
 
     for (const p of filtered) {
-      if (groupBy === 'artist') {
-        pushTo(p.artist.trim() || 'Ohne Interpret', p);
-      } else if (groupBy === 'genre') {
-        pushTo(p.genre.trim() || 'Ohne Kategorie', p);
-      } else if (groupBy === 'tag') {
-        if (p.tags.length === 0) {
-          pushTo('Ohne Tag', p);
-        } else {
-          for (const t of p.tags) pushTo(t, p);
-        }
+      if (groupBy === 'artist') pushTo(p.artist.trim() || 'Ohne Interpret', p);
+      else if (groupBy === 'genre') pushTo(p.genre.trim() || 'Ohne Kategorie', p);
+      else if (groupBy === 'tag') {
+        if (p.tags.length === 0) pushTo('Ohne Tag', p);
+        else for (const t of p.tags) pushTo(t, p);
       }
     }
 
@@ -463,70 +452,90 @@ export const App: React.FC = () => {
 
   const activeEngineInfo = capabilities?.engines.find((e) => e.id === selectedEngine);
 
+  const openProjectIn = (proj: ProjectInfo, tab: AppTab) => {
+    setActiveProject(proj);
+    setSelectedPageId(proj.pages[0]?.id ?? null);
+    setActiveTab(tab);
+  };
+
+  const practiceOriginalImg = selectedPage ? pageImageUrls[selectedPage.id] ?? null : null;
+
   return (
     <div className="app-shell">
-      {/* Top Header */}
+      {/* Sleek Top Bar */}
       <header className="topbar">
-        <div className="brand">
+        <div className="brand" onClick={() => setActiveTab('library')} style={{ cursor: 'pointer' }}>
           <div className="brand-icon">
-            <Music2 size={22} />
+            <Music2 size={20} />
           </div>
           <div>
             <h1>MusiScan</h1>
-            <span className="subtitle">Noten-OCR, Bibliothek &amp; Übe-Player</span>
+            <span className="subtitle hide-xs">Noten-OCR &amp; Übe-Studio</span>
           </div>
         </div>
 
-        <div className="row gap-2 wrap">
+        {/* Desktop 3-Tab Navigation */}
+        <nav className="desktop-nav" aria-label="Hauptnavigation">
+          <button
+            className={`nav-pill ${activeTab === 'library' ? 'active' : ''}`}
+            onClick={() => setActiveTab('library')}
+          >
+            <Library size={16} /> Bibliothek
+          </button>
+          <button
+            className={`nav-pill ${activeTab === 'scan' ? 'active' : ''}`}
+            onClick={() => setActiveTab('scan')}
+          >
+            <ScanLine size={16} /> Scannen
+          </button>
+          <button
+            className={`nav-pill ${activeTab === 'practice' ? 'active' : ''}`}
+            onClick={() => setActiveTab('practice')}
+          >
+            <Headphones size={16} /> Üben
+          </button>
+        </nav>
+
+        <div className="row gap-1">
           <button
             className="btn btn-primary btn-sm"
             onClick={() => setShowCamera(true)}
-            title="Direkt mit der Kamera eine Partitur scannen"
+            title="Direkt mit Kamera scannen"
           >
-            <Camera size={16} /> Neuer Kamera-Scan
-          </button>
-
-          <input
-            ref={importInputRef}
-            type="file"
-            accept=".musicxml,.mxl,.xml,.mid,.midi"
-            style={{ display: 'none' }}
-            onChange={handleImportScoreFile}
-          />
-          <button
-            className="btn btn-secondary btn-sm"
-            onClick={() => importInputRef.current?.click()}
-            title="MusicXML- oder MIDI-Datei in die Bibliothek importieren"
-          >
-            <Upload size={15} /> Importieren
+            <Camera size={16} /> <span className="hide-sm">Kamera</span>
           </button>
 
           <button
-            className="chip"
-            style={{ cursor: 'pointer' }}
+            className="btn-icon"
             onClick={() => setShowServerSettings((v) => !v)}
-            title="Modus wechseln (100 % Browser-WASM oder optionales Backend)"
+            title={backendConnected ? 'Backend aktiv' : 'Browser-WASM aktiv (Einstellungen)'}
           >
-            {backendConnected ? <Cpu size={14} /> : <Globe size={14} className="text-sky" />}
-            {backendConnected ? 'Backend aktiv' : 'Browser-WASM (100 % lokal)'}
-            <Settings size={13} />
+            {backendConnected ? <Cpu size={18} className="text-green" /> : <Settings size={18} />}
           </button>
 
           {installPrompt && (
-            <button className="btn btn-secondary btn-sm" onClick={handleInstallPwa}>
-              <Smartphone size={15} /> App installieren
+            <button
+              className="btn btn-secondary btn-sm hide-xs"
+              onClick={handleInstallPwa}
+              title="Als App installieren"
+            >
+              <Smartphone size={15} /> Installieren
             </button>
           )}
         </div>
       </header>
 
+      {/* Optional Server / Mode Settings Drawer */}
       {showServerSettings && (
         <div className="banner-busy" style={{ justifyContent: 'space-between', flexWrap: 'wrap' }}>
-          <span className="small">
-            <strong>Modus:</strong> MusiScan läuft komplett eigenständig im Browser (WASM +
-            IndexedDB). Optional kannst du hier ein lokales Python-Backend (<code>homr/Audiveris</code>)
-            verbinden:
-          </span>
+          <div className="row gap-2 small">
+            <Globe size={16} className="text-sky" />
+            <span>
+              {backendConnected
+                ? 'Verbunden mit Python-Hybrid-Backend.'
+                : 'Läuft 100 % eigenständig im Browser (WASM + IndexedDB). Optional lokales Backend verbinden:'}
+            </span>
+          </div>
           <form onSubmit={handleSaveBackendUrl} className="row gap-2">
             <input
               type="url"
@@ -537,7 +546,7 @@ export const App: React.FC = () => {
               style={{ padding: '0.32rem 0.6rem', fontSize: '0.82rem' }}
             />
             <button type="submit" className="btn btn-primary btn-xs">
-              Übernehmen
+              Speichern
             </button>
           </form>
         </div>
@@ -560,198 +569,181 @@ export const App: React.FC = () => {
         </div>
       )}
 
-      <div className="layout">
-        {/* Sidebar: Grouped Music Library */}
-        <aside className="sidebar">
-          <div className="sidebar-section">
-            <h2>Noten-Bibliothek</h2>
-            <form onSubmit={handleCreateProject} className="new-project-form">
-              <input
-                type="text"
-                placeholder="Neues Stück anlegen…"
-                value={newProjectName}
-                onChange={(e) => setNewProjectName(e.target.value)}
-              />
-              <button
-                type="submit"
-                className="btn btn-primary btn-icon-only"
-                title="Neues Projekt anlegen"
-              >
-                <FolderPlus size={18} />
-              </button>
-            </form>
-          </div>
+      {/* Hidden global MusicXML/MIDI import input */}
+      <input
+        ref={importInputRef}
+        type="file"
+        accept=".musicxml,.mxl,.xml,.mid,.midi"
+        style={{ display: 'none' }}
+        onChange={handleImportScoreFile}
+      />
 
-          <div className="library-controls">
-            <div className="search-box">
-              <Search size={14} className="muted" />
-              <input
-                type="text"
-                placeholder="Suchen (Titel, Interpret, Tag)…"
-                value={searchQuery}
-                onChange={(e) => setSearchQuery(e.target.value)}
-              />
-            </div>
-
-            <div className="group-tabs">
-              {(
-                [
-                  ['none', 'Alle'],
-                  ['artist', 'Interpret'],
-                  ['genre', 'Art'],
-                  ['tag', 'Tags'],
-                ] as [GroupByMode, string][]
-              ).map(([mode, label]) => (
+      {/* ==================== VIEW 1: BIBLIOTHEK ==================== */}
+      {activeTab === 'library' && (
+        <main className="view-container">
+          <section className="card">
+            <div className="row between wrap gap-2">
+              <div>
+                <h2>Deine Noten-Bibliothek</h2>
+                <p className="muted small">
+                  Scans, MusicXML &amp; MIDI geordnet nach Interpret, Art oder eigenen Tags.
+                </p>
+              </div>
+              <div className="row gap-2 wrap">
                 <button
-                  key={mode}
-                  type="button"
-                  className={groupBy === mode ? 'active' : ''}
-                  onClick={() => setGroupBy(mode)}
+                  className="btn btn-primary btn-sm"
+                  onClick={() => setShowCamera(true)}
                 >
-                  {label}
+                  <Camera size={15} /> Kamera-Scan
                 </button>
-              ))}
+                <button
+                  className="btn btn-secondary btn-sm"
+                  onClick={() => importInputRef.current?.click()}
+                >
+                  <Upload size={15} /> MusicXML / MIDI importieren
+                </button>
+              </div>
             </div>
-          </div>
 
-          <div className="project-list">
-            {projects.length === 0 ? (
+            <div className="library-toolbar">
+              <div className="search-box" style={{ flex: '1 1 220px' }}>
+                <Search size={15} className="muted" />
+                <input
+                  type="text"
+                  placeholder="Stück, Interpret, Kategorie oder Tag suchen…"
+                  value={searchQuery}
+                  onChange={(e) => setSearchQuery(e.target.value)}
+                />
+              </div>
+
+              <div className="group-tabs">
+                {(
+                  [
+                    ['none', 'Alle'],
+                    ['artist', 'Interpret'],
+                    ['genre', 'Art'],
+                    ['tag', 'Tags'],
+                  ] as [GroupByMode, string][]
+                ).map(([mode, label]) => (
+                  <button
+                    key={mode}
+                    type="button"
+                    className={groupBy === mode ? 'active' : ''}
+                    onClick={() => setGroupBy(mode)}
+                  >
+                    {label}
+                  </button>
+                ))}
+              </div>
+
+              <form onSubmit={handleCreateProject} className="new-project-form">
+                <input
+                  type="text"
+                  placeholder="Neues Projekt anlegen…"
+                  value={newProjectName}
+                  onChange={(e) => setNewProjectName(e.target.value)}
+                />
+                <button type="submit" className="btn btn-secondary btn-icon-only" title="Anlegen">
+                  <FolderPlus size={17} />
+                </button>
+              </form>
+            </div>
+          </section>
+
+          {projects.length === 0 ? (
+            <section className="card empty-state">
+              <FileMusic size={40} className="muted" />
+              <h3>Noch keine Noten gespeichert</h3>
               <p className="muted small">
-                Noch kein Stück in der Bibliothek. Starte einen Kamera-Scan oder importiere
-                Bilder/PDF/MusicXML.
+                Starte einen Kamera-Scan, lade Bilder/PDFs hoch oder importiere eine MusicXML-Datei.
               </p>
-            ) : (
-              groupedProjects.map((group) => (
-                <div key={group.label} className="project-group">
-                  {groupBy !== 'none' && <div className="group-heading">{group.label}</div>}
+              <div className="row gap-2 wrap" style={{ justifyContent: 'center' }}>
+                <button className="btn btn-primary" onClick={() => setShowCamera(true)}>
+                  <Camera size={16} /> Kamera-Scan starten
+                </button>
+                <button
+                  className="btn btn-secondary"
+                  onClick={() => importInputRef.current?.click()}
+                >
+                  <Upload size={16} /> MusicXML importieren
+                </button>
+              </div>
+            </section>
+          ) : (
+            groupedProjects.map((group) => (
+              <section key={group.label} className="library-section">
+                {groupBy !== 'none' && <h3 className="group-heading-lg">{group.label}</h3>}
+                <div className="library-grid">
                   {group.items.map((proj) => {
-                    const isActive = activeProject?.id === proj.id;
+                    const isSelected = activeProject?.id === proj.id;
                     return (
                       <div
                         key={`${group.label}-${proj.id}`}
-                        className={`project-item ${isActive ? 'active' : ''}`}
-                        onClick={() => {
-                          setActiveProject(proj);
-                          setSelectedPageId(proj.pages[0]?.id ?? null);
-                        }}
+                        className={`library-card ${isSelected ? 'selected' : ''}`}
                       >
-                        <div className="project-item-main">
-                          <FileMusic size={17} className={isActive ? 'text-sky' : 'muted'} />
-                          <div className="project-item-text">
-                            <strong>{proj.name}</strong>
-                            <span className="muted tiny">
-                              {proj.artist ? `${proj.artist} · ` : ''}
-                              {proj.source_type === 'import'
-                                ? 'Import'
-                                : `${proj.pages.length} Seite(n)`}
-                              {proj.total_measures > 0 ? ` · ${proj.total_measures} Takte` : ''}
-                            </span>
-                            {proj.tags.length > 0 && (
-                              <div className="row gap-1 wrap" style={{ marginTop: 3 }}>
-                                {proj.tags.slice(0, 3).map((t) => (
-                                  <span key={t} className="mini-tag">
-                                    {t}
-                                  </span>
-                                ))}
-                              </div>
-                            )}
+                        <div className="row between" style={{ alignItems: 'flex-start' }}>
+                          <div style={{ minWidth: 0 }}>
+                            <strong className="library-card-title truncate">{proj.name}</strong>
+                            <div className="muted small truncate">
+                              {proj.artist || 'Unbekannter Interpret'}
+                              {proj.genre ? ` · ${proj.genre}` : ''}
+                            </div>
                           </div>
+                          <button
+                            className="btn-icon danger-hover"
+                            title="Löschen"
+                            onClick={() => void handleDeleteProject(proj.id)}
+                          >
+                            <Trash2 size={15} />
+                          </button>
                         </div>
-                        <button
-                          className="btn-icon danger-hover"
-                          title="Projekt löschen"
-                          onClick={(e) => {
-                            e.stopPropagation();
-                            void handleDeleteProject(proj.id);
-                          }}
-                        >
-                          <Trash2 size={15} />
-                        </button>
+
+                        <div className="row gap-1 wrap">
+                          <span className="badge badge-pending">
+                            {proj.source_type === 'import'
+                              ? 'Import'
+                              : `${proj.pages.length} Seite(n)`}
+                          </span>
+                          {proj.total_measures > 0 && (
+                            <span className="badge badge-done">
+                              {proj.total_measures} Takte · {proj.total_notes} Noten
+                            </span>
+                          )}
+                          {proj.tags.map((t) => (
+                            <span key={t} className="mini-tag">
+                              {t}
+                            </span>
+                          ))}
+                        </div>
+
+                        <div className="library-card-actions">
+                          <button
+                            className="btn btn-primary btn-sm"
+                            disabled={!proj.has_merged_musicxml && proj.pages.length === 0}
+                            onClick={() => openProjectIn(proj, 'practice')}
+                          >
+                            <Play size={14} /> Üben
+                          </button>
+                          <button
+                            className="btn btn-secondary btn-sm"
+                            onClick={() => openProjectIn(proj, 'scan')}
+                          >
+                            <Edit3 size={14} /> Scannen / Details
+                          </button>
+                        </div>
                       </div>
                     );
                   })}
                 </div>
-              ))
-            )}
-          </div>
-        </aside>
-
-        {/* Main Workspace */}
-        <main className="main">
-          {/* Active Project Metadata & Smart Tagging */}
-          {activeProject && (
-            <section className="card">
-              <div className="card-header row between wrap gap-2">
-                <h3>Stück-Details &amp; Gruppierung</h3>
-                <span className="muted tiny">
-                  Scans, MusicXML &amp; MIDI werden zusammen in diesem Projekt gespeichert.
-                </span>
-              </div>
-              <ProjectMetadataEditor
-                project={activeProject}
-                taxonomy={taxonomy}
-                onSave={async (patch) => {
-                  const updated = backendConnected
-                    ? await api.updateProject(activeProject.id, patch)
-                    : await localStore.updateProject(activeProject.id, patch);
-                  syncProject(updated);
-                  void refreshTaxonomy(backendConnected);
-                }}
-              />
-            </section>
+              </section>
+            ))
           )}
+        </main>
+      )}
 
-          {/* Engine Mode Selector */}
-          {capabilities && (
-            <section className="card">
-              <div className="card-header">
-                <h3>OMR-Erkennungsmodus</h3>
-                <span className="muted small">
-                  {backendConnected
-                    ? 'Lokal verbundenes Backend aktiv (Hybrid / homr / Audiveris / SMT++).'
-                    : 'Läuft 100 % eigenständig im Browser auf GitHub Pages (16 MB SMT++ WASM + Verovio).'}
-                </span>
-              </div>
-              <div className="engine-grid">
-                {capabilities.engines.map((eng) => {
-                  const selected = selectedEngine === eng.id;
-                  return (
-                    <button
-                      key={eng.id}
-                      type="button"
-                      className={`engine-card ${selected ? 'selected' : ''} ${
-                        !eng.available ? 'unavailable' : ''
-                      }`}
-                      onClick={() => setSelectedEngine(eng.id)}
-                    >
-                      <div className="row between">
-                        <div className="row gap-2">
-                          {eng.id === 'hybrid' ? (
-                            <Award size={18} className="text-green" />
-                          ) : eng.id === 'audiveris' ? (
-                            <Award size={18} className="text-sky" />
-                          ) : eng.id === 'standard' ? (
-                            <Cpu size={18} className="text-sky" />
-                          ) : (
-                            <Sparkles size={18} className="text-violet" />
-                          )}
-                          <strong>{eng.name}</strong>
-                        </div>
-                        <span className={`badge ${eng.available ? 'badge-done' : 'badge-warn'}`}>
-                          {eng.available ? 'Bereit' : 'Optional'}
-                        </span>
-                      </div>
-                      <p className="muted small">{eng.description}</p>
-                      <div className="tiny text-sky-soft">
-                        Empfohlen für: {eng.recommended_for}
-                      </div>
-                    </button>
-                  );
-                })}
-              </div>
-            </section>
-          )}
-
+      {/* ==================== VIEW 2: SCANNEN & BEARBEITEN ==================== */}
+      {activeTab === 'scan' && (
+        <main className="view-container">
           {/* Upload & Camera Dropzone */}
           <section
             className={`card dropzone ${isDragging ? 'dragging' : ''}`}
@@ -764,13 +756,12 @@ export const App: React.FC = () => {
           >
             <div className="dropzone-content">
               <div className="dropzone-info">
-                <h3>
-                  Notenblätter hinzufügen
-                  {activeProject ? ` → „${activeProject.name}“` : ''}
-                </h3>
+                <h2>
+                  {activeProject ? `Scannen: ${activeProject.name}` : 'Neues Stück scannen'}
+                </h2>
                 <p className="muted small">
-                  Mehrere Einzelbilder (JPG, PNG), mehrseitige PDFs oder direkt per Kamera
-                  hinzufügen. Alle Seiten werden zu einer gemeinsamen Partitur zusammengeführt.
+                  Fotografiere einzelne Seiten mit der Kamera oder lade Bilder &amp; mehrseitige
+                  PDFs hoch. Alle Seiten werden automatisch zusammengefügt.
                 </p>
               </div>
 
@@ -795,18 +786,18 @@ export const App: React.FC = () => {
                   onClick={() => fileInputRef.current?.click()}
                   disabled={!!busyMessage}
                 >
-                  <ImagePlus size={18} /> Bilder / PDF wählen
+                  <ImagePlus size={18} /> Bilder / PDF
                 </button>
               </div>
             </div>
           </section>
 
-          {/* Pages List + Recognize Action */}
+          {/* Pages Gallery & OMR Recognition */}
           {activeProject && activeProject.pages.length > 0 && (
             <section className="card">
-              <div className="card-header row between wrap gap-2">
+              <div className="row between wrap gap-2">
                 <div>
-                  <h3>Seiten im Projekt ({activeProject.pages.length})</h3>
+                  <h3>Seiten ({activeProject.pages.length})</h3>
                   <span className="muted small">
                     Reihenfolge bestimmt die Zusammenführung in MusicXML &amp; MIDI.
                   </span>
@@ -814,211 +805,246 @@ export const App: React.FC = () => {
 
                 <div className="row gap-2 wrap">
                   <button
-                    className="btn btn-primary"
+                    className="btn btn-primary btn-sm"
                     onClick={() => void handleRecognizeAll(false)}
                     disabled={!!busyMessage || !activeEngineInfo?.available}
                   >
-                    <Play size={16} /> Alle erkennen ({activeEngineInfo?.short_label})
+                    <Play size={15} /> Alle erkennen ({activeEngineInfo?.short_label})
                   </button>
-                  {activeProject.pages.some((p) => p.status === 'done') && (
+                  {activeProject.has_merged_musicxml && (
                     <button
-                      className="btn btn-secondary"
-                      onClick={() => void handleRecognizeAll(true)}
-                      disabled={!!busyMessage || !activeEngineInfo?.available}
+                      className="btn btn-secondary btn-sm"
+                      onClick={() => setActiveTab('practice')}
                     >
-                      <RefreshCw size={15} /> Alle neu erkennen
+                      <Headphones size={15} /> Zum Übe-Player
                     </button>
                   )}
                 </div>
               </div>
 
               <div className="pages-grid">
-                {activeProject.pages.map((page, index) => {
-                  const isSelected = selectedPage?.id === page.id;
-                  return (
-                    <div
-                      key={page.id}
-                      className={`page-card ${isSelected ? 'selected' : ''}`}
-                      onClick={() => {
-                        setSelectedPageId(page.id);
-                        if (page.has_musicxml) setPreviewMode('page');
-                      }}
-                    >
-                      <div className="page-thumb-wrap">
-                        <span className="page-num">Seite {index + 1}</span>
-                        {pageImageUrls[page.id] && (
-                          <img
-                            src={pageImageUrls[page.id]}
-                            alt={page.filename}
-                            className="page-thumb"
-                            loading="lazy"
-                          />
+                {activeProject.pages.map((page, index) => (
+                  <div
+                    key={page.id}
+                    className={`page-card ${selectedPage?.id === page.id ? 'selected' : ''}`}
+                    onClick={() => setSelectedPageId(page.id)}
+                  >
+                    <div className="page-thumb-wrap">
+                      <span className="page-num">Seite {index + 1}</span>
+                      {pageImageUrls[page.id] && (
+                        <img
+                          src={pageImageUrls[page.id]}
+                          alt={page.filename}
+                          className="page-thumb"
+                          loading="lazy"
+                        />
+                      )}
+                    </div>
+                    <div className="page-meta">
+                      <strong className="truncate">{page.filename}</strong>
+                      <div className="row gap-1 wrap">
+                        {page.status === 'done' && (
+                          <span className="badge badge-done">
+                            <CheckCircle2 size={12} /> {page.measure_count} Takte
+                          </span>
+                        )}
+                        {page.status === 'pending' && (
+                          <span className="badge badge-pending">
+                            <Clock size={12} /> Bereit
+                          </span>
+                        )}
+                        {page.status === 'error' && (
+                          <span className="badge badge-error" title={page.error_message ?? ''}>
+                            <AlertCircle size={12} /> Fehler
+                          </span>
+                        )}
+                        {page.duration_sec !== null && (
+                          <span className="tiny muted">{page.duration_sec}s</span>
                         )}
                       </div>
-
-                      <div className="page-meta">
-                        <strong className="truncate" title={page.filename}>
-                          {page.filename}
-                        </strong>
-
-                        <div className="row gap-1 wrap">
-                          {page.status === 'done' && (
-                            <span className="badge badge-done">
-                              <CheckCircle2 size={12} /> {page.measure_count} Takte ·{' '}
-                              {page.note_count} Noten
-                            </span>
-                          )}
-                          {page.status === 'pending' && (
-                            <span className="badge badge-pending">
-                              <Clock size={12} /> Bereit
-                            </span>
-                          )}
-                          {page.status === 'processing' && (
-                            <span className="badge badge-info">
-                              <Loader2 size={12} className="spin" /> Läuft…
-                            </span>
-                          )}
-                          {page.status === 'error' && (
-                            <span className="badge badge-error" title={page.error_message ?? ''}>
-                              <AlertCircle size={12} /> Fehler
-                            </span>
-                          )}
-                          {page.duration_sec !== null && (
-                            <span className="tiny muted">{page.duration_sec}s</span>
-                          )}
+                      {page.error_message && (
+                        <p className="tiny text-red truncate" title={page.error_message}>
+                          {page.error_message}
+                        </p>
+                      )}
+                      <div className="page-actions" onClick={(e) => e.stopPropagation()}>
+                        <div className="row gap-1">
+                          <button
+                            className="btn-icon"
+                            disabled={index === 0 || !!busyMessage}
+                            onClick={() => void handleMovePage(index, -1)}
+                          >
+                            <ArrowUp size={14} />
+                          </button>
+                          <button
+                            className="btn-icon"
+                            disabled={index === activeProject.pages.length - 1 || !!busyMessage}
+                            onClick={() => void handleMovePage(index, 1)}
+                          >
+                            <ArrowDown size={14} />
+                          </button>
                         </div>
-
-                        {page.error_message && (
-                          <p className="tiny text-red truncate" title={page.error_message}>
-                            {page.error_message}
-                          </p>
-                        )}
-
-                        <div className="page-actions" onClick={(e) => e.stopPropagation()}>
-                          <div className="row gap-1">
-                            <button
-                              className="btn-icon"
-                              disabled={index === 0 || !!busyMessage}
-                              onClick={() => void handleMovePage(index, -1)}
-                              title="Nach vorne"
-                            >
-                              <ArrowUp size={14} />
-                            </button>
-                            <button
-                              className="btn-icon"
-                              disabled={index === activeProject.pages.length - 1 || !!busyMessage}
-                              onClick={() => void handleMovePage(index, 1)}
-                              title="Nach hinten"
-                            >
-                              <ArrowDown size={14} />
-                            </button>
-                          </div>
-
-                          <div className="row gap-1">
-                            <button
-                              className="btn btn-secondary btn-xs"
-                              disabled={!!busyMessage || !activeEngineInfo?.available}
-                              onClick={() => void handleRecognizeSingle(page)}
-                            >
-                              <RefreshCw size={12} /> {page.status === 'done' ? 'Neu' : 'Erkennen'}
-                            </button>
-                            <button
-                              className="btn-icon danger-hover"
-                              disabled={!!busyMessage}
-                              onClick={() => void handleDeletePage(page.id)}
-                              title="Seite entfernen"
-                            >
-                              <Trash2 size={14} />
-                            </button>
-                          </div>
+                        <div className="row gap-1">
+                          <button
+                            className="btn btn-secondary btn-xs"
+                            disabled={!!busyMessage || !activeEngineInfo?.available}
+                            onClick={() => void handleRecognizeSingle(page)}
+                          >
+                            <RefreshCw size={12} /> {page.status === 'done' ? 'Neu' : 'Erkennen'}
+                          </button>
+                          <button
+                            className="btn-icon danger-hover"
+                            disabled={!!busyMessage}
+                            onClick={() => void handleDeletePage(page.id)}
+                          >
+                            <Trash2 size={14} />
+                          </button>
                         </div>
                       </div>
                     </div>
-                  );
-                })}
+                  </div>
+                ))}
               </div>
             </section>
           )}
 
-          {/* Result & Synchronized Practice Player */}
-          {activeProject && (activeUrls.mergedXml || activeUrls.pageXml) && (
+          {/* Active Project Metadata & Smart Tags */}
+          {activeProject && (
             <section className="card">
-              <div className="card-header row between wrap gap-2">
-                <div className="row gap-2 wrap">
-                  <h3>Noten-Vorschau, Übe-Player &amp; Export</h3>
-                  {activeProject.pages.length > 0 && (
-                    <div className="segmented">
-                      <button
-                        className={previewMode === 'merged' ? 'active' : ''}
-                        onClick={() => setPreviewMode('merged')}
-                        disabled={!activeUrls.mergedXml}
-                      >
-                        <Layers size={14} /> Gesamtes Stück ({activeProject.total_measures} Takte)
-                      </button>
-                      <button
-                        className={previewMode === 'page' ? 'active' : ''}
-                        onClick={() => setPreviewMode('page')}
-                        disabled={!activeUrls.pageXml}
-                      >
-                        <Eye size={14} /> Einzelseite + Original
-                      </button>
+              <h3>Stück-Details, Interpret &amp; Tags</h3>
+              <ProjectMetadataEditor
+                project={activeProject}
+                taxonomy={taxonomy}
+                onSave={async (patch) => {
+                  const updated = backendConnected
+                    ? await api.updateProject(activeProject.id, patch)
+                    : await localStore.updateProject(activeProject.id, patch);
+                  syncProject(updated);
+                  void refreshTaxonomy(backendConnected);
+                }}
+              />
+            </section>
+          )}
+
+          {/* Compact OMR Engine Picker */}
+          {capabilities && (
+            <section className="card">
+              <h3>OMR-Engine</h3>
+              <div className="engine-grid">
+                {capabilities.engines.map((eng) => (
+                  <button
+                    key={eng.id}
+                    type="button"
+                    className={`engine-card ${selectedEngine === eng.id ? 'selected' : ''} ${
+                      !eng.available ? 'unavailable' : ''
+                    }`}
+                    onClick={() => setSelectedEngine(eng.id)}
+                  >
+                    <div className="row between">
+                      <div className="row gap-2">
+                        {eng.id === 'hybrid' ? (
+                          <Award size={16} className="text-green" />
+                        ) : eng.id === 'standard' ? (
+                          <Cpu size={16} className="text-sky" />
+                        ) : (
+                          <Sparkles size={16} className="text-violet" />
+                        )}
+                        <strong>{eng.name}</strong>
+                      </div>
+                      <span className={`badge ${eng.available ? 'badge-done' : 'badge-warn'}`}>
+                        {eng.available ? 'Bereit' : 'Optional'}
+                      </span>
                     </div>
-                  )}
-                </div>
-
-                {activeUrls.mergedXml && (
-                  <div className="row gap-2 wrap">
-                    <a
-                      className="btn btn-primary btn-sm"
-                      href={activeUrls.mergedXml}
-                      download={`${activeProject.name}.musicxml`}
-                    >
-                      <Download size={15} /> Gesamt-MusicXML
-                    </a>
-                    {activeUrls.mergedMidi && (
-                      <a
-                        className="btn btn-secondary btn-sm"
-                        href={activeUrls.mergedMidi}
-                        download={`${activeProject.name}.mid`}
-                      >
-                        <Download size={15} /> Gesamt-MIDI
-                      </a>
-                    )}
-                  </div>
-                )}
+                    <p className="muted tiny">{eng.description}</p>
+                  </button>
+                ))}
               </div>
-
-              {previewMode === 'merged' && activeUrls.mergedXml ? (
-                <ScorePreview
-                  title={`${activeProject.name} (${activeProject.total_notes} Noten)`}
-                  musicXmlUrl={activeUrls.mergedXml}
-                  midiUrl={activeUrls.mergedMidi}
-                  cacheKey={`${activeProject.updated_at}-merged`}
-                />
-              ) : selectedPage && activeUrls.pageXml ? (
-                <div className="compare-grid">
-                  <div className="original-pane">
-                    <div className="pane-title">Original-Scan: {selectedPage.filename}</div>
-                    {pageImageUrls[selectedPage.id] && (
-                      <img
-                        src={pageImageUrls[selectedPage.id]}
-                        alt={selectedPage.filename}
-                        className="original-full-img"
-                      />
-                    )}
-                  </div>
-                  <ScorePreview
-                    title={`Erkannt: ${selectedPage.filename}`}
-                    musicXmlUrl={activeUrls.pageXml}
-                    midiUrl={activeUrls.pageMidi}
-                    cacheKey={`${activeProject.updated_at}-${selectedPage.id}`}
-                  />
-                </div>
-              ) : null}
             </section>
           )}
         </main>
-      </div>
+      )}
+
+      {/* ==================== VIEW 3: ÜBEN & ABSPIELEN ==================== */}
+      {activeTab === 'practice' && (
+        <main className="view-container practice-view">
+          {projects.length > 1 && (
+            <div className="practice-switcher">
+              <span className="tiny muted">Aktives Stück:</span>
+              <select
+                className="audio-select"
+                value={activeProject?.id ?? ''}
+                onChange={(e) => {
+                  const found = projects.find((p) => p.id === e.target.value);
+                  if (found) openProjectIn(found, 'practice');
+                }}
+              >
+                {projects.map((p) => (
+                  <option key={p.id} value={p.id}>
+                    {p.name}
+                    {p.artist ? ` – ${p.artist}` : ''}
+                  </option>
+                ))}
+              </select>
+            </div>
+          )}
+
+          {activeProject && (activeUrls.mergedXml || practiceOriginalImg) ? (
+            <ScorePreview
+              title={
+                activeProject.artist
+                  ? `${activeProject.name} – ${activeProject.artist}`
+                  : activeProject.name
+              }
+              musicXmlUrl={activeUrls.mergedXml}
+              midiUrl={activeUrls.mergedMidi}
+              originalImageUrl={practiceOriginalImg}
+              cacheKey={`${activeProject.updated_at}-practice`}
+            />
+          ) : (
+            <section className="card empty-state">
+              <Headphones size={40} className="muted" />
+              <h3>Kein Stück zum Üben geöffnet</h3>
+              <p className="muted small">
+                Wähle ein Stück aus deiner Bibliothek, scanne ein Notenblatt oder importiere eine
+                MusicXML-Datei.
+              </p>
+              <div className="row gap-2 wrap" style={{ justifyContent: 'center' }}>
+                <button className="btn btn-primary" onClick={() => setActiveTab('library')}>
+                  <Library size={16} /> Zur Bibliothek
+                </button>
+                <button className="btn btn-secondary" onClick={() => setActiveTab('scan')}>
+                  <ScanLine size={16} /> Jetzt scannen
+                </button>
+              </div>
+            </section>
+          )}
+        </main>
+      )}
+
+      {/* Mobile Bottom Tab Bar */}
+      <nav className="mobile-bottom-nav" aria-label="Mobile Navigation">
+        <button
+          className={activeTab === 'library' ? 'active' : ''}
+          onClick={() => setActiveTab('library')}
+        >
+          <Library size={20} />
+          <span>Bibliothek</span>
+        </button>
+        <button
+          className={activeTab === 'scan' ? 'active' : ''}
+          onClick={() => setActiveTab('scan')}
+        >
+          <ScanLine size={20} />
+          <span>Scannen</span>
+        </button>
+        <button
+          className={activeTab === 'practice' ? 'active' : ''}
+          onClick={() => setActiveTab('practice')}
+        >
+          <Headphones size={20} />
+          <span>Üben</span>
+        </button>
+      </nav>
 
       {showCamera && (
         <CameraModal

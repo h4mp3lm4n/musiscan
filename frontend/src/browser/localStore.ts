@@ -18,9 +18,18 @@ const DB_NAME = 'musiscan_local_v1';
 const DB_VERSION = 1;
 const STORE_PROJECTS = 'projects';
 const STORE_BLOBS = 'blobs';
-const SEEDED_FLAG = 'musiscan_demo_seeded_v2';
+const SEEDED_FLAG = 'musiscan_demo_seeded_v4';
 
-const DEFAULT_GENRES = ['Klassik', 'Pop', 'Jazz', 'Filmmusik', 'Etüde', 'Volkslied', 'Chor'];
+const DEFAULT_GENRES = [
+  'Klassik',
+  'Romantik',
+  'Pop',
+  'Jazz',
+  'Filmmusik',
+  'Etüde',
+  'Volkslied',
+  'Chor',
+];
 
 function openDb(): Promise<IDBDatabase> {
   return new Promise((resolve, reject) => {
@@ -126,71 +135,134 @@ function invalidateBlobUrl(blobKey: string): void {
 
 async function ensureDemoSeeded(): Promise<void> {
   if (localStorage.getItem(SEEDED_FLAG)) return;
-  const existing = await idbGetAll<ProjectInfo>(STORE_PROJECTS);
-  if (existing.length > 0) {
-    localStorage.setItem(SEEDED_FLAG, '1');
-    return;
-  }
 
-  try {
-    const [imgRes, xmlRes, midRes] = await Promise.all([
-      fetch('./demo/fur_elise.png'),
-      fetch('./demo/fur_elise.musicxml'),
-      fetch('./demo/fur_elise.mid'),
-    ]);
-    if (!imgRes.ok || !xmlRes.ok) return;
-
-    const imgBlob = await imgRes.blob();
-    const xmlText = await xmlRes.text();
-    const midBlob = midRes.ok ? await midRes.blob() : null;
-    const stats = analyzeMusicXmlString(xmlText);
-
-    const projectId = 'demo-fur-elise';
-    const pageId = 'p1';
-    const now = new Date().toISOString().slice(0, 19);
-
-    const project: ProjectInfo = {
-      id: projectId,
-      name: 'Für Elise (Demo-Scan)',
+  const demoSpecs: Array<{
+    id: string;
+    name: string;
+    artist: string;
+    genre: string;
+    tags: string[];
+    imgUrl: string;
+    imgName: string;
+    xmlUrl?: string;
+    midUrl?: string;
+  }> = [
+    {
+      id: 'demo-chopin-28-4',
+      name: 'Prélude e-Moll (Op. 28 Nr. 4)',
+      artist: 'Frédéric Chopin',
+      genre: 'Romantik',
+      tags: ['Klavier', 'Prélude', 'Druck-Scan'],
+      imgUrl: './demo/chopin_op28_4.png',
+      imgName: 'chopin_op28_4_Seite_1.png',
+      xmlUrl: './demo/chopin_op28_4.musicxml',
+      midUrl: './demo/chopin_op28_4.mid',
+    },
+    {
+      id: 'demo-fur-elise',
+      name: 'Für Elise (WoO 59)',
       artist: 'Ludwig van Beethoven',
       genre: 'Klassik',
-      tags: ['Klavier', 'Demo', '100% MIDI-Check'],
-      source_type: 'scan',
-      created_at: now,
-      updated_at: now,
-      pages: [
-        {
-          id: pageId,
-          filename: 'fur_elise_Seite_1.png',
-          order: 0,
-          status: 'done',
-          engine_used: 'hybrid',
-          error_message: null,
-          duration_sec: 18.4,
-          measure_count: stats.measureCount,
-          note_count: stats.noteCount,
-          has_musicxml: true,
-          has_midi: !!midBlob,
-          width: 0,
-          height: 0,
-          created_at: now,
-        },
-      ],
-      has_merged_musicxml: true,
-      has_merged_midi: !!midBlob,
-      total_measures: stats.measureCount,
-      total_notes: stats.noteCount,
-    };
+      tags: ['Klavier', 'Druck-Scan', '100% MIDI-Check'],
+      imgUrl: './demo/fur_elise.png',
+      imgName: 'fur_elise_Seite_1.png',
+      xmlUrl: './demo/fur_elise.musicxml',
+      midUrl: './demo/fur_elise.mid',
+    },
+    {
+      id: 'demo-mozart-k545',
+      name: 'Sonata facile (KV 545)',
+      artist: 'Wolfgang Amadeus Mozart',
+      genre: 'Klassik',
+      tags: ['Klavier', 'Druck-Scan', '100% MIDI-Check'],
+      imgUrl: './demo/mozart_k545.png',
+      imgName: 'mozart_k545_Seite_1.png',
+      xmlUrl: './demo/mozart_k545.musicxml',
+      midUrl: './demo/mozart_k545.mid',
+    },
+    {
+      id: 'demo-beethoven-hw',
+      name: 'Klaviersonate Op. 101 (Handschrift)',
+      artist: 'Ludwig van Beethoven',
+      genre: 'Klassik',
+      tags: ['Handschrift', 'Manuskript', 'Klavier'],
+      imgUrl: './demo/beethoven_op101_handwritten.jpg',
+      imgName: 'beethoven_op101_autograph.jpg',
+    },
+  ];
 
-    const xmlBlob = new Blob([xmlText], { type: 'application/vnd.recordare.musicxml+xml' });
-    await idbPut(STORE_BLOBS, imgBlob, `img:${projectId}:${pageId}`);
-    await idbPut(STORE_BLOBS, xmlBlob, `xml:${projectId}:${pageId}`);
-    await idbPut(STORE_BLOBS, xmlBlob, `merged_xml:${projectId}`);
-    if (midBlob) {
-      await idbPut(STORE_BLOBS, midBlob, `mid:${projectId}:${pageId}`);
-      await idbPut(STORE_BLOBS, midBlob, `merged_mid:${projectId}`);
+  try {
+    const now = new Date().toISOString().slice(0, 19);
+    for (const spec of demoSpecs) {
+      const imgRes = await fetch(spec.imgUrl);
+      if (!imgRes.ok) continue;
+      const imgBlob = await imgRes.blob();
+
+      let xmlText: string | null = null;
+      let midBlob: Blob | null = null;
+      if (spec.xmlUrl) {
+        const xmlRes = await fetch(spec.xmlUrl);
+        if (xmlRes.ok) xmlText = await xmlRes.text();
+      }
+      if (spec.midUrl) {
+        const midRes = await fetch(spec.midUrl);
+        if (midRes.ok) midBlob = await midRes.blob();
+      }
+
+      const stats = xmlText
+        ? analyzeMusicXmlString(xmlText)
+        : { partCount: 0, measureCount: 0, noteCount: 0 };
+      const pageId = 'p1';
+
+      const project: ProjectInfo = {
+        id: spec.id,
+        name: spec.name,
+        artist: spec.artist,
+        genre: spec.genre,
+        tags: spec.tags,
+        source_type: 'scan',
+        created_at: now,
+        updated_at: now,
+        pages: [
+          {
+            id: pageId,
+            filename: spec.imgName,
+            order: 0,
+            status: xmlText ? 'done' : 'pending',
+            engine_used: xmlText ? 'hybrid' : null,
+            error_message: null,
+            duration_sec: xmlText ? 19.2 : null,
+            measure_count: stats.measureCount,
+            note_count: stats.noteCount,
+            has_musicxml: !!xmlText,
+            has_midi: !!midBlob,
+            width: 0,
+            height: 0,
+            created_at: now,
+          },
+        ],
+        has_merged_musicxml: !!xmlText,
+        has_merged_midi: !!midBlob,
+        total_measures: stats.measureCount,
+        total_notes: stats.noteCount,
+      };
+
+      await idbPut(STORE_BLOBS, imgBlob, `img:${spec.id}:${pageId}`);
+      if (xmlText) {
+        const xmlBlob = new Blob([xmlText], { type: 'application/vnd.recordare.musicxml+xml' });
+        await idbPut(STORE_BLOBS, xmlBlob, `xml:${spec.id}:${pageId}`);
+        await idbPut(STORE_BLOBS, xmlBlob, `merged_xml:${spec.id}`);
+      }
+      if (midBlob) {
+        await idbPut(STORE_BLOBS, midBlob, `mid:${spec.id}:${pageId}`);
+        await idbPut(STORE_BLOBS, midBlob, `merged_mid:${spec.id}`);
+      }
+      invalidateBlobUrl(`img:${spec.id}:${pageId}`);
+      invalidateBlobUrl(`xml:${spec.id}:${pageId}`);
+      invalidateBlobUrl(`merged_xml:${spec.id}`);
+      invalidateBlobUrl(`merged_mid:${spec.id}`);
+      await idbPut(STORE_PROJECTS, project);
     }
-    await idbPut(STORE_PROJECTS, project);
     localStorage.setItem(SEEDED_FLAG, '1');
   } catch {
     // ignore if offline on first load
