@@ -4,7 +4,7 @@ from datetime import datetime
 from typing import Literal, Optional
 from pydantic import BaseModel, Field
 
-EngineMode = Literal["audiveris", "standard", "pro"]
+EngineMode = Literal["hybrid", "audiveris", "standard", "pro"]
 PageStatus = Literal["pending", "processing", "done", "error"]
 SourceType = Literal["scan", "import"]
 
@@ -23,7 +23,7 @@ class EngineInfo(BaseModel):
 class SystemCapabilities(BaseModel):
     has_gpu: bool
     gpu_name: Optional[str] = None
-    recommended_engine: EngineMode = "standard"
+    recommended_engine: EngineMode = "hybrid"
     engines: list[EngineInfo]
 
 
@@ -83,5 +83,5 @@ class UpdateProjectRequest(BaseModel):
 
 
 class RecognizeRequest(BaseModel):
-    engine: EngineMode = "audiveris"
+    engine: EngineMode = "hybrid"
     force: bool = False

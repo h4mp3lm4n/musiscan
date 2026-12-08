@@ -51,7 +51,7 @@ export const App: React.FC = () => {
   });
   const [projects, setProjects] = useState<ProjectInfo[]>([]);
   const [activeProject, setActiveProject] = useState<ProjectInfo | null>(null);
-  const [selectedEngine, setSelectedEngine] = useState<EngineMode>('audiveris');
+  const [selectedEngine, setSelectedEngine] = useState<EngineMode>('hybrid');
   const [selectedPageId, setSelectedPageId] = useState<string | null>(null);
   const [previewMode, setPreviewMode] = useState<'merged' | 'page'>('merged');
 
@@ -700,8 +700,10 @@ export const App: React.FC = () => {
                     >
                       <div className="row between">
                         <div className="row gap-2">
-                          {eng.id === 'audiveris' ? (
+                          {eng.id === 'hybrid' ? (
                             <Award size={18} className="text-green" />
+                          ) : eng.id === 'audiveris' ? (
+                            <Award size={18} className="text-sky" />
                           ) : eng.id === 'standard' ? (
                             <Cpu size={18} className="text-sky" />
                           ) : (

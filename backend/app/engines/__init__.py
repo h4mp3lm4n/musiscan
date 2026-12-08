@@ -5,15 +5,19 @@ import subprocess
 from app.engines.audiveris_engine import AudiverisEngine
 from app.engines.base import OMREngine
 from app.engines.homr_engine import HomrEngine
+from app.engines.hybrid_engine import HybridEngine
 from app.engines.smt_engine import SmtEngine
 from app.models import EngineInfo, EngineMode, SystemCapabilities
 
 
 class EngineRegistry:
     def __init__(self) -> None:
+        homr = HomrEngine()
+        audiveris = AudiverisEngine()
         self._engines: dict[EngineMode, OMREngine] = {
-            "audiveris": AudiverisEngine(),
-            "standard": HomrEngine(),
+            "hybrid": HybridEngine(homr=homr, audiveris=audiveris),
+            "standard": homr,
+            "audiveris": audiveris,
             "pro": SmtEngine(),
         }
 
@@ -44,7 +48,7 @@ class EngineRegistry:
     def get_capabilities(self) -> SystemCapabilities:
         has_gpu, gpu_name = self.detect_gpu()
         infos: list[EngineInfo] = []
-        for mode in ("audiveris", "standard", "pro"):
+        for mode in ("hybrid", "standard", "audiveris", "pro"):
             eng = self._engines[mode]
             avail, status_msg = eng.is_available()
             infos.append(
@@ -59,9 +63,8 @@ class EngineRegistry:
                     recommended_for=eng.recommended_for,
                 )
             )
-        # Prefer Audiveris when installed (highest accuracy for printed scores), else homr
-        audiveris_ok = any(i.id == "audiveris" and i.available for i in infos)
-        recommended: EngineMode = "audiveris" if audiveris_ok else "standard"
+        hybrid_ok = any(i.id == "hybrid" and i.available for i in infos)
+        recommended: EngineMode = "hybrid" if hybrid_ok else "standard"
         return SystemCapabilities(
             has_gpu=has_gpu,
             gpu_name=gpu_name,
