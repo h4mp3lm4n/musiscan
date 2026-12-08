@@ -229,7 +229,7 @@ export async function recognizeImageInBrowser(
   const { text, confidence } = await runWorkerRecognize(imageBlob, onStatus);
   const kern = normalizeBekernToKern(text);
 
-  onStatus?.('Erzeuge MusicXML & MIDI…');
+  onStatus?.('Schritt 5/5: MusicXML & MIDI erzeugen…');
   const musicxml = kernToMusicXml(kern);
 
   // Non-fatal MIDI export via Verovio (never aborts recognition if Verovio rejects quirky tokens)
@@ -328,21 +328,41 @@ function kernToMusicXml(kern: string): string {
 
     cols.forEach((c, idx) => {
       if (idx >= staves.length) return;
-      const subTokens = c.split(' ').filter(Boolean);
+      const parsedTokens = c
+        .split(' ')
+        .filter(Boolean)
+        .map((sub) => parseKernToken(sub))
+        .filter((p): p is NonNullable<typeof p> => p !== null);
+
+      if (parsedTokens.length === 0) return;
+
+      // Only treat space-separated tokens as a simultaneous chord when <= 4 notes,
+      // none are rests, and all share the same duration; otherwise treat as sequential notes
+      // to avoid giant cluster chords on melody/single-staff lines.
+      const allNotes = parsedTokens.every((p) => !p.isRest);
+      const sameDur = parsedTokens.every((p) => p.dur === parsedTokens[0].dur);
+      const isRealChord = parsedTokens.length > 1 && parsedTokens.length <= 4 && allNotes && sameDur;
+
       const xmlNotes: string[] = [];
-      subTokens.forEach((sub, sIdx) => {
-        const parsed = parseKernToken(sub);
-        if (!parsed) return;
-        const chordTag = sIdx > 0 ? '<chord/>' : '';
+      const seenPitchInChord = new Set<string>();
+
+      parsedTokens.forEach((parsed, sIdx) => {
         if (parsed.isRest) {
           xmlNotes.push(`<note><rest/><duration>${parsed.dur}</duration></note>`);
-        } else {
-          const alterTag = parsed.alter !== 0 ? `<alter>${parsed.alter}</alter>` : '';
-          xmlNotes.push(
-            `<note>${chordTag}<pitch><step>${parsed.step}</step>${alterTag}<octave>${parsed.octave}</octave></pitch><duration>${parsed.dur}</duration></note>`
-          );
+          return;
         }
+        const pitchKey = `${parsed.step}${parsed.alter}${parsed.octave}`;
+        if (isRealChord) {
+          if (seenPitchInChord.has(pitchKey)) return;
+          seenPitchInChord.add(pitchKey);
+        }
+        const chordTag = isRealChord && sIdx > 0 ? '<chord/>' : '';
+        const alterTag = parsed.alter !== 0 ? `<alter>${parsed.alter}</alter>` : '';
+        xmlNotes.push(
+          `<note>${chordTag}<pitch><step>${parsed.step}</step>${alterTag}<octave>${parsed.octave}</octave></pitch><duration>${parsed.dur}</duration></note>`
+        );
       });
+
       if (xmlNotes.length > 0) {
         staves[idx].measures[staves[idx].measures.length - 1].push(xmlNotes.join(''));
       }

@@ -18,7 +18,7 @@ const DB_NAME = 'musiscan_local_v1';
 const DB_VERSION = 1;
 const STORE_PROJECTS = 'projects';
 const STORE_BLOBS = 'blobs';
-const SEEDED_FLAG = 'musiscan_demo_seeded_v5';
+const SEEDED_FLAG = 'musiscan_demo_seeded_v6';
 
 const DEFAULT_GENRES = [
   'Klassik',
@@ -190,13 +190,13 @@ async function ensureDemoSeeded(): Promise<void> {
       imgName: 'ode_an_die_freude_handschrift.png',
     },
     {
-      id: 'demo-beethoven-hw',
-      name: 'Klaviersonate Op. 101 (Histor. Manuskript)',
-      artist: 'Ludwig van Beethoven',
-      genre: 'Klassik',
+      id: 'demo-chopin-op53-hw',
+      name: 'Polonaise As-Dur (Op. 53 · Handschrift)',
+      artist: 'Frédéric Chopin',
+      genre: 'Romantik',
       tags: ['Handschrift', 'Manuskript', 'Klavier'],
-      imgUrl: './demo/beethoven_op101_handwritten.jpg',
-      imgName: 'beethoven_op101_autograph.jpg',
+      imgUrl: './demo/chopin_op53_handwritten.jpg',
+      imgName: 'chopin_polonaise_op53_autograph.jpg',
     },
   ];
 

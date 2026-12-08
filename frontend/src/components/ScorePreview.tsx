@@ -113,7 +113,7 @@ function formatTime(sec: number): string {
   return `${m}:${rem.toString().padStart(2, '0')}`;
 }
 
-/** Remove broken/unmatched OMR repeat tags so playback never jumps into weird loops. */
+/** Remove broken/unmatched OMR repeat tags and hard system breaks on narrow mobile screens. */
 function sanitizeUnbalancedRepeats(xmlText: string): string {
   try {
     const doc = new DOMParser().parseFromString(xmlText, 'application/xml');
@@ -127,6 +127,15 @@ function sanitizeUnbalancedRepeats(xmlText: string): string {
       if (fwd !== bwd || endings.length > 0) {
         repeats.forEach((r) => r.parentNode?.removeChild(r));
         endings.forEach((e) => e.parentNode?.removeChild(e));
+        modified = true;
+      }
+    }
+    // Strip fixed <print new-system="yes"/> so OSMD wraps measures cleanly on narrow Android screens
+    const prints = Array.from(doc.getElementsByTagName('print'));
+    for (const pr of prints) {
+      if (pr.hasAttribute('new-system') || pr.hasAttribute('new-page')) {
+        pr.removeAttribute('new-system');
+        pr.removeAttribute('new-page');
         modified = true;
       }
     }

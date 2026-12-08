@@ -1,7 +1,4 @@
-/* Dedicated Web Worker for CrispEmbed SMT++ WASM OMR.
- * Keeps the main UI thread 100% responsive (no freezing on mobile/desktop)
- * and allows clean worker termination/restart on any WASM error or retry.
- */
+/* Dedicated Web Worker for CrispEmbed SMT++ WASM OMR. */
 
 const SMT_GGUF_URL =
   'https://huggingface.co/cstr/smt-fp-grandstaff-GGUF/resolve/main/smt-fp-grandstaff-q8_0.gguf';
@@ -19,7 +16,7 @@ self.onmessage = async (event) => {
 
   try {
     if (!loaded) {
-      postStatus('Lade WASM-Laufzeit im Hintergrund…');
+      postStatus('Schritt 1/5: WASM-Engine laden…');
       self.CRISPEMBED_MODULE_OPTS = {
         locateFile: (file) => './' + file,
       };
@@ -31,7 +28,7 @@ self.onmessage = async (event) => {
       if (typeof CrispEmbedOCRWrapper === 'undefined') {
         throw new Error('CrispEmbedOCRWrapper im Worker nicht verfügbar.');
       }
-      postStatus('Lade SMT++ Notenmodell (16 MB, wird lokal gecacht)…');
+      postStatus('Schritt 2/5: SMT++ Modell laden (16 MB)…');
       ocrInstance = await CrispEmbedOCRWrapper.create({
         modelUrl: SMT_GGUF_URL,
         maxTokens: 1536,
@@ -39,15 +36,15 @@ self.onmessage = async (event) => {
         onProgress: (p) => {
           const pct = Math.max(0, Math.min(100, Math.round(p * 100)));
           if (pct < 82) {
-            postStatus(`Lade SMT++ Modell (16 MB): ${pct} %`);
+            postStatus(`Schritt 2/5: SMT++ Modell laden (16 MB): ${pct} %`);
           } else {
-            postStatus(`Initialisiere WASM-Netzwerk (${pct} %)…`);
+            postStatus(`Schritt 3/5: WASM-Netzwerk initialisieren (${pct} %)…`);
           }
         },
       });
     }
 
-    postStatus('Analysiere Notenblatt im Hintergrund (Gerät bleibt bedienbar)…');
+    postStatus('Schritt 4/5: Notensymbole & Stimmen erkennen (Vision-Encoder & Decoder)…');
     const result = await ocrInstance.recognize(imageBlob, {
       maxWidth: 1400,
       maxHeight: 2000,
