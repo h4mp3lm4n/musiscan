@@ -12,6 +12,11 @@ import {
   musicXmlToMidiInBrowser,
   recognizeImageInBrowser,
 } from './browserOmr';
+import {
+  getTauriCapabilities,
+  isTauriNative,
+  recognizeViaTauriNative,
+} from '../native/tauriBridge';
 import { splitPdfInBrowser } from './pdfSplit';
 
 const DB_NAME = 'musiscan_local_v1';
@@ -323,6 +328,12 @@ async function rebuildLocalMerged(project: ProjectInfo): Promise<ProjectInfo> {
 }
 
 export const localStore = {
+  async getCapabilitiesAsync(): Promise<SystemCapabilities> {
+    const tauriCaps = await getTauriCapabilities();
+    if (tauriCaps) return tauriCaps;
+    return this.getCapabilities();
+  },
+
   getCapabilities(): SystemCapabilities {
     return {
       has_gpu: false,
@@ -565,7 +576,7 @@ export const localStore = {
   async recognizePage(
     projectId: string,
     pageId: string,
-    _engine: EngineMode,
+    engine: EngineMode,
     onStatus?: (msg: string) => void
   ): Promise<ProjectInfo> {
     const project = await idbGet<ProjectInfo>(STORE_PROJECTS, projectId);
@@ -578,7 +589,22 @@ export const localStore = {
 
     const t0 = performance.now();
     try {
-      const { musicxml, midiBlob } = await recognizeImageInBrowser(imgBlob, onStatus);
+      let musicxml: string;
+      let midiBlob: Blob | null;
+      let engineUsed: EngineMode = engine;
+
+      if (isTauriNative() && engine !== 'pro') {
+        const res = await recognizeViaTauriNative(imgBlob, engine, onStatus);
+        musicxml = res.musicxml;
+        engineUsed = res.engineUsed;
+        midiBlob = await musicXmlToMidiInBrowser(musicxml);
+      } else {
+        const res = await recognizeImageInBrowser(imgBlob, onStatus);
+        musicxml = res.musicxml;
+        midiBlob = res.midiBlob;
+        engineUsed = 'pro';
+      }
+
       const xmlBlob = new Blob([musicxml], { type: 'application/vnd.recordare.musicxml+xml' });
       const xmlKey = `xml:${projectId}:${pageId}`;
       const midKey = `mid:${projectId}:${pageId}`;
@@ -589,7 +615,7 @@ export const localStore = {
 
       const stats = analyzeMusicXmlString(musicxml);
       page.status = 'done';
-      page.engine_used = 'pro';
+      page.engine_used = engineUsed;
       page.duration_sec = Math.round(((performance.now() - t0) / 1000) * 10) / 10;
       page.measure_count = stats.measureCount;
       page.note_count = stats.noteCount;
@@ -598,7 +624,7 @@ export const localStore = {
       page.error_message = null;
     } catch (err) {
       page.status = 'error';
-      page.engine_used = 'pro';
+      page.engine_used = engine;
       page.duration_sec = Math.round(((performance.now() - t0) / 1000) * 10) / 10;
       page.error_message = err instanceof Error ? err.message : String(err);
     }

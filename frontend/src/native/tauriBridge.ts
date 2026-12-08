@@ -1,0 +1,91 @@
+import type { EngineMode, SystemCapabilities } from '../types';
+
+interface NativeCapabilitiesResponse {
+  platform: string;
+  recommended_engine: string;
+  engines: Array<{
+    id: string;
+    name: string;
+    short_label: string;
+    description: string;
+    available: boolean;
+    recommended_for: string;
+  }>;
+}
+
+interface NativeRecognizeResponse {
+  musicxml: string;
+  engine_used: string;
+  shadow_normalized: boolean;
+}
+
+export function isTauriNative(): boolean {
+  return typeof window !== 'undefined' && '__TAURI_INTERNALS__' in window;
+}
+
+async function blobToBase64(blob: Blob): Promise<string> {
+  return new Promise((resolve, reject) => {
+    const reader = new FileReader();
+    reader.onloadend = () => resolve(String(reader.result || ''));
+    reader.onerror = () => reject(new Error('Bild konnte nicht gelesen werden.'));
+    reader.readAsDataURL(blob);
+  });
+}
+
+export async function getTauriCapabilities(): Promise<SystemCapabilities | null> {
+  if (!isTauriNative()) return null;
+  try {
+    const { invoke } = await import('@tauri-apps/api/core');
+    const res = await invoke<NativeCapabilitiesResponse>('get_native_capabilities');
+    const engines = res.engines
+      .filter((e) => e.available)
+      .map((e) => ({
+        id: (e.id === 'audiveris' ? 'audiveris' : 'hybrid') as EngineMode,
+        name: e.name,
+        short_label: e.short_label,
+        description: e.description,
+        supports_handwriting: false,
+        available: e.available,
+        status_message: `Nativ bereit (${res.platform})`,
+        recommended_for: e.recommended_for,
+      }));
+
+    if (engines.length === 0) return null;
+    return {
+      has_gpu: false,
+      gpu_name: `Nativ (${res.platform})`,
+      recommended_engine: engines[0].id,
+      engines,
+    };
+  } catch {
+    return null;
+  }
+}
+
+export async function recognizeViaTauriNative(
+  imageBlob: Blob,
+  engine: EngineMode,
+  onStatus?: (msg: string) => void
+): Promise<{ musicxml: string; engineUsed: EngineMode }> {
+  const { invoke } = await import('@tauri-apps/api/core');
+  const { listen } = await import('@tauri-apps/api/event');
+
+  const unlisten = await listen<{ percent: number; step: string }>('omr-progress', (ev) => {
+    const { percent, step } = ev.payload;
+    onStatus?.(`${step} (${percent} %)`);
+  });
+
+  try {
+    const imageBase64 = await blobToBase64(imageBlob);
+    const res = await invoke<NativeRecognizeResponse>('recognize_native_image', {
+      imageBase64,
+      engine,
+    });
+    return {
+      musicxml: res.musicxml,
+      engineUsed: (res.engine_used === 'audiveris' ? 'audiveris' : 'hybrid') as EngineMode,
+    };
+  } finally {
+    unlisten();
+  }
+}

@@ -1,0 +1,21 @@
+[package]
+name = "musiscan"
+version = "0.2.0"
+description = "MusiScan native cross-platform OMR & sheet music practice app (Windows, Android, iOS)"
+authors = ["MusiScan"]
+edition = "2021"
+
+[lib]
+name = "musiscan_lib"
+crate-type = ["staticlib", "cdylib", "rlib"]
+
+[build-dependencies]
+tauri-build = { version = "2", features = [] }
+
+[dependencies]
+tauri = { version = "2", features = [] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+base64 = "0.22"
+image = { version = "0.25", default-features = false, features = ["png", "jpeg", "webp"] }
+tempfile = "3"

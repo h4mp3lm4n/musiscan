@@ -148,8 +148,11 @@ export const App: React.FC = () => {
     }
 
     setBackendConnected(false);
-    const localCaps = localStore.getCapabilities();
-    const [list, tax] = await Promise.all([localStore.listProjects(), localStore.getTaxonomy()]);
+    const [localCaps, list, tax] = await Promise.all([
+      localStore.getCapabilitiesAsync(),
+      localStore.listProjects(),
+      localStore.getTaxonomy(),
+    ]);
     setCapabilities(localCaps);
     setSelectedEngine(localCaps.recommended_engine);
     setProjects(list);
