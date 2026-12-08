@@ -975,6 +975,15 @@ function _encodeSimplePNG(imageData) {
 // Exports
 // ═══════════════════════════════════════════════════════════════════════════
 
+if (typeof globalThis !== 'undefined') {
+  globalThis.CrispEmbedOCRWrapper = CrispEmbedOCRWrapper;
+  globalThis.CrispEmbedOCRPipeline = CrispEmbedOCRPipeline;
+  globalThis.CrispEmbedScanCleanup = CrispEmbedScanCleanup;
+  globalThis.CrispEmbedTextDetector = CrispEmbedTextDetector;
+  globalThis.CrispEmbedLayoutDetector = CrispEmbedLayoutDetector;
+  globalThis.CrispEmbedModelCache = CrispEmbedModelCache;
+}
+
 if (typeof module !== 'undefined' && module.exports) {
   module.exports = {
     CrispEmbedOCRWrapper,
