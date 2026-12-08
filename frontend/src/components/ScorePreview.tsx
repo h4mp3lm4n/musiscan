@@ -41,7 +41,7 @@ export const ScorePreview: React.FC<ScorePreviewProps> = ({
   // Audio playback state
   const [isPlaying, setIsPlaying] = useState(false);
   const [audioLoading, setAudioLoading] = useState(false);
-  const [tempoScale, setTempoScale] = useState(1.0);
+  const [bpm, setBpm] = useState(120);
   const [soundPreset, setSoundPreset] = useState<SoundPreset>('piano');
   const [currentTime, setCurrentTime] = useState(0);
   const [totalDuration, setTotalDuration] = useState(0);
@@ -184,7 +184,8 @@ export const ScorePreview: React.FC<ScorePreviewProps> = ({
       Tone.getTransport().cancel();
 
       let maxEnd = 0;
-      const scale = 1 / tempoScale;
+      const originalBpm = midi.header.tempos[0]?.bpm || 120;
+      const scale = originalBpm / bpm;
 
       midi.tracks.forEach((track) => {
         track.notes.forEach((n) => {
@@ -299,17 +300,17 @@ export const ScorePreview: React.FC<ScorePreviewProps> = ({
           </div>
 
           <div className="row gap-2 wrap">
-            <label className="audio-control" title="Abspielgeschwindigkeit anpassen">
+            <label className="audio-control" title="Wiedergabetempo in BPM einstellen">
               <Gauge size={14} className="muted" />
-              <span className="tiny muted">{Math.round(tempoScale * 100)}%</span>
+              <span className="tiny muted audio-bpm-label">{bpm} BPM</span>
               <input
                 type="range"
-                min={0.5}
-                max={1.5}
-                step={0.1}
-                value={tempoScale}
+                min={40}
+                max={220}
+                step={5}
+                value={bpm}
                 disabled={isPlaying}
-                onChange={(e) => setTempoScale(parseFloat(e.target.value))}
+                onChange={(e) => setBpm(parseInt(e.target.value, 10))}
               />
             </label>
 

@@ -620,8 +620,13 @@ h1, h2, h3, p {
   gap: 0.4rem;
 }
 
+.audio-bpm-label {
+  min-width: 52px;
+  font-variant-numeric: tabular-nums;
+}
+
 .audio-control input[type='range'] {
-  width: 78px;
+  width: 90px;
   accent-color: var(--sky);
 }
 
