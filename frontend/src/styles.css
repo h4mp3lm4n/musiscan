@@ -302,6 +302,9 @@ h1, h2, h3, p {
   overflow: hidden;
   display: flex;
   flex-direction: column;
+  /* Viewport-fitted so playback controls stay permanently pinned while sheet music auto-scrolls inside */
+  height: calc(100dvh - 128px);
+  min-height: 440px;
 }
 
 .practice-stage.is-fullscreen {
@@ -316,12 +319,14 @@ h1, h2, h3, p {
 }
 
 .stage-controls {
+  flex-shrink: 0;
   display: flex;
   flex-direction: column;
   gap: 0.55rem;
   padding: 0.7rem 0.95rem;
-  background: rgba(17, 24, 39, 0.96);
+  background: rgba(17, 24, 39, 0.98);
   border-bottom: 1px solid var(--border);
+  z-index: 10;
 }
 
 .stage-row-top {
@@ -1045,6 +1050,11 @@ h1, h2, h3, p {
 
   .view-container {
     padding: 0.75rem 0.75rem 5.2rem;
+  }
+
+  .practice-stage {
+    height: calc(100dvh - 150px);
+    min-height: 360px;
   }
 
   .card {

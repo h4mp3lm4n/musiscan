@@ -1,10 +1,9 @@
-/* Dedicated Web Worker for CrispEmbed SMT++ WASM OMR. */
+/* Dedicated Web Worker for Browser OMR.
+ * Terminated cleanly after each page so retries & re-scans never hit WASM heap/assertion issues.
+ */
 
 const SMT_GGUF_URL =
   'https://huggingface.co/cstr/smt-fp-grandstaff-GGUF/resolve/main/smt-fp-grandstaff-q8_0.gguf';
-
-let ocrInstance = null;
-let loaded = false;
 
 self.onmessage = async (event) => {
   const { id, type, imageBlob } = event.data || {};
@@ -15,40 +14,41 @@ self.onmessage = async (event) => {
   };
 
   try {
-    if (!loaded) {
-      postStatus('Schritt 1/5: WASM-Engine laden…');
-      self.CRISPEMBED_MODULE_OPTS = {
-        locateFile: (file) => './' + file,
-      };
-      importScripts('./crispembed_ocr.js', './crispembed-ocr.js');
-      loaded = true;
+    postStatus('Schritt 1/4: Notenerkennung wird vorbereitet…');
+    self.CRISPEMBED_MODULE_OPTS = {
+      locateFile: (file) => './' + file,
+    };
+    importScripts('./crispembed_ocr.js', './crispembed-ocr.js');
+
+    if (typeof CrispEmbedOCRWrapper === 'undefined') {
+      throw new Error('Notenerkennung konnte im Browser nicht geladen werden.');
     }
 
-    if (!ocrInstance) {
-      if (typeof CrispEmbedOCRWrapper === 'undefined') {
-        throw new Error('CrispEmbedOCRWrapper im Worker nicht verfügbar.');
-      }
-      postStatus('Schritt 2/5: SMT++ Modell laden (16 MB)…');
-      ocrInstance = await CrispEmbedOCRWrapper.create({
-        modelUrl: SMT_GGUF_URL,
-        maxTokens: 1536,
-        nThreads: 1,
-        onProgress: (p) => {
-          const pct = Math.max(0, Math.min(100, Math.round(p * 100)));
-          if (pct < 82) {
-            postStatus(`Schritt 2/5: SMT++ Modell laden (16 MB): ${pct} %`);
-          } else {
-            postStatus(`Schritt 3/5: WASM-Netzwerk initialisieren (${pct} %)…`);
-          }
-        },
-      });
-    }
-
-    postStatus('Schritt 4/5: Notensymbole & Stimmen erkennen (Vision-Encoder & Decoder)…');
-    const result = await ocrInstance.recognize(imageBlob, {
-      maxWidth: 1400,
-      maxHeight: 2000,
+    const ocr = await CrispEmbedOCRWrapper.create({
+      modelUrl: SMT_GGUF_URL,
+      maxTokens: 1200,
+      nThreads: 1,
+      onProgress: (p) => {
+        const pct = Math.max(0, Math.min(100, Math.round(p * 100)));
+        if (pct < 82) {
+          postStatus(`Schritt 1/4: Erkennung wird geladen (${pct} %)…`);
+        } else {
+          postStatus('Schritt 2/4: Notenblatt wird vorbereitet…');
+        }
+      },
     });
+
+    postStatus('Schritt 3/4: Noten, Takte & Tonhöhen werden ausgelesen…');
+    const result = await ocr.recognize(imageBlob, {
+      maxWidth: 1100,
+      maxHeight: 1500,
+    });
+
+    try {
+      ocr.dispose();
+    } catch (_) {
+      // ignore
+    }
 
     self.postMessage({
       id,

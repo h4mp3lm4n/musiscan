@@ -350,6 +350,12 @@ export const localStore = {
     return list.sort((a, b) => b.updated_at.localeCompare(a.updated_at));
   },
 
+  async resetDemos(): Promise<ProjectInfo[]> {
+    localStorage.removeItem(SEEDED_FLAG);
+    await ensureDemoSeeded();
+    return this.listProjects();
+  },
+
   async getTaxonomy(): Promise<LibraryTaxonomy> {
     const projects = await this.listProjects();
     const artists = new Map<string, string>();

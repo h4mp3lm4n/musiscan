@@ -27,12 +27,15 @@ function runWorkerRecognize(
   onStatus?: (msg: string) => void
 ): Promise<{ text: string; confidence: number }> {
   return new Promise((resolve, reject) => {
+    // Always start a fresh worker per page to guarantee zero WASM memory/assertion issues on re-scans
+    resetWorker();
     const worker = getOrCreateWorker();
     const id = ++reqCounter;
 
     const cleanup = () => {
       worker.removeEventListener('message', onMsg);
       worker.removeEventListener('error', onErr);
+      resetWorker();
     };
 
     const onMsg = (ev: MessageEvent) => {
@@ -45,16 +48,17 @@ function runWorkerRecognize(
         resolve({ text: data.text || '', confidence: data.confidence ?? 0 });
       } else if (data.type === 'error') {
         cleanup();
-        // Reset worker so a retry always starts with a clean WASM state (no stuck assertions)
-        resetWorker();
-        reject(new Error(data.error || 'WASM-OMR fehlgeschlagen.'));
+        reject(new Error(data.error || 'Notenerkennung fehlgeschlagen.'));
       }
     };
 
     const onErr = (ev: ErrorEvent) => {
       cleanup();
-      resetWorker();
-      reject(new Error(ev.message || 'WASM-Worker abgestürzt (wird beim nächsten Versuch neu gestartet).'));
+      reject(
+        new Error(
+          ev.message || 'Notenerkennung wurde unerwartet abgebrochen. Bitte erneut versuchen.'
+        )
+      );
     };
 
     worker.addEventListener('message', onMsg);
@@ -229,7 +233,7 @@ export async function recognizeImageInBrowser(
   const { text, confidence } = await runWorkerRecognize(imageBlob, onStatus);
   const kern = normalizeBekernToKern(text);
 
-  onStatus?.('Schritt 5/5: MusicXML & MIDI erzeugen…');
+  onStatus?.('Schritt 4/4: Notensatz (MusicXML) & Audio (MIDI) werden erstellt…');
   const musicxml = kernToMusicXml(kern);
 
   // Non-fatal MIDI export via Verovio (never aborts recognition if Verovio rejects quirky tokens)

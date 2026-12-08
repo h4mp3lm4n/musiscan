@@ -607,8 +607,27 @@ export const App: React.FC = () => {
                   className="btn btn-secondary btn-sm"
                   onClick={() => importInputRef.current?.click()}
                 >
-                  <Upload size={15} /> MusicXML / MIDI importieren
+                  <Upload size={15} /> Importieren
                 </button>
+                {!backendConnected && (
+                  <button
+                    className="btn btn-secondary btn-sm"
+                    onClick={async () => {
+                      setBusyMessage('Demo-Vorlagen werden wiederhergestellt…');
+                      try {
+                        const list = await localStore.resetDemos();
+                        setProjects(list);
+                        setActiveProject(list[0] ?? null);
+                        void refreshTaxonomy(false);
+                      } finally {
+                        setBusyMessage(null);
+                      }
+                    }}
+                    title="Alle Demo-Vorlagen auf den Ausgangszustand zurücksetzen"
+                  >
+                    <RefreshCw size={14} /> Demos zurücksetzen
+                  </button>
+                )}
               </div>
             </div>
 
@@ -706,22 +725,35 @@ export const App: React.FC = () => {
                         </div>
 
                         <div className="row gap-1 wrap">
-                          <span className="badge badge-pending">
-                            {proj.source_type === 'import'
-                              ? 'Import'
-                              : `${proj.pages.length} Seite(n)`}
-                          </span>
-                          {proj.total_measures > 0 && (
+                          {proj.pages.length > 0 ? (
+                            <span className="badge badge-pending">
+                              Vorlage ({proj.pages.length} S.)
+                            </span>
+                          ) : (
+                            <span className="badge badge-pending">Ohne Bild-Vorlage</span>
+                          )}
+                          {proj.has_merged_musicxml ? (
                             <span className="badge badge-done">
-                              {proj.total_measures} Takte · {proj.total_notes} Noten
+                              <CheckCircle2 size={11} /> MusicXML ({proj.total_measures} Takte)
+                            </span>
+                          ) : (
+                            <span className="badge badge-warn">
+                              <Clock size={11} /> Noch nicht erkannt
                             </span>
                           )}
-                          {proj.tags.map((t) => (
-                            <span key={t} className="mini-tag">
-                              {t}
-                            </span>
-                          ))}
+                          {proj.has_merged_midi && (
+                            <span className="badge badge-done">MIDI</span>
+                          )}
                         </div>
+                        {proj.tags.length > 0 && (
+                          <div className="row gap-1 wrap">
+                            {proj.tags.map((t) => (
+                              <span key={t} className="mini-tag">
+                                {t}
+                              </span>
+                            ))}
+                          </div>
+                        )}
 
                         <div className="library-card-actions">
                           <button
@@ -816,8 +848,18 @@ export const App: React.FC = () => {
                     onClick={() => void handleRecognizeAll(false)}
                     disabled={!!busyMessage || !activeEngineInfo?.available}
                   >
-                    <Play size={15} /> Alle erkennen ({activeEngineInfo?.short_label})
+                    <Play size={15} /> Erkennen
                   </button>
+                  {activeProject.pages.some((p) => p.status === 'done') && (
+                    <button
+                      className="btn btn-secondary btn-sm"
+                      onClick={() => void handleRecognizeAll(true)}
+                      disabled={!!busyMessage || !activeEngineInfo?.available}
+                      title="Alle Seiten erneut durch die Erkennung laufen lassen"
+                    >
+                      <RefreshCw size={14} /> Neu erkennen
+                    </button>
+                  )}
                   {activeProject.has_merged_musicxml && (
                     <button
                       className="btn btn-secondary btn-sm"
