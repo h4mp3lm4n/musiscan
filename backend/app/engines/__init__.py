@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import shutil
 import subprocess
+from app.engines.audiveris_engine import AudiverisEngine
 from app.engines.base import OMREngine
 from app.engines.homr_engine import HomrEngine
 from app.engines.smt_engine import SmtEngine
@@ -11,6 +12,7 @@ from app.models import EngineInfo, EngineMode, SystemCapabilities
 class EngineRegistry:
     def __init__(self) -> None:
         self._engines: dict[EngineMode, OMREngine] = {
+            "audiveris": AudiverisEngine(),
             "standard": HomrEngine(),
             "pro": SmtEngine(),
         }
@@ -19,7 +21,6 @@ class EngineRegistry:
         return self._engines[mode]
 
     def detect_gpu(self) -> tuple[bool, str | None]:
-        # 1. Try torch if installed
         try:
             import torch
             if torch.cuda.is_available():
@@ -27,7 +28,6 @@ class EngineRegistry:
         except Exception:
             pass
 
-        # 2. Fallback to nvidia-smi
         if shutil.which("nvidia-smi"):
             try:
                 out = subprocess.check_output(
@@ -44,7 +44,7 @@ class EngineRegistry:
     def get_capabilities(self) -> SystemCapabilities:
         has_gpu, gpu_name = self.detect_gpu()
         infos: list[EngineInfo] = []
-        for mode in ("standard", "pro"):
+        for mode in ("audiveris", "standard", "pro"):
             eng = self._engines[mode]
             avail, status_msg = eng.is_available()
             infos.append(
@@ -59,10 +59,13 @@ class EngineRegistry:
                     recommended_for=eng.recommended_for,
                 )
             )
+        # Prefer Audiveris when installed (highest accuracy for printed scores), else homr
+        audiveris_ok = any(i.id == "audiveris" and i.available for i in infos)
+        recommended: EngineMode = "audiveris" if audiveris_ok else "standard"
         return SystemCapabilities(
             has_gpu=has_gpu,
             gpu_name=gpu_name,
-            recommended_engine="standard",
+            recommended_engine=recommended,
             engines=infos,
         )
 

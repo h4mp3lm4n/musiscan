@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useRef, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   Camera,
   Cpu,
@@ -20,11 +20,22 @@ import {
   Smartphone,
   Layers,
   Eye,
+  Upload,
+  Search,
+  Award,
 } from 'lucide-react';
 import { api, getBackendOrigin, setBackendOrigin } from './api';
 import { CameraModal } from './components/CameraModal';
+import { ProjectMetadataEditor } from './components/ProjectMetadataEditor';
 import { ScorePreview } from './components/ScorePreview';
-import type { EngineMode, PageInfo, ProjectInfo, SystemCapabilities } from './types';
+import type {
+  EngineMode,
+  GroupByMode,
+  LibraryTaxonomy,
+  PageInfo,
+  ProjectInfo,
+  SystemCapabilities,
+} from './types';
 
 interface BeforeInstallPromptEvent extends Event {
   prompt: () => Promise<void>;
@@ -33,11 +44,20 @@ interface BeforeInstallPromptEvent extends Event {
 
 export const App: React.FC = () => {
   const [capabilities, setCapabilities] = useState<SystemCapabilities | null>(null);
+  const [taxonomy, setTaxonomy] = useState<LibraryTaxonomy>({
+    artists: [],
+    genres: ['Klassik', 'Pop', 'Jazz', 'Filmmusik', 'Etüde', 'Volkslied', 'Chor'],
+    tags: [],
+  });
   const [projects, setProjects] = useState<ProjectInfo[]>([]);
   const [activeProject, setActiveProject] = useState<ProjectInfo | null>(null);
-  const [selectedEngine, setSelectedEngine] = useState<EngineMode>('standard');
+  const [selectedEngine, setSelectedEngine] = useState<EngineMode>('audiveris');
   const [selectedPageId, setSelectedPageId] = useState<string | null>(null);
   const [previewMode, setPreviewMode] = useState<'merged' | 'page'>('merged');
+
+  // Library filtering & grouping
+  const [groupBy, setGroupBy] = useState<GroupByMode>('none');
+  const [searchQuery, setSearchQuery] = useState('');
 
   const [newProjectName, setNewProjectName] = useState('');
   const [showCamera, setShowCamera] = useState(false);
@@ -45,11 +65,19 @@ export const App: React.FC = () => {
   const [errorBanner, setErrorBanner] = useState<string | null>(null);
   const [isDragging, setIsDragging] = useState(false);
   const [installPrompt, setInstallPrompt] = useState<BeforeInstallPromptEvent | null>(null);
+
+  // Offline / GitHub Pages mode + local practice import
   const [backendConnected, setBackendConnected] = useState(true);
   const [backendUrlInput, setBackendUrlInput] = useState(getBackendOrigin());
   const [showDemo, setShowDemo] = useState(false);
+  const [localPracticeScore, setLocalPracticeScore] = useState<{
+    title: string;
+    xmlUrl: string;
+  } | null>(null);
 
   const fileInputRef = useRef<HTMLInputElement | null>(null);
+  const importInputRef = useRef<HTMLInputElement | null>(null);
+  const localImportInputRef = useRef<HTMLInputElement | null>(null);
 
   useEffect(() => {
     const handler = (e: Event) => {
@@ -60,13 +88,27 @@ export const App: React.FC = () => {
     return () => window.removeEventListener('beforeinstallprompt', handler);
   }, []);
 
+  const refreshTaxonomy = useCallback(async () => {
+    try {
+      const tax = await api.getTaxonomy();
+      setTaxonomy(tax);
+    } catch {
+      // ignore
+    }
+  }, []);
+
   const loadInitial = useCallback(async () => {
     setErrorBanner(null);
     try {
-      const [caps, list] = await Promise.all([api.getCapabilities(), api.listProjects()]);
+      const [caps, list, tax] = await Promise.all([
+        api.getCapabilities(),
+        api.listProjects(),
+        api.getTaxonomy(),
+      ]);
       setCapabilities(caps);
       setSelectedEngine(caps.recommended_engine);
       setProjects(list);
+      setTaxonomy(tax);
       setBackendConnected(true);
       setShowDemo(false);
       if (list.length > 0) {
@@ -78,15 +120,15 @@ export const App: React.FC = () => {
     }
   }, []);
 
+  useEffect(() => {
+    loadInitial();
+  }, [loadInitial]);
+
   const handleSaveBackendUrl = (e: React.FormEvent) => {
     e.preventDefault();
     setBackendOrigin(backendUrlInput);
     void loadInitial();
   };
-
-  useEffect(() => {
-    loadInitial();
-  }, [loadInitial]);
 
   const syncProject = (updated: ProjectInfo) => {
     setActiveProject(updated);
@@ -108,6 +150,10 @@ export const App: React.FC = () => {
 
   const handleCreateProject = async (e?: React.FormEvent) => {
     e?.preventDefault();
+    if (!backendConnected) {
+      setErrorBanner('Bitte verbinde zuerst das lokale OMR-Backend, um Projekte anzulegen.');
+      return;
+    }
     const name = newProjectName.trim() || `Partitur ${projects.length + 1}`;
     setErrorBanner(null);
     try {
@@ -116,6 +162,7 @@ export const App: React.FC = () => {
       setNewProjectName('');
       setSelectedPageId(null);
       setPreviewMode('merged');
+      void refreshTaxonomy();
     } catch (err) {
       setErrorBanner(err instanceof Error ? err.message : 'Projekt konnte nicht erstellt werden.');
     }
@@ -132,6 +179,7 @@ export const App: React.FC = () => {
         setActiveProject(remaining[0] ?? null);
         setSelectedPageId(null);
       }
+      void refreshTaxonomy();
     } catch (err) {
       setErrorBanner(err instanceof Error ? err.message : 'Löschen fehlgeschlagen.');
     }
@@ -139,12 +187,18 @@ export const App: React.FC = () => {
 
   const ensureProjectAndUpload = async (files: File[]) => {
     if (files.length === 0) return;
+    if (!backendConnected) {
+      setErrorBanner(
+        'Für Kamera-Scans & Bilderkennung muss dein lokales MusiScan-Backend verbunden sein (z. B. http://localhost:8000).'
+      );
+      return;
+    }
     setErrorBanner(null);
     setBusyMessage(`${files.length} Datei(en) werden hinzugefügt…`);
     try {
       let target = activeProject;
       if (!target) {
-        const baseName = files[0].name.replace(/\.[^.]+$/, '') || 'Neues Notenprojekt';
+        const baseName = files[0].name.replace(/\.[^.]+$/, '') || 'Neuer Scan';
         target = await api.createProject(baseName);
       }
       const updated = await api.uploadPages(target.id, files);
@@ -154,6 +208,39 @@ export const App: React.FC = () => {
       }
     } catch (err) {
       setErrorBanner(err instanceof Error ? err.message : 'Upload fehlgeschlagen.');
+    } finally {
+      setBusyMessage(null);
+    }
+  };
+
+  const handleImportScoreFile = async (e: React.ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
+    e.target.value = '';
+    if (!file) return;
+
+    // If offline/GitHub Pages: allow direct browser-only MusicXML practice!
+    if (!backendConnected) {
+      if (!file.name.toLowerCase().endsWith('.xml') && !file.name.toLowerCase().endsWith('.musicxml')) {
+        setErrorBanner('Im Browser-Modus ohne Backend werden .musicxml / .xml Dateien direkt unterstützt.');
+        return;
+      }
+      if (localPracticeScore?.xmlUrl) URL.revokeObjectURL(localPracticeScore.xmlUrl);
+      const url = URL.createObjectURL(file);
+      setLocalPracticeScore({ title: file.name.replace(/\.[^.]+$/, ''), xmlUrl: url });
+      return;
+    }
+
+    setErrorBanner(null);
+    setBusyMessage(`Importiere „${file.name}“…`);
+    try {
+      const baseName = file.name.replace(/\.[^.]+$/, '') || 'Importiertes Stück';
+      const target = await api.createProject(baseName, { source_type: 'import' });
+      const updated = await api.importScore(target.id, file);
+      syncProject(updated);
+      setPreviewMode('merged');
+      void refreshTaxonomy();
+    } catch (err) {
+      setErrorBanner(err instanceof Error ? err.message : 'Import fehlgeschlagen.');
     } finally {
       setBusyMessage(null);
     }
@@ -169,7 +256,10 @@ export const App: React.FC = () => {
     e.preventDefault();
     setIsDragging(false);
     const list = Array.from(e.dataTransfer.files).filter(
-      (f) => f.type.startsWith('image/') || f.type === 'application/pdf' || f.name.toLowerCase().endsWith('.pdf')
+      (f) =>
+        f.type.startsWith('image/') ||
+        f.type === 'application/pdf' ||
+        f.name.toLowerCase().endsWith('.pdf')
     );
     void ensureProjectAndUpload(list);
   };
@@ -186,7 +276,9 @@ export const App: React.FC = () => {
       });
       syncProject(updated);
     } catch (err) {
-      setErrorBanner(err instanceof Error ? err.message : 'Reihenfolge konnte nicht geändert werden.');
+      setErrorBanner(
+        err instanceof Error ? err.message : 'Reihenfolge konnte nicht geändert werden.'
+      );
     }
   };
 
@@ -206,10 +298,9 @@ export const App: React.FC = () => {
   const handleRecognizeAll = async (force = false) => {
     if (!activeProject || activeProject.pages.length === 0) return;
     setErrorBanner(null);
-    const engineLabel =
-      selectedEngine === 'standard' ? 'Standard (homr)' : 'Handschrift / Pro (SMT++)';
+    const engineLabel = activeEngineInfo?.short_label ?? selectedEngine;
     setBusyMessage(
-      `Erkenne ${activeProject.pages.length} Seite(n) mit ${engineLabel}… Das kann pro Seite ca. 10–30 Sekunden dauern.`
+      `Erkenne ${activeProject.pages.length} Seite(n) mit ${engineLabel}… Bitte kurz warten.`
     );
     try {
       const updated = await api.recognizeProject(activeProject.id, selectedEngine, force);
@@ -239,6 +330,49 @@ export const App: React.FC = () => {
     }
   };
 
+  // Filtered & grouped library view
+  const groupedProjects = useMemo(() => {
+    const q = searchQuery.trim().toLowerCase();
+    const filtered = projects.filter((p) => {
+      if (!q) return true;
+      return (
+        p.name.toLowerCase().includes(q) ||
+        p.artist.toLowerCase().includes(q) ||
+        p.genre.toLowerCase().includes(q) ||
+        p.tags.some((t) => t.toLowerCase().includes(q))
+      );
+    });
+
+    if (groupBy === 'none') {
+      return [{ label: `Alle Stücke (${filtered.length})`, items: filtered }];
+    }
+
+    const map = new Map<string, ProjectInfo[]>();
+    const pushTo = (key: string, proj: ProjectInfo) => {
+      const list = map.get(key) ?? [];
+      list.push(proj);
+      map.set(key, list);
+    };
+
+    for (const p of filtered) {
+      if (groupBy === 'artist') {
+        pushTo(p.artist.trim() || 'Ohne Interpret', p);
+      } else if (groupBy === 'genre') {
+        pushTo(p.genre.trim() || 'Ohne Kategorie', p);
+      } else if (groupBy === 'tag') {
+        if (p.tags.length === 0) {
+          pushTo('Ohne Tag', p);
+        } else {
+          for (const t of p.tags) pushTo(t, p);
+        }
+      }
+    }
+
+    return Array.from(map.entries())
+      .sort(([a], [b]) => a.localeCompare(b, 'de'))
+      .map(([label, items]) => ({ label, items }));
+  }, [projects, searchQuery, groupBy]);
+
   const selectedPage =
     activeProject?.pages.find((p) => p.id === selectedPageId) ?? activeProject?.pages[0] ?? null;
 
@@ -246,7 +380,7 @@ export const App: React.FC = () => {
 
   return (
     <div className="app-shell">
-      {/* Top Header */}
+      {/* Top Header with Quick Camera Scan & Import */}
       <header className="topbar">
         <div className="brand">
           <div className="brand-icon">
@@ -254,21 +388,44 @@ export const App: React.FC = () => {
           </div>
           <div>
             <h1>MusiScan</h1>
-            <span className="subtitle">Noten-OCR zu MusicXML &amp; MIDI</span>
+            <span className="subtitle">Noten-OCR, Bibliothek &amp; Übe-Player</span>
           </div>
         </div>
 
         <div className="row gap-2 wrap">
+          <button
+            className="btn btn-primary btn-sm"
+            onClick={() => setShowCamera(true)}
+            title="Direkt mit der Kamera eine Partitur scannen"
+          >
+            <Camera size={16} /> Neuer Kamera-Scan
+          </button>
+
+          <input
+            ref={importInputRef}
+            type="file"
+            accept=".musicxml,.mxl,.xml,.mid,.midi"
+            style={{ display: 'none' }}
+            onChange={handleImportScoreFile}
+          />
+          <button
+            className="btn btn-secondary btn-sm"
+            onClick={() => importInputRef.current?.click()}
+            title="Vorhandene MusicXML- oder MIDI-Datei zum Üben importieren"
+          >
+            <Upload size={15} /> MusicXML / MIDI importieren
+          </button>
+
           {capabilities && (
             <div className="chip" title="Hardware-Status des OMR-Backends">
               <Cpu size={14} />
-              {capabilities.has_gpu ? `GPU: ${capabilities.gpu_name}` : 'CPU-Modus (ONNX)'}
+              {capabilities.has_gpu ? `GPU: ${capabilities.gpu_name}` : 'CPU'}
             </div>
           )}
 
           {installPrompt && (
-            <button className="btn btn-primary btn-sm" onClick={handleInstallPwa}>
-              <Smartphone size={15} /> Als App installieren
+            <button className="btn btn-secondary btn-sm" onClick={handleInstallPwa}>
+              <Smartphone size={15} /> App installieren
             </button>
           )}
         </div>
@@ -292,80 +449,134 @@ export const App: React.FC = () => {
       )}
 
       <div className="layout">
-        {/* Sidebar: Multi-Page Projects */}
+        {/* Sidebar: Grouped Music Library */}
         <aside className="sidebar">
           <div className="sidebar-section">
-            <h2>Projekte</h2>
+            <h2>Noten-Bibliothek</h2>
             <form onSubmit={handleCreateProject} className="new-project-form">
               <input
                 type="text"
-                placeholder="Neues Stück / Projekt…"
+                placeholder="Neues Stück anlegen…"
                 value={newProjectName}
                 onChange={(e) => setNewProjectName(e.target.value)}
               />
-              <button type="submit" className="btn btn-primary btn-icon-only" title="Neues Projekt anlegen">
+              <button
+                type="submit"
+                className="btn btn-primary btn-icon-only"
+                title="Neues Projekt anlegen"
+              >
                 <FolderPlus size={18} />
               </button>
             </form>
           </div>
 
+          <div className="library-controls">
+            <div className="search-box">
+              <Search size={14} className="muted" />
+              <input
+                type="text"
+                placeholder="Suchen (Titel, Interpret, Tag)…"
+                value={searchQuery}
+                onChange={(e) => setSearchQuery(e.target.value)}
+              />
+            </div>
+
+            <div className="group-tabs">
+              {(
+                [
+                  ['none', 'Alle'],
+                  ['artist', 'Interpret'],
+                  ['genre', 'Art'],
+                  ['tag', 'Tags'],
+                ] as [GroupByMode, string][]
+              ).map(([mode, label]) => (
+                <button
+                  key={mode}
+                  type="button"
+                  className={groupBy === mode ? 'active' : ''}
+                  onClick={() => setGroupBy(mode)}
+                >
+                  {label}
+                </button>
+              ))}
+            </div>
+          </div>
+
           <div className="project-list">
             {projects.length === 0 ? (
               <p className="muted small">
-                Noch kein Projekt vorhanden. Lege eins an oder lade direkt Notenbilder / PDFs hoch.
+                Noch kein Stück in der Bibliothek. Starte einen Kamera-Scan oder importiere
+                Bilder/PDF/MusicXML.
               </p>
             ) : (
-              projects.map((proj) => {
-                const isActive = activeProject?.id === proj.id;
-                const doneCount = proj.pages.filter((p) => p.status === 'done').length;
-                return (
-                  <div
-                    key={proj.id}
-                    className={`project-item ${isActive ? 'active' : ''}`}
-                    onClick={() => {
-                      setActiveProject(proj);
-                      setSelectedPageId(proj.pages[0]?.id ?? null);
-                    }}
-                  >
-                    <div className="project-item-main">
-                      <FileMusic size={17} className={isActive ? 'text-sky' : 'muted'} />
-                      <div className="project-item-text">
-                        <strong>{proj.name}</strong>
-                        <span className="muted tiny">
-                          {proj.pages.length} Seite(n) · {doneCount} erkannt
-                          {proj.total_measures > 0 ? ` · ${proj.total_measures} Takte` : ''}
-                        </span>
+              groupedProjects.map((group) => (
+                <div key={group.label} className="project-group">
+                  {groupBy !== 'none' && <div className="group-heading">{group.label}</div>}
+                  {group.items.map((proj) => {
+                    const isActive = activeProject?.id === proj.id;
+                    return (
+                      <div
+                        key={`${group.label}-${proj.id}`}
+                        className={`project-item ${isActive ? 'active' : ''}`}
+                        onClick={() => {
+                          setActiveProject(proj);
+                          setSelectedPageId(proj.pages[0]?.id ?? null);
+                        }}
+                      >
+                        <div className="project-item-main">
+                          <FileMusic size={17} className={isActive ? 'text-sky' : 'muted'} />
+                          <div className="project-item-text">
+                            <strong>{proj.name}</strong>
+                            <span className="muted tiny">
+                              {proj.artist ? `${proj.artist} · ` : ''}
+                              {proj.source_type === 'import'
+                                ? 'Import'
+                                : `${proj.pages.length} Seite(n)`}
+                              {proj.total_measures > 0 ? ` · ${proj.total_measures} Takte` : ''}
+                            </span>
+                            {proj.tags.length > 0 && (
+                              <div className="row gap-1 wrap" style={{ marginTop: 3 }}>
+                                {proj.tags.slice(0, 3).map((t) => (
+                                  <span key={t} className="mini-tag">
+                                    {t}
+                                  </span>
+                                ))}
+                              </div>
+                            )}
+                          </div>
+                        </div>
+                        <button
+                          className="btn-icon danger-hover"
+                          title="Projekt löschen"
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            void handleDeleteProject(proj.id);
+                          }}
+                        >
+                          <Trash2 size={15} />
+                        </button>
                       </div>
-                    </div>
-                    <button
-                      className="btn-icon danger-hover"
-                      title="Projekt löschen"
-                      onClick={(e) => {
-                        e.stopPropagation();
-                        void handleDeleteProject(proj.id);
-                      }}
-                    >
-                      <Trash2 size={15} />
-                    </button>
-                  </div>
-                );
-              })
+                    );
+                  })}
+                </div>
+              ))
             )}
           </div>
         </aside>
 
         {/* Main Workspace */}
         <main className="main">
-          {/* GitHub Pages / Offline-Backend Helper & Demo */}
+          {/* GitHub Pages / Offline-Backend Helper & Practice Demo */}
           {!backendConnected && (
             <section className="card">
               <div className="card-header">
-                <h3>OMR-Backend verbinden oder Live-Demo testen</h3>
+                <h3>OMR-Backend verbinden oder direkt im Browser üben</h3>
                 <p className="muted small">
-                  GitHub Pages hostet die installierbare Web-App (PWA). Für eigene Scans verbinde
-                  dein lokales MusiScan-Backend (z. B. <code>http://localhost:8000</code> via{' '}
-                  <code>.\start.ps1</code>) – oder teste direkt unten unseren echten{' '}
-                  <strong>homr</strong>-Scan von Bachs Fuge (28 Takte, 695 Noten) inkl. Audio-Player!
+                  Für eigene <strong>Kamera-Scans &amp; PDF-OCR</strong> verbinde dein lokales
+                  MusiScan-Backend (<code>.\start.ps1</code> → <code>http://localhost:8000</code>).
+                  Du kannst aber auch <strong>ohne Backend</strong> sofort jede eigene{' '}
+                  <code>.musicxml</code>-Datei zum Üben (mit laufendem Noten-Indikator &amp; BPM)
+                  laden!
                 </p>
               </div>
               <form onSubmit={handleSaveBackendUrl} className="row gap-2 wrap">
@@ -374,63 +585,105 @@ export const App: React.FC = () => {
                   placeholder="http://localhost:8000"
                   value={backendUrlInput}
                   onChange={(e) => setBackendUrlInput(e.target.value)}
-                  style={{
-                    flex: '1 1 240px',
-                    background: 'var(--bg)',
-                    border: '1px solid var(--border)',
-                    color: 'var(--text)',
-                    borderRadius: 8,
-                    padding: '0.5rem 0.7rem',
-                  }}
+                  className="url-input"
                 />
                 <button type="submit" className="btn btn-primary btn-sm">
                   Backend verbinden
+                </button>
+                <input
+                  ref={localImportInputRef}
+                  type="file"
+                  accept=".musicxml,.xml"
+                  style={{ display: 'none' }}
+                  onChange={handleImportScoreFile}
+                />
+                <button
+                  type="button"
+                  className="btn btn-secondary btn-sm"
+                  onClick={() => localImportInputRef.current?.click()}
+                >
+                  <Upload size={14} /> Eigene MusicXML im Browser üben
                 </button>
                 <button
                   type="button"
                   className="btn btn-secondary btn-sm"
                   onClick={() => setShowDemo((v) => !v)}
                 >
-                  {showDemo ? 'Demo ausblenden' : 'Bach-Demo anzeigen'}
+                  {showDemo ? 'Demo ausblenden' : 'Demo anzeigen'}
                 </button>
               </form>
             </section>
           )}
 
-          {showDemo && !backendConnected && (
+          {localPracticeScore && !backendConnected && (
+            <section className="card">
+              <ScorePreview
+                title={`Übe-Modus: ${localPracticeScore.title}`}
+                musicXmlUrl={localPracticeScore.xmlUrl}
+                midiUrl={null}
+                cacheKey={localPracticeScore.xmlUrl}
+              />
+            </section>
+          )}
+
+          {showDemo && !backendConnected && !localPracticeScore && (
             <section className="card">
               <div className="card-header">
-                <h3>Demo-Ergebnis: J. S. Bach – Wohltemperiertes Klavier II (Fuga in As-Dur)</h3>
+                <h3>Demo-Vorschau &amp; Übe-Player: Beethoven – Für Elise (100 % MIDI-Abgleich)</h3>
                 <span className="muted small">
-                  Erkannt mit MusiScan Standard-Engine (homr ONNX): 2 Stimmen, 28 Takte, 695 Noten.
+                  Echter OMR-Scan von Seite 1 (abgeglichen gegen Original-MIDI: 100 % Tonhöhen-Treffer
+                  auf den ersten 60 Noten). Teste den laufenden Noten-Cursor, Live-BPM und die
+                  realistischen Instrumente!
                 </span>
               </div>
               <div className="compare-grid">
                 <div className="original-pane">
-                  <div className="pane-title">Original-Scan (Wikimedia Commons)</div>
+                  <div className="pane-title">Original-Scan: Beethoven – Für Elise (Seite 1)</div>
                   <img
-                    src="./demo/bach_fuga.jpg"
-                    alt="Bach Fuga Original-Scan"
+                    src="./demo/fur_elise.png"
+                    alt="Beethoven Für Elise Original-Scan"
                     className="original-full-img"
                   />
                 </div>
                 <ScorePreview
-                  title="Erkanntes Ergebnis (MusicXML + Audio)"
-                  musicXmlUrl="./demo/bach_fuga.musicxml"
-                  midiUrl="./demo/bach_fuga.mid"
-                  cacheKey="demo-bach-v1"
+                  title="Erkanntes Ergebnis: Für Elise (MusicXML + Übe-Player)"
+                  musicXmlUrl="./demo/fur_elise.musicxml"
+                  midiUrl="./demo/fur_elise.mid"
+                  cacheKey="demo-fur-elise-v1"
                 />
               </div>
             </section>
           )}
 
-          {/* Engine Mode Selector (2-Modi-Konzept) */}
+          {/* Active Project Metadata & Smart Tagging */}
+          {activeProject && backendConnected && (
+            <section className="card">
+              <div className="card-header row between wrap gap-2">
+                <h3>Stück-Details &amp; Gruppierung</h3>
+                <span className="muted tiny">
+                  Alle Scans, MusicXML &amp; MIDI sind in diesem Projekt gebündelt.
+                </span>
+              </div>
+              <ProjectMetadataEditor
+                project={activeProject}
+                taxonomy={taxonomy}
+                onSave={async (patch) => {
+                  const updated = await api.updateProject(activeProject.id, patch);
+                  syncProject(updated);
+                  void refreshTaxonomy();
+                }}
+              />
+            </section>
+          )}
+
+          {/* Engine Mode Selector (Audiveris Precision + homr Fast + SMT++ Handwriting) */}
           {capabilities && (
             <section className="card">
               <div className="card-header">
-                <h3>1. OMR-Erkennungsmodus wählen</h3>
+                <h3>OMR-Erkennungsmodus</h3>
                 <span className="muted small">
-                  Du kannst jederzeit einzelne Seiten mit dem jeweils anderen Modus neu erkennen.
+                  Für gedruckte Partituren &amp; hohe Tonhöhen-Genauigkeit empfehlen wir{' '}
+                  <strong>Präzision (Audiveris)</strong>.
                 </span>
               </div>
               <div className="engine-grid">
@@ -447,7 +700,9 @@ export const App: React.FC = () => {
                     >
                       <div className="row between">
                         <div className="row gap-2">
-                          {eng.id === 'standard' ? (
+                          {eng.id === 'audiveris' ? (
+                            <Award size={18} className="text-green" />
+                          ) : eng.id === 'standard' ? (
                             <Cpu size={18} className="text-sky" />
                           ) : (
                             <Sparkles size={18} className="text-violet" />
@@ -473,62 +728,62 @@ export const App: React.FC = () => {
           )}
 
           {/* Upload & Camera Dropzone */}
-          <section
-            className={`card dropzone ${isDragging ? 'dragging' : ''}`}
-            onDragOver={(e) => {
-              e.preventDefault();
-              setIsDragging(true);
-            }}
-            onDragLeave={() => setIsDragging(false)}
-            onDrop={handleDrop}
-          >
-            <div className="dropzone-content">
-              <div className="dropzone-info">
-                <h3>
-                  2. Notenblätter hinzufügen
-                  {activeProject ? ` → „${activeProject.name}“` : ''}
-                </h3>
-                <p className="muted small">
-                  Lade mehrere einzelne Bilder (JPG, PNG, WebP), mehrseitige PDFs oder fotografiere
-                  Seiten direkt mit der Kamera. Alle Seiten werden zu einer Partitur zusammengeführt.
-                </p>
-              </div>
+          {backendConnected && (
+            <section
+              className={`card dropzone ${isDragging ? 'dragging' : ''}`}
+              onDragOver={(e) => {
+                e.preventDefault();
+                setIsDragging(true);
+              }}
+              onDragLeave={() => setIsDragging(false)}
+              onDrop={handleDrop}
+            >
+              <div className="dropzone-content">
+                <div className="dropzone-info">
+                  <h3>
+                    Notenblätter hinzufügen
+                    {activeProject ? ` → „${activeProject.name}“` : ''}
+                  </h3>
+                  <p className="muted small">
+                    Mehrere Einzelbilder (JPG, PNG), mehrseitige PDFs oder direkt per Kamera
+                    hinzufügen. Alle Seiten werden automatisch zu einer Partitur zusammengeführt.
+                  </p>
+                </div>
 
-              <div className="row gap-2 wrap">
-                <input
-                  ref={fileInputRef}
-                  type="file"
-                  multiple
-                  accept="image/*,application/pdf,.pdf"
-                  style={{ display: 'none' }}
-                  onChange={handleFileChange}
-                />
-                <button
-                  className="btn btn-primary"
-                  onClick={() => fileInputRef.current?.click()}
-                  disabled={!!busyMessage}
-                >
-                  <ImagePlus size={18} /> Bilder / PDF wählen
-                </button>
-                <button
-                  className="btn btn-secondary"
-                  onClick={() => setShowCamera(true)}
-                  disabled={!!busyMessage}
-                >
-                  <Camera size={18} /> Kamera-Scan
-                </button>
+                <div className="row gap-2 wrap">
+                  <input
+                    ref={fileInputRef}
+                    type="file"
+                    multiple
+                    accept="image/*,application/pdf,.pdf"
+                    style={{ display: 'none' }}
+                    onChange={handleFileChange}
+                  />
+                  <button
+                    className="btn btn-primary"
+                    onClick={() => setShowCamera(true)}
+                    disabled={!!busyMessage}
+                  >
+                    <Camera size={18} /> Kamera-Scan
+                  </button>
+                  <button
+                    className="btn btn-secondary"
+                    onClick={() => fileInputRef.current?.click()}
+                    disabled={!!busyMessage}
+                  >
+                    <ImagePlus size={18} /> Bilder / PDF wählen
+                  </button>
+                </div>
               </div>
-            </div>
-          </section>
+            </section>
+          )}
 
           {/* Pages List + Recognize Action */}
           {activeProject && activeProject.pages.length > 0 && (
             <section className="card">
               <div className="card-header row between wrap gap-2">
                 <div>
-                  <h3>
-                    3. Seiten im Projekt ({activeProject.pages.length})
-                  </h3>
+                  <h3>Seiten im Projekt ({activeProject.pages.length})</h3>
                   <span className="muted small">
                     Reihenfolge bestimmt die Zusammenführung in MusicXML &amp; MIDI.
                   </span>
@@ -540,14 +795,13 @@ export const App: React.FC = () => {
                     onClick={() => void handleRecognizeAll(false)}
                     disabled={!!busyMessage || !activeEngineInfo?.available}
                   >
-                    <Play size={16} /> Alle Seiten erkennen ({activeEngineInfo?.short_label})
+                    <Play size={16} /> Alle erkennen ({activeEngineInfo?.short_label})
                   </button>
                   {activeProject.pages.some((p) => p.status === 'done') && (
                     <button
                       className="btn btn-secondary"
                       onClick={() => void handleRecognizeAll(true)}
                       disabled={!!busyMessage || !activeEngineInfo?.available}
-                      title="Alle Seiten mit dem aktuell gewählten Modus erneut erkennen"
                     >
                       <RefreshCw size={15} /> Alle neu erkennen
                     </button>
@@ -585,7 +839,8 @@ export const App: React.FC = () => {
                         <div className="row gap-1 wrap">
                           {page.status === 'done' && (
                             <span className="badge badge-done">
-                              <CheckCircle2 size={12} /> {page.measure_count} Takte · {page.note_count} Noten
+                              <CheckCircle2 size={12} /> {page.measure_count} Takte ·{' '}
+                              {page.note_count} Noten
                             </span>
                           )}
                           {page.status === 'pending' && (
@@ -620,7 +875,7 @@ export const App: React.FC = () => {
                               className="btn-icon"
                               disabled={index === 0 || !!busyMessage}
                               onClick={() => void handleMovePage(index, -1)}
-                              title="Nach vorne verschieben"
+                              title="Nach vorne"
                             >
                               <ArrowUp size={14} />
                             </button>
@@ -628,7 +883,7 @@ export const App: React.FC = () => {
                               className="btn-icon"
                               disabled={index === activeProject.pages.length - 1 || !!busyMessage}
                               onClick={() => void handleMovePage(index, 1)}
-                              title="Nach hinten verschieben"
+                              title="Nach hinten"
                             >
                               <ArrowDown size={14} />
                             </button>
@@ -660,29 +915,31 @@ export const App: React.FC = () => {
             </section>
           )}
 
-          {/* Result & Live MusicXML/MIDI Preview */}
+          {/* Result & Synchronized Practice Player */}
           {activeProject &&
             (activeProject.has_merged_musicxml || selectedPage?.has_musicxml) && (
               <section className="card">
                 <div className="card-header row between wrap gap-2">
                   <div className="row gap-2 wrap">
-                    <h3>4. Ergebnis, Vorschau &amp; Export</h3>
-                    <div className="segmented">
-                      <button
-                        className={previewMode === 'merged' ? 'active' : ''}
-                        onClick={() => setPreviewMode('merged')}
-                        disabled={!activeProject.has_merged_musicxml}
-                      >
-                        <Layers size={14} /> Gesamtes Stück ({activeProject.total_measures} Takte)
-                      </button>
-                      <button
-                        className={previewMode === 'page' ? 'active' : ''}
-                        onClick={() => setPreviewMode('page')}
-                        disabled={!selectedPage?.has_musicxml}
-                      >
-                        <Eye size={14} /> Einzelseite + Originalvergleich
-                      </button>
-                    </div>
+                    <h3>Noten-Vorschau, Übe-Player &amp; Export</h3>
+                    {activeProject.pages.length > 0 && (
+                      <div className="segmented">
+                        <button
+                          className={previewMode === 'merged' ? 'active' : ''}
+                          onClick={() => setPreviewMode('merged')}
+                          disabled={!activeProject.has_merged_musicxml}
+                        >
+                          <Layers size={14} /> Gesamtes Stück ({activeProject.total_measures} Takte)
+                        </button>
+                        <button
+                          className={previewMode === 'page' ? 'active' : ''}
+                          onClick={() => setPreviewMode('page')}
+                          disabled={!selectedPage?.has_musicxml}
+                        >
+                          <Eye size={14} /> Einzelseite + Original
+                        </button>
+                      </div>
+                    )}
                   </div>
 
                   {activeProject.has_merged_musicxml && (
@@ -709,7 +966,7 @@ export const App: React.FC = () => {
 
                 {previewMode === 'merged' && activeProject.has_merged_musicxml ? (
                   <ScorePreview
-                    title={`${activeProject.name} (Zusammengeführt · ${activeProject.total_notes} Noten)`}
+                    title={`${activeProject.name} (${activeProject.total_notes} Noten)`}
                     musicXmlUrl={api.mergedMusicXmlUrl(activeProject.id)}
                     midiUrl={
                       activeProject.has_merged_midi ? api.mergedMidiUrl(activeProject.id) : null

@@ -36,10 +36,19 @@ def analyze_musicxml(musicxml_path: Path) -> dict[str, int]:
 
 
 def musicxml_to_midi(musicxml_path: Path, output_midi_path: Path) -> Path:
-    """Convert a MusicXML file to a standard MIDI (.mid) file."""
+    """Convert a MusicXML file to a standard MIDI (.mid) file, gracefully handling malformed repeats."""
+    from music21 import bar, repeat
+
     score = converter.parse(str(musicxml_path))
     output_midi_path.parent.mkdir(parents=True, exist_ok=True)
-    score.write("midi", fp=str(output_midi_path))
+    try:
+        score.write("midi", fp=str(output_midi_path))
+    except repeat.ExpanderException:
+        # Strip malformed repeat brackets/barlines that OMR engines sometimes emit
+        for el in list(score.recurse().getElementsByClass((repeat.RepeatMark, bar.Repeat))):
+            if el.activeSite is not None:
+                el.activeSite.remove(el)
+        score.write("midi", fp=str(output_midi_path))
     return output_midi_path
 
 

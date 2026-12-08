@@ -4,8 +4,9 @@ from datetime import datetime
 from typing import Literal, Optional
 from pydantic import BaseModel, Field
 
-EngineMode = Literal["standard", "pro"]
+EngineMode = Literal["audiveris", "standard", "pro"]
 PageStatus = Literal["pending", "processing", "done", "error"]
+SourceType = Literal["scan", "import"]
 
 
 class EngineInfo(BaseModel):
@@ -24,6 +25,12 @@ class SystemCapabilities(BaseModel):
     gpu_name: Optional[str] = None
     recommended_engine: EngineMode = "standard"
     engines: list[EngineInfo]
+
+
+class LibraryTaxonomy(BaseModel):
+    artists: list[str] = Field(default_factory=list)
+    genres: list[str] = Field(default_factory=list)
+    tags: list[str] = Field(default_factory=list)
 
 
 class PageInfo(BaseModel):
@@ -46,6 +53,10 @@ class PageInfo(BaseModel):
 class ProjectInfo(BaseModel):
     id: str
     name: str
+    artist: str = ""
+    genre: str = ""
+    tags: list[str] = Field(default_factory=list)
+    source_type: SourceType = "scan"
     created_at: str = Field(default_factory=lambda: datetime.now().isoformat(timespec="seconds"))
     updated_at: str = Field(default_factory=lambda: datetime.now().isoformat(timespec="seconds"))
     pages: list[PageInfo] = Field(default_factory=list)
@@ -57,13 +68,20 @@ class ProjectInfo(BaseModel):
 
 class CreateProjectRequest(BaseModel):
     name: str = Field(default="Neues Notenprojekt", min_length=1, max_length=120)
+    artist: str = Field(default="", max_length=120)
+    genre: str = Field(default="", max_length=80)
+    tags: list[str] = Field(default_factory=list)
+    source_type: SourceType = "scan"
 
 
 class UpdateProjectRequest(BaseModel):
     name: Optional[str] = Field(default=None, min_length=1, max_length=120)
+    artist: Optional[str] = Field(default=None, max_length=120)
+    genre: Optional[str] = Field(default=None, max_length=80)
+    tags: Optional[list[str]] = None
     page_order: Optional[list[str]] = None
 
 
 class RecognizeRequest(BaseModel):
-    engine: EngineMode = "standard"
+    engine: EngineMode = "audiveris"
     force: bool = False

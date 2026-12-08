@@ -1,5 +1,7 @@
-export type EngineMode = 'standard' | 'pro';
+export type EngineMode = 'audiveris' | 'standard' | 'pro';
 export type PageStatus = 'pending' | 'processing' | 'done' | 'error';
+export type SourceType = 'scan' | 'import';
+export type GroupByMode = 'none' | 'artist' | 'genre' | 'tag';
 
 export interface EngineInfo {
   id: EngineMode;
@@ -17,6 +19,12 @@ export interface SystemCapabilities {
   gpu_name: string | null;
   recommended_engine: EngineMode;
   engines: EngineInfo[];
+}
+
+export interface LibraryTaxonomy {
+  artists: string[];
+  genres: string[];
+  tags: string[];
 }
 
 export interface PageInfo {
@@ -39,6 +47,10 @@ export interface PageInfo {
 export interface ProjectInfo {
   id: string;
   name: string;
+  artist: string;
+  genre: string;
+  tags: string[];
+  source_type: SourceType;
   created_at: string;
   updated_at: string;
   pages: PageInfo[];

@@ -7,7 +7,7 @@ from datetime import datetime
 from pathlib import Path
 from PIL import Image, ImageOps
 
-from app.models import PageInfo, ProjectInfo
+from app.models import LibraryTaxonomy, PageInfo, ProjectInfo, SourceType
 
 DATA_ROOT = Path(__file__).resolve().parent.parent / "data" / "projects"
 
@@ -74,11 +74,51 @@ class ProjectStorage:
         )
         return project
 
-    def create_project(self, name: str) -> ProjectInfo:
+    def create_project(
+        self,
+        name: str,
+        artist: str = "",
+        genre: str = "",
+        tags: list[str] | None = None,
+        source_type: SourceType = "scan",
+    ) -> ProjectInfo:
         project_id = uuid.uuid4().hex[:10]
-        project = ProjectInfo(id=project_id, name=name.strip() or "Neues Notenprojekt")
+        clean_tags = _normalize_tags(tags or [])
+        project = ProjectInfo(
+            id=project_id,
+            name=name.strip() or "Neues Notenprojekt",
+            artist=artist.strip(),
+            genre=genre.strip(),
+            tags=clean_tags,
+            source_type=source_type,
+        )
         self.pages_dir(project_id)
         return self.save_project(project)
+
+    def get_taxonomy(self) -> LibraryTaxonomy:
+        projects = self.list_projects()
+        artists_map: dict[str, str] = {}
+        genres_map: dict[str, str] = {
+            g.lower(): g
+            for g in ("Klassik", "Pop", "Jazz", "Filmmusik", "Etüde", "Volkslied", "Chor")
+        }
+        tags_map: dict[str, str] = {}
+
+        for p in projects:
+            if p.artist.strip():
+                artists_map.setdefault(p.artist.strip().lower(), p.artist.strip())
+            if p.genre.strip():
+                genres_map.setdefault(p.genre.strip().lower(), p.genre.strip())
+            for t in p.tags:
+                clean = t.strip()
+                if clean:
+                    tags_map.setdefault(clean.lower(), clean)
+
+        return LibraryTaxonomy(
+            artists=sorted(artists_map.values(), key=str.lower),
+            genres=sorted(genres_map.values(), key=str.lower),
+            tags=sorted(tags_map.values(), key=str.lower),
+        )
 
     def delete_project(self, project_id: str) -> bool:
         proj_dir = self._project_dir(project_id)
@@ -153,6 +193,20 @@ class ProjectStorage:
             p.order = idx
         self.save_project(project)
         return True
+
+
+def _normalize_tags(tags: list[str]) -> list[str]:
+    seen: set[str] = set()
+    out: list[str] = []
+    for t in tags:
+        clean = t.strip()
+        if not clean:
+            continue
+        key = clean.lower()
+        if key not in seen:
+            seen.add(key)
+            out.append(clean)
+    return out
 
 
 storage = ProjectStorage()

@@ -2,17 +2,20 @@ from __future__ import annotations
 
 import tempfile
 import time
+import zipfile
 from pathlib import Path
 
 from fastapi import FastAPI, File, HTTPException, UploadFile
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import FileResponse, PlainTextResponse
+from fastapi.responses import FileResponse
 from fastapi.staticfiles import StaticFiles
+from music21 import converter
 
 from app.engines import registry
 from app.models import (
     CreateProjectRequest,
     EngineMode,
+    LibraryTaxonomy,
     PageInfo,
     ProjectInfo,
     RecognizeRequest,
@@ -21,7 +24,7 @@ from app.models import (
 )
 from app.music_utils import analyze_musicxml, merge_musicxml_pages, musicxml_to_midi
 from app.pdf_utils import pdf_bytes_to_pngs
-from app.storage import storage
+from app.storage import _normalize_tags, storage
 
 app = FastAPI(
     title="MusiScan OMR API",
@@ -122,6 +125,11 @@ def get_capabilities() -> SystemCapabilities:
     return registry.get_capabilities()
 
 
+@app.get("/api/library/taxonomy", response_model=LibraryTaxonomy)
+def get_taxonomy() -> LibraryTaxonomy:
+    return storage.get_taxonomy()
+
+
 @app.get("/api/projects", response_model=list[ProjectInfo])
 def list_projects() -> list[ProjectInfo]:
     return storage.list_projects()
@@ -129,7 +137,13 @@ def list_projects() -> list[ProjectInfo]:
 
 @app.post("/api/projects", response_model=ProjectInfo)
 def create_project(req: CreateProjectRequest) -> ProjectInfo:
-    return storage.create_project(req.name)
+    return storage.create_project(
+        name=req.name,
+        artist=req.artist,
+        genre=req.genre,
+        tags=req.tags,
+        source_type=req.source_type,
+    )
 
 
 @app.get("/api/projects/{project_id}", response_model=ProjectInfo)
@@ -149,6 +163,12 @@ def update_project(project_id: str, req: UpdateProjectRequest) -> ProjectInfo:
     reordered = False
     if req.name is not None:
         project.name = req.name.strip() or project.name
+    if req.artist is not None:
+        project.artist = req.artist.strip()
+    if req.genre is not None:
+        project.genre = req.genre.strip()
+    if req.tags is not None:
+        project.tags = _normalize_tags(req.tags)
 
     if req.page_order is not None:
         order_map = {pid: idx for idx, pid in enumerate(req.page_order)}
@@ -201,6 +221,66 @@ async def upload_pages(project_id: str, files: list[UploadFile] = File(...)) -> 
                 )
 
     return storage.get_project(project_id) or project
+
+
+@app.post("/api/projects/{project_id}/import-score", response_model=ProjectInfo)
+async def import_score(project_id: str, file: UploadFile = File(...)) -> ProjectInfo:
+    """Import an existing MusicXML (.musicxml/.mxl/.xml) or MIDI (.mid/.midi) file into a project."""
+    project = storage.get_project(project_id)
+    if not project:
+        raise HTTPException(status_code=404, detail="Projekt nicht gefunden.")
+
+    filename = (file.filename or "import.musicxml").lower()
+    raw = await file.read()
+    if not raw:
+        raise HTTPException(status_code=400, detail="Leere Datei.")
+
+    merged_xml = storage.merged_musicxml_path(project.id)
+    merged_mid = storage.merged_midi_path(project.id)
+    merged_xml.parent.mkdir(parents=True, exist_ok=True)
+
+    try:
+        if filename.endswith(".mxl"):
+            with tempfile.NamedTemporaryFile(suffix=".mxl", delete=False) as tf:
+                tf.write(raw)
+                tmp_mxl = Path(tf.name)
+            try:
+                with zipfile.ZipFile(tmp_mxl, "r") as zf:
+                    xml_names = [
+                        n for n in zf.namelist()
+                        if n.lower().endswith((".xml", ".musicxml")) and not n.startswith("META-INF/")
+                    ]
+                    if not xml_names:
+                        raise ValueError("Kein MusicXML im .mxl Archiv gefunden.")
+                    merged_xml.write_bytes(zf.read(xml_names[0]))
+            finally:
+                tmp_mxl.unlink(missing_ok=True)
+            musicxml_to_midi(merged_xml, merged_mid)
+        elif filename.endswith((".musicxml", ".xml")):
+            merged_xml.write_bytes(raw)
+            musicxml_to_midi(merged_xml, merged_mid)
+        elif filename.endswith((".mid", ".midi")):
+            merged_mid.write_bytes(raw)
+            score = converter.parse(str(merged_mid))
+            score.write("musicxml", fp=str(merged_xml))
+        else:
+            raise HTTPException(
+                status_code=400,
+                detail="Unterstützte Import-Formate: .musicxml, .mxl, .xml, .mid, .midi",
+            )
+
+        stats = analyze_musicxml(merged_xml)
+        project.has_merged_musicxml = merged_xml.exists()
+        project.has_merged_midi = merged_mid.exists()
+        project.total_measures = stats["measure_count"]
+        project.total_notes = stats["note_count"]
+        if len(project.pages) == 0:
+            project.source_type = "import"
+        return storage.save_project(project)
+    except HTTPException:
+        raise
+    except Exception as exc:
+        raise HTTPException(status_code=400, detail=f"Import fehlgeschlagen: {exc}")
 
 
 @app.get("/api/projects/{project_id}/pages/{page_id}/image")

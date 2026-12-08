@@ -1,4 +1,10 @@
-import type { EngineMode, ProjectInfo, SystemCapabilities } from './types';
+import type {
+  EngineMode,
+  LibraryTaxonomy,
+  ProjectInfo,
+  SourceType,
+  SystemCapabilities,
+} from './types';
 
 const STORAGE_KEY = 'musiscan_backend_url';
 
@@ -48,15 +54,22 @@ export const api = {
     return request('/system/capabilities');
   },
 
+  getTaxonomy(): Promise<LibraryTaxonomy> {
+    return request('/library/taxonomy');
+  },
+
   listProjects(): Promise<ProjectInfo[]> {
     return request('/projects');
   },
 
-  createProject(name: string): Promise<ProjectInfo> {
+  createProject(
+    name: string,
+    extra?: { artist?: string; genre?: string; tags?: string[]; source_type?: SourceType }
+  ): Promise<ProjectInfo> {
     return request('/projects', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ name }),
+      body: JSON.stringify({ name, ...extra }),
     });
   },
 
@@ -66,7 +79,13 @@ export const api = {
 
   updateProject(
     projectId: string,
-    payload: { name?: string; page_order?: string[] }
+    payload: {
+      name?: string;
+      artist?: string;
+      genre?: string;
+      tags?: string[];
+      page_order?: string[];
+    }
   ): Promise<ProjectInfo> {
     return request(`/projects/${projectId}`, {
       method: 'PATCH',
@@ -85,6 +104,15 @@ export const api = {
       form.append('files', f);
     }
     return request(`/projects/${projectId}/pages`, {
+      method: 'POST',
+      body: form,
+    });
+  },
+
+  async importScore(projectId: string, file: File): Promise<ProjectInfo> {
+    const form = new FormData();
+    form.append('file', file);
+    return request(`/projects/${projectId}/import-score`, {
       method: 'POST',
       body: form,
     });
