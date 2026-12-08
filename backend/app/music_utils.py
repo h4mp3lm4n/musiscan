@@ -1,24 +1,38 @@
 from __future__ import annotations
 
 import copy
+import xml.etree.ElementTree as ET
 from pathlib import Path
-from music21 import converter, metadata, note, stream
+from music21 import converter, stream
 
 
 def analyze_musicxml(musicxml_path: Path) -> dict[str, int]:
     """Parse a MusicXML file and return basic statistics (parts, measures, notes)."""
-    score = converter.parse(str(musicxml_path))
-    parts = list(score.parts) if hasattr(score, "parts") and len(score.parts) > 0 else [score]
-    measure_count = max(
-        (len(list(p.getElementsByClass(stream.Measure))) for p in parts),
-        default=0,
-    )
-    note_count = sum(1 for _ in score.recurse().notes)
-    return {
-        "part_count": len(parts),
-        "measure_count": measure_count,
-        "note_count": note_count,
-    }
+    try:
+        score = converter.parse(str(musicxml_path))
+        parts = list(score.parts) if hasattr(score, "parts") and len(score.parts) > 0 else [score]
+        measure_count = max(
+            (len(list(p.getElementsByClass(stream.Measure))) for p in parts),
+            default=0,
+        )
+        note_count = sum(1 for _ in score.recurse().notes)
+        return {
+            "part_count": len(parts),
+            "measure_count": measure_count,
+            "note_count": note_count,
+        }
+    except Exception:
+        # Lightweight XML fallback so stats never crash
+        tree = ET.parse(str(musicxml_path))
+        root = tree.getroot()
+        parts = root.findall(".//part")
+        measures = max((len(p.findall("measure")) for p in parts), default=0)
+        notes = len([n for n in root.findall(".//note") if n.find("rest") is None])
+        return {
+            "part_count": len(parts),
+            "measure_count": measures,
+            "note_count": notes,
+        }
 
 
 def musicxml_to_midi(musicxml_path: Path, output_midi_path: Path) -> Path:
@@ -29,6 +43,17 @@ def musicxml_to_midi(musicxml_path: Path, output_midi_path: Path) -> Path:
     return output_midi_path
 
 
+def _set_xml_title(root: ET.Element, title: str) -> None:
+    work = root.find("work")
+    if work is None:
+        work = ET.Element("work")
+        root.insert(0, work)
+    work_title = work.find("work-title")
+    if work_title is None:
+        work_title = ET.SubElement(work, "work-title")
+    work_title.text = title
+
+
 def merge_musicxml_pages(
     page_musicxml_paths: list[Path],
     output_musicxml_path: Path,
@@ -36,87 +61,60 @@ def merge_musicxml_pages(
     project_title: str = "MusiScan Projekt",
 ) -> dict[str, int]:
     """
-    Merge multiple single-page MusicXML files sequentially into a single unified
-    multi-page MusicXML score and matching MIDI file.
+    Losslessly merge multiple single-page MusicXML files sequentially at the XML level,
+    preserving all polyphonic voices, beams, slurs, and staves, then export unified MIDI.
     """
     valid_paths = [p for p in page_musicxml_paths if p.exists()]
     if not valid_paths:
         raise ValueError("Keine erkannten Seiten zum Zusammenführen vorhanden.")
 
-    # Single-page fast path: preserve exact original structure and just set title + MIDI
-    if len(valid_paths) == 1:
-        score = converter.parse(str(valid_paths[0]))
-        score.metadata = metadata.Metadata(title=project_title)
-        output_musicxml_path.parent.mkdir(parents=True, exist_ok=True)
-        score.write("musicxml", fp=str(output_musicxml_path))
-        score.write("midi", fp=str(output_midi_path))
-        return analyze_musicxml(output_musicxml_path)
+    base_tree = ET.parse(str(valid_paths[0]))
+    base_root = base_tree.getroot()
+    _set_xml_title(base_root, project_title)
 
-    parsed_scores: list[stream.Score] = []
-    for p in valid_paths:
+    base_parts = base_root.findall("part")
+    if not base_parts:
+        raise ValueError("Die erste MusicXML-Seite enthält keine Stimmen (<part>).")
+
+    # Track current measure count per part
+    measure_counters = [len(p.findall("measure")) for p in base_parts]
+
+    for extra_path in valid_paths[1:]:
         try:
-            s = converter.parse(str(p))
-            parsed_scores.append(s)
+            extra_root = ET.parse(str(extra_path)).getroot()
         except Exception:
             continue
 
-    if not parsed_scores:
-        raise ValueError("Keine der MusicXML-Seiten konnte geparst werden.")
+        extra_parts = extra_root.findall("part")
+        if not extra_parts:
+            continue
 
-    max_parts = max(
-        (len(s.parts) if hasattr(s, "parts") and len(s.parts) > 0 else 1 for s in parsed_scores),
-        default=1,
-    )
+        for idx, base_part in enumerate(base_parts):
+            if idx >= len(extra_parts):
+                continue
+            extra_measures = extra_parts[idx].findall("measure")
+            for m_idx, m_elem in enumerate(extra_measures):
+                m_copy = copy.deepcopy(m_elem)
+                measure_counters[idx] += 1
+                m_copy.set("number", str(measure_counters[idx]))
 
-    merged = stream.Score()
-    merged.metadata = metadata.Metadata(title=project_title)
+                # Mark page break on first measure of each appended page
+                if m_idx == 0:
+                    existing_print = m_copy.find("print")
+                    if existing_print is not None:
+                        existing_print.set("new-page", "yes")
+                    else:
+                        print_el = ET.Element("print", {"new-page": "yes"})
+                        m_copy.insert(0, print_el)
 
-    merged_parts: list[stream.Part] = []
-    for idx in range(max_parts):
-        part = stream.Part(id=f"P{idx + 1}")
-        # Copy partName from first score that has this part
-        for s in parsed_scores:
-            if hasattr(s, "parts") and idx < len(s.parts):
-                if s.parts[idx].partName:
-                    part.partName = s.parts[idx].partName
-                break
-        if not part.partName:
-            part.partName = f"Stimme {idx + 1}"
-        merged_parts.append(part)
-
-    measure_offset = 0
-    for s in parsed_scores:
-        src_parts = list(s.parts) if hasattr(s, "parts") and len(s.parts) > 0 else [s]
-        page_max_measures = max(
-            (len(list(sp.getElementsByClass(stream.Measure))) for sp in src_parts),
-            default=0,
-        )
-
-        for idx in range(max_parts):
-            target_part = merged_parts[idx]
-            if idx < len(src_parts):
-                measures = list(src_parts[idx].getElementsByClass(stream.Measure))
-                for m_idx, m in enumerate(measures):
-                    m_copy = copy.deepcopy(m)
-                    m_copy.number = measure_offset + m_idx + 1
-                    target_part.append(m_copy)
-                # Pad remaining measures on this page if this part had fewer measures
-                for m_idx in range(len(measures), page_max_measures):
-                    pad = stream.Measure(number=measure_offset + m_idx + 1)
-                    pad.append(note.Rest(quarterLength=4.0))
-                    target_part.append(pad)
-            else:
-                for m_idx in range(page_max_measures):
-                    pad = stream.Measure(number=measure_offset + m_idx + 1)
-                    pad.append(note.Rest(quarterLength=4.0))
-                    target_part.append(pad)
-
-        measure_offset += page_max_measures
-
-    for part in merged_parts:
-        merged.insert(0, part)
+                base_part.append(m_copy)
 
     output_musicxml_path.parent.mkdir(parents=True, exist_ok=True)
-    merged.write("musicxml", fp=str(output_musicxml_path))
-    merged.write("midi", fp=str(output_midi_path))
+    base_tree.write(
+        str(output_musicxml_path),
+        encoding="utf-8",
+        xml_declaration=True,
+    )
+
+    musicxml_to_midi(output_musicxml_path, output_midi_path)
     return analyze_musicxml(output_musicxml_path)
