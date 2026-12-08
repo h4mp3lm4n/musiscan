@@ -19,18 +19,65 @@ import { api } from '../api';
 type InstrumentId =
   | 'acoustic_grand_piano'
   | 'electric_piano_1'
+  | 'church_organ'
+  | 'accordion'
+  | 'choir_aahs'
+  | 'voice_oohs'
   | 'acoustic_guitar_nylon'
+  | 'electric_guitar_clean'
+  | 'acoustic_bass'
+  | 'electric_bass_finger'
   | 'violin'
+  | 'cello'
+  | 'string_ensemble_1'
   | 'flute'
-  | 'church_organ';
+  | 'clarinet'
+  | 'alto_sax'
+  | 'trumpet';
 
-const INSTRUMENTS: { id: InstrumentId; label: string }[] = [
-  { id: 'acoustic_grand_piano', label: 'Konzertflügel' },
-  { id: 'electric_piano_1', label: 'E-Piano' },
-  { id: 'acoustic_guitar_nylon', label: 'Akustik-Gitarre' },
-  { id: 'violin', label: 'Violine' },
-  { id: 'flute', label: 'Querflöte' },
-  { id: 'church_organ', label: 'Orgel' },
+const INSTRUMENT_GROUPS: { group: string; items: { id: InstrumentId; label: string }[] }[] = [
+  {
+    group: 'Tasten',
+    items: [
+      { id: 'acoustic_grand_piano', label: 'Konzertflügel' },
+      { id: 'electric_piano_1', label: 'E-Piano' },
+      { id: 'church_organ', label: 'Orgel' },
+      { id: 'accordion', label: 'Akkordeon' },
+    ],
+  },
+  {
+    group: 'Chor & Gesang',
+    items: [
+      { id: 'choir_aahs', label: 'Chor (Aahs)' },
+      { id: 'voice_oohs', label: 'Chor (Oohs)' },
+    ],
+  },
+  {
+    group: 'Gitarre & Bass',
+    items: [
+      { id: 'acoustic_guitar_nylon', label: 'Akustik-Gitarre' },
+      { id: 'electric_guitar_clean', label: 'E-Gitarre (Clean)' },
+      { id: 'acoustic_bass', label: 'Kontrabass / Akustik-Bass' },
+      { id: 'electric_bass_finger', label: 'E-Bass' },
+    ],
+  },
+  {
+    group: 'Streicher',
+    items: [
+      { id: 'violin', label: 'Violine' },
+      { id: 'cello', label: 'Cello' },
+      { id: 'string_ensemble_1', label: 'Streicher-Ensemble' },
+    ],
+  },
+  {
+    group: 'Bläser',
+    items: [
+      { id: 'flute', label: 'Querflöte' },
+      { id: 'clarinet', label: 'Klarinette' },
+      { id: 'alto_sax', label: 'Alt-Saxophon' },
+      { id: 'trumpet', label: 'Trompete' },
+    ],
+  },
 ];
 
 interface StepNote {
@@ -524,10 +571,14 @@ export const ScorePreview: React.FC<ScorePreviewProps> = ({
               onChange={(e) => void handleInstrumentChange(e.target.value as InstrumentId)}
               title="Realistisches Instrument wählen"
             >
-              {INSTRUMENTS.map((inst) => (
-                <option key={inst.id} value={inst.id}>
-                  {inst.label}
-                </option>
+              {INSTRUMENT_GROUPS.map((grp) => (
+                <optgroup key={grp.group} label={grp.group}>
+                  {grp.items.map((inst) => (
+                    <option key={inst.id} value={inst.id}>
+                      {inst.label}
+                    </option>
+                  ))}
+                </optgroup>
               ))}
             </select>
           </div>
