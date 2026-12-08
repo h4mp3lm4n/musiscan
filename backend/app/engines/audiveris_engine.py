@@ -7,7 +7,7 @@ import zipfile
 from pathlib import Path
 from PIL import Image, ImageOps
 
-from app.engines.base import OMREngine
+from app.engines.base import OMREngine, ProgressCallback
 
 
 class AudiverisEngine(OMREngine):
@@ -72,17 +72,26 @@ class AudiverisEngine(OMREngine):
             output_musicxml_path.write_bytes(data)
             return output_musicxml_path
 
-    def recognize(self, image_path: Path, output_musicxml_path: Path) -> Path:
+    def recognize(
+        self,
+        image_path: Path,
+        output_musicxml_path: Path,
+        progress_cb: ProgressCallback | None = None,
+    ) -> Path:
         exe = self._find_executable()
         if not exe:
             raise RuntimeError("Audiveris ist nicht installiert.")
 
         with tempfile.TemporaryDirectory(prefix="musiscan_audiveris_") as tmp:
             work_dir = Path(tmp)
+            if progress_cb:
+                progress_cb(15, "Vorlage wird für Audiveris vorbereitet…")
             in_img = self._prepare_image(image_path, work_dir)
             out_dir = work_dir / "out"
             out_dir.mkdir(parents=True, exist_ok=True)
 
+            if progress_cb:
+                progress_cb(30, "Partitur-Layout, Stimmen & Symbole werden erkannt (Audiveris)…")
             cmd = [
                 str(exe),
                 "-batch",
@@ -99,10 +108,11 @@ class AudiverisEngine(OMREngine):
                 timeout=300,
             )
 
-            # Audiveris writes .mxl (or .xml/.musicxml) inside out_dir or a subfolder
             mxl_files = list(out_dir.rglob("*.mxl"))
             xml_files = list(out_dir.rglob("*.musicxml")) + list(out_dir.rglob("*.xml"))
 
+            if progress_cb:
+                progress_cb(85, "MusicXML wird exportiert…")
             if mxl_files:
                 return self._extract_mxl_to_musicxml(mxl_files[0], output_musicxml_path)
             if xml_files:

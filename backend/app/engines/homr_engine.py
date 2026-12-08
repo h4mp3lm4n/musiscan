@@ -7,7 +7,7 @@ import tempfile
 from pathlib import Path
 from PIL import Image, ImageOps
 
-from app.engines.base import OMREngine
+from app.engines.base import OMREngine, ProgressCallback
 
 
 class HomrEngine(OMREngine):
@@ -67,15 +67,24 @@ class HomrEngine(OMREngine):
             img.save(out_path, format="PNG")
         return out_path
 
-    def recognize(self, image_path: Path, output_musicxml_path: Path) -> Path:
+    def recognize(
+        self,
+        image_path: Path,
+        output_musicxml_path: Path,
+        progress_cb: ProgressCallback | None = None,
+    ) -> Path:
         cmd = self._find_homr_executable()
         if not cmd:
             raise RuntimeError("homr Engine ist nicht verfügbar.")
 
         with tempfile.TemporaryDirectory(prefix="musiscan_homr_") as tmp:
             work_dir = Path(tmp)
+            if progress_cb:
+                progress_cb(15, "Bild wird für die Erkennung optimiert…")
             prepared_img = self._prepare_image(image_path, work_dir)
 
+            if progress_cb:
+                progress_cb(30, "Notenlinien, Schlüssel & Notenköpfe werden erkannt (homr)…")
             full_cmd = [*cmd, str(prepared_img)]
             proc = subprocess.run(
                 full_cmd,
@@ -89,12 +98,13 @@ class HomrEngine(OMREngine):
                 err_tail = (proc.stderr or proc.stdout or "").strip()[-1200:]
                 raise RuntimeError(f"homr Erkennung fehlgeschlagen (Exit {proc.returncode}): {err_tail}")
 
-            # homr writes <stem>.musicxml next to the input image
             candidates = list(work_dir.glob("*.musicxml")) + list(work_dir.glob("*.xml"))
             if not candidates:
                 out_tail = (proc.stdout or proc.stderr or "").strip()[-800:]
                 raise RuntimeError(f"homr hat keine MusicXML-Datei erzeugt. Log: {out_tail}")
 
+            if progress_cb:
+                progress_cb(85, "Notensatz (MusicXML) wird zusammengestellt…")
             generated = candidates[0]
             output_musicxml_path.parent.mkdir(parents=True, exist_ok=True)
             shutil.copy2(generated, output_musicxml_path)

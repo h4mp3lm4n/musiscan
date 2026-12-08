@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 from pathlib import Path
-from app.engines.base import OMREngine
+from app.engines.base import OMREngine, ProgressCallback
 
 
 class SmtEngine(OMREngine):
@@ -39,10 +39,17 @@ class SmtEngine(OMREngine):
             return True, f"Bereit auf GPU ({torch.cuda.get_device_name(0)})"
         return True, "Bereit auf CPU (Hinweis: ohne GPU deutlich langsamer als Standard)"
 
-    def recognize(self, image_path: Path, output_musicxml_path: Path) -> Path:
+    def recognize(
+        self,
+        image_path: Path,
+        output_musicxml_path: Path,
+        progress_cb: ProgressCallback | None = None,
+    ) -> Path:
         available, msg = self.is_available()
         if not available:
             raise RuntimeError(msg)
+        if progress_cb:
+            progress_cb(25, "Handschrift-Modell (SMT++) analysiert die Seite…")
 
         import cv2
         import numpy as np

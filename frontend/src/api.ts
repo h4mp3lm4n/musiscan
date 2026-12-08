@@ -10,6 +10,14 @@ const STORAGE_KEY = 'musiscan_backend_url';
 
 export function getBackendOrigin(): string {
   try {
+    // Allow deep-linking a backend via ?backend=https://...
+    const params = new URLSearchParams(window.location.search);
+    const fromQuery = params.get('backend');
+    if (fromQuery) {
+      const clean = fromQuery.trim().replace(/\/+$/, '');
+      localStorage.setItem(STORAGE_KEY, clean);
+      return clean;
+    }
     return (localStorage.getItem(STORAGE_KEY) || '').trim().replace(/\/+$/, '');
   } catch {
     return '';
@@ -124,6 +132,32 @@ export const api = {
     });
   },
 
+  async recognizePageStream(
+    projectId: string,
+    pageId: string,
+    engine: EngineMode,
+    onProgress: (percent: number, step: string) => void
+  ): Promise<ProjectInfo> {
+    return _consumeRecognizeStream(
+      `${apiBase()}/projects/${projectId}/pages/${pageId}/recognize-stream`,
+      { engine, force: true },
+      onProgress
+    );
+  },
+
+  async recognizeProjectStream(
+    projectId: string,
+    engine: EngineMode,
+    force: boolean,
+    onProgress: (percent: number, step: string) => void
+  ): Promise<ProjectInfo> {
+    return _consumeRecognizeStream(
+      `${apiBase()}/projects/${projectId}/recognize-stream`,
+      { engine, force },
+      onProgress
+    );
+  },
+
   recognizePage(
     projectId: string,
     pageId: string,
@@ -180,3 +214,55 @@ export const api = {
     return res.arrayBuffer();
   },
 };
+
+async function _consumeRecognizeStream(
+  url: string,
+  body: Record<string, unknown>,
+  onProgress: (percent: number, step: string) => void
+): Promise<ProjectInfo> {
+  const res = await fetch(url, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(body),
+  });
+  if (!res.ok || !res.body) {
+    throw new Error(`Erkennung fehlgeschlagen (HTTP ${res.status})`);
+  }
+
+  const reader = res.body.getReader();
+  const decoder = new TextDecoder();
+  let buffer = '';
+  let finalProject: ProjectInfo | null = null;
+
+  while (true) {
+    const { done, value } = await reader.read();
+    if (done) break;
+    buffer += decoder.decode(value, { stream: true });
+    const lines = buffer.split('\n');
+    buffer = lines.pop() ?? '';
+
+    for (const line of lines) {
+      const trimmed = line.trim();
+      if (!trimmed) continue;
+      const evt = JSON.parse(trimmed) as {
+        type: 'progress' | 'done' | 'error';
+        percent?: number;
+        step?: string;
+        project?: ProjectInfo;
+        error?: string;
+      };
+      if (evt.type === 'progress') {
+        onProgress(evt.percent ?? 0, evt.step ?? '');
+      } else if (evt.type === 'error') {
+        throw new Error(evt.error || 'Erkennung fehlgeschlagen.');
+      } else if (evt.type === 'done' && evt.project) {
+        finalProject = evt.project;
+      }
+    }
+  }
+
+  if (!finalProject) {
+    throw new Error('Erkennung wurde ohne Ergebnis beendet.');
+  }
+  return finalProject;
+}

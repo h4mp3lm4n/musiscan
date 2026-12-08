@@ -1,13 +1,17 @@
 from __future__ import annotations
 
+import json
+import queue
 import tempfile
+import threading
 import time
 import zipfile
 from pathlib import Path
+from typing import Callable
 
 from fastapi import FastAPI, File, HTTPException, UploadFile
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import FileResponse
+from fastapi.responses import FileResponse, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 from music21 import converter
 
@@ -74,7 +78,12 @@ def _rebuild_merged_exports(project: ProjectInfo) -> ProjectInfo:
     return storage.save_project(project)
 
 
-def _recognize_single_page(project: ProjectInfo, page: PageInfo, engine_mode: EngineMode) -> PageInfo:
+def _recognize_single_page(
+    project: ProjectInfo,
+    page: PageInfo,
+    engine_mode: EngineMode,
+    progress_cb: Callable[[int, str], None] | None = None,
+) -> PageInfo:
     engine = registry.get(engine_mode)
     available, status_msg = engine.is_available()
     if not available:
@@ -93,7 +102,9 @@ def _recognize_single_page(project: ProjectInfo, page: PageInfo, engine_mode: En
 
     t0 = time.perf_counter()
     try:
-        engine.recognize(img_path, xml_path)
+        engine.recognize(img_path, xml_path, progress_cb=progress_cb)
+        if progress_cb:
+            progress_cb(92, "MIDI-Spur wird erzeugt…")
         musicxml_to_midi(xml_path, midi_path)
         stats = analyze_musicxml(xml_path)
         page.status = "done"
@@ -104,6 +115,8 @@ def _recognize_single_page(project: ProjectInfo, page: PageInfo, engine_mode: En
         page.has_musicxml = xml_path.exists()
         page.has_midi = midi_path.exists()
         page.error_message = None
+        if progress_cb:
+            progress_cb(100, f"Fertig: {page.measure_count} Takte · {page.note_count} Noten")
     except Exception as exc:
         page.status = "error"
         page.engine_used = engine_mode
@@ -326,6 +339,82 @@ def recognize_project(project_id: str, req: RecognizeRequest) -> ProjectInfo:
             _recognize_single_page(project, page, req.engine)
 
     return _rebuild_merged_exports(project)
+
+
+def _stream_recognition(work_fn: Callable[[Callable[[int, str], None]], ProjectInfo]) -> StreamingResponse:
+    q: queue.Queue[dict | None] = queue.Queue()
+
+    def emit(percent: int, step: str) -> None:
+        q.put({"type": "progress", "percent": max(0, min(100, int(percent))), "step": step})
+
+    def runner() -> None:
+        try:
+            proj = work_fn(emit)
+            q.put({"type": "done", "project": proj.model_dump()})
+        except HTTPException as he:
+            q.put({"type": "error", "error": str(he.detail)})
+        except Exception as exc:
+            q.put({"type": "error", "error": str(exc)})
+        finally:
+            q.put(None)
+
+    threading.Thread(target=runner, daemon=True).start()
+
+    def gen():
+        while True:
+            item = q.get()
+            if item is None:
+                break
+            yield json.dumps(item, ensure_ascii=False) + "\n"
+
+    return StreamingResponse(gen(), media_type="application/x-ndjson")
+
+
+@app.post("/api/projects/{project_id}/pages/{page_id}/recognize-stream")
+def recognize_page_stream(project_id: str, page_id: str, req: RecognizeRequest) -> StreamingResponse:
+    project = storage.get_project(project_id)
+    if not project:
+        raise HTTPException(status_code=404, detail="Projekt nicht gefunden.")
+    page = next((p for p in project.pages if p.id == page_id), None)
+    if not page:
+        raise HTTPException(status_code=404, detail="Seite nicht gefunden.")
+
+    def work(emit: Callable[[int, str], None]) -> ProjectInfo:
+        emit(5, f"Starte Erkennung für „{page.filename}“…")
+        _recognize_single_page(project, page, req.engine, progress_cb=emit)
+        emit(96, "Gesamt-Partitur wird aktualisiert…")
+        return _rebuild_merged_exports(project)
+
+    return _stream_recognition(work)
+
+
+@app.post("/api/projects/{project_id}/recognize-stream")
+def recognize_project_stream(project_id: str, req: RecognizeRequest) -> StreamingResponse:
+    project = storage.get_project(project_id)
+    if not project:
+        raise HTTPException(status_code=404, detail="Projekt nicht gefunden.")
+
+    def work(emit: Callable[[int, str], None]) -> ProjectInfo:
+        project.pages.sort(key=lambda p: p.order)
+        targets = [
+            p for p in project.pages if req.force or p.status != "done" or p.engine_used != req.engine
+        ]
+        total = max(1, len(targets))
+        for idx, page in enumerate(targets):
+            base_pct = int((idx / total) * 92)
+            span_pct = max(1, int(92 / total))
+
+            def page_emit(p_pct: int, msg: str, _idx: int = idx, _base: int = base_pct, _span: int = span_pct) -> None:
+                overall = _base + int((p_pct / 100.0) * _span)
+                prefix = f"Seite {_idx + 1}/{total}: " if total > 1 else ""
+                emit(overall, f"{prefix}{msg}")
+
+            _recognize_single_page(project, page, req.engine, progress_cb=page_emit)
+
+        emit(95, "Seiten werden zu einer Gesamt-Partitur zusammengeführt…")
+        return _rebuild_merged_exports(project)
+
+    return _stream_recognition(work)
 
 
 @app.get("/api/projects/{project_id}/pages/{page_id}/musicxml")

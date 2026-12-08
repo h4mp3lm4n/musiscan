@@ -2,7 +2,10 @@ from __future__ import annotations
 
 from abc import ABC, abstractmethod
 from pathlib import Path
+from typing import Callable, Optional
 from app.models import EngineMode
+
+ProgressCallback = Callable[[int, str], None]
 
 
 class OMREngine(ABC):
@@ -18,5 +21,10 @@ class OMREngine(ABC):
         """Return (available, human_readable_status)."""
 
     @abstractmethod
-    def recognize(self, image_path: Path, output_musicxml_path: Path) -> Path:
+    def recognize(
+        self,
+        image_path: Path,
+        output_musicxml_path: Path,
+        progress_cb: Optional[ProgressCallback] = None,
+    ) -> Path:
         """Run OMR on image_path and write valid MusicXML to output_musicxml_path."""

@@ -81,12 +81,26 @@ export const App: React.FC = () => {
   const [showServerSettings, setShowServerSettings] = useState(false);
   const [backendUrlInput, setBackendUrlInput] = useState(getBackendOrigin());
   const [busyMessage, setBusyMessage] = useState<string | null>(null);
+  const [busyPercent, setBusyPercent] = useState<number | null>(null);
+  const [busyElapsedSec, setBusyElapsedSec] = useState(0);
   const [errorBanner, setErrorBanner] = useState<string | null>(null);
   const [isDragging, setIsDragging] = useState(false);
   const [installPrompt, setInstallPrompt] = useState<BeforeInstallPromptEvent | null>(null);
 
   const fileInputRef = useRef<HTMLInputElement | null>(null);
   const importInputRef = useRef<HTMLInputElement | null>(null);
+
+  useEffect(() => {
+    if (!busyMessage) {
+      setBusyElapsedSec(0);
+      return;
+    }
+    const start = Date.now();
+    const timer = window.setInterval(() => {
+      setBusyElapsedSec(Math.floor((Date.now() - start) / 1000));
+    }, 500);
+    return () => window.clearInterval(timer);
+  }, [busyMessage !== null]);
 
   useEffect(() => {
     const handler = (e: Event) => {
@@ -376,16 +390,23 @@ export const App: React.FC = () => {
   const handleRecognizeAll = async (force = false) => {
     if (!activeProject || activeProject.pages.length === 0) return;
     setErrorBanner(null);
-    const engineLabel = activeEngineInfo?.short_label ?? selectedEngine;
-    setBusyMessage(`Erkenne ${activeProject.pages.length} Seite(n) mit ${engineLabel}…`);
+    setBusyPercent(5);
+    setBusyMessage(`Starte Erkennung (${activeProject.pages.length} Seite(n))…`);
     try {
       const updated = backendConnected
-        ? await api.recognizeProject(activeProject.id, selectedEngine, force)
+        ? await api.recognizeProjectStream(activeProject.id, selectedEngine, force, (pct, step) => {
+            setBusyPercent(pct);
+            setBusyMessage(step);
+          })
         : await localStore.recognizeProject(
             activeProject.id,
             selectedEngine,
             force,
-            (msg) => setBusyMessage(msg)
+            (msg) => {
+              const m = msg.match(/(\d+)\s*%/);
+              if (m) setBusyPercent(parseInt(m[1], 10));
+              setBusyMessage(msg);
+            }
           );
       syncProject(updated);
       if (updated.has_merged_musicxml) {
@@ -395,21 +416,30 @@ export const App: React.FC = () => {
       setErrorBanner(err instanceof Error ? err.message : 'Erkennung fehlgeschlagen.');
     } finally {
       setBusyMessage(null);
+      setBusyPercent(null);
     }
   };
 
   const handleRecognizeSingle = async (page: PageInfo) => {
     if (!activeProject) return;
     setErrorBanner(null);
-    setBusyMessage(`Erkenne „${page.filename}“…`);
+    setBusyPercent(5);
+    setBusyMessage(`Starte Erkennung für „${page.filename}“…`);
     try {
       const updated = backendConnected
-        ? await api.recognizePage(activeProject.id, page.id, selectedEngine)
+        ? await api.recognizePageStream(activeProject.id, page.id, selectedEngine, (pct, step) => {
+            setBusyPercent(pct);
+            setBusyMessage(step);
+          })
         : await localStore.recognizePage(
             activeProject.id,
             page.id,
             selectedEngine,
-            (msg) => setBusyMessage(msg)
+            (msg) => {
+              const m = msg.match(/(\d+)\s*%/);
+              if (m) setBusyPercent(parseInt(m[1], 10));
+              setBusyMessage(msg);
+            }
           );
       syncProject(updated);
       setSelectedPageId(page.id);
@@ -417,6 +447,7 @@ export const App: React.FC = () => {
       setErrorBanner(err instanceof Error ? err.message : 'Erkennung fehlgeschlagen.');
     } finally {
       setBusyMessage(null);
+      setBusyPercent(null);
     }
   };
 
@@ -570,9 +601,22 @@ export const App: React.FC = () => {
       )}
 
       {busyMessage && (
-        <div className="banner-busy">
-          <Loader2 size={18} className="spin" />
-          <span>{busyMessage}</span>
+        <div className="banner-busy" style={{ flexDirection: 'column', alignItems: 'stretch', gap: '0.45rem' }}>
+          <div className="row between gap-2">
+            <div className="row gap-2">
+              <Loader2 size={16} className="spin" />
+              <span>{busyMessage}</span>
+            </div>
+            <span className="tiny" style={{ fontVariantNumeric: 'tabular-nums', opacity: 0.85 }}>
+              {busyPercent !== null ? `${busyPercent} % · ` : ''}
+              {busyElapsedSec} s
+            </span>
+          </div>
+          {busyPercent !== null && (
+            <div className="audio-progress-track" style={{ height: 5 }}>
+              <div className="audio-progress-fill" style={{ width: `${busyPercent}%` }} />
+            </div>
+          )}
         </div>
       )}
 
