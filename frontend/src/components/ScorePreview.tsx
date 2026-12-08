@@ -201,7 +201,10 @@ export const ScorePreview: React.FC<ScorePreviewProps> = ({
 
     const renderScore = async () => {
       try {
-        const xmlText = await api.fetchText(`${musicXmlUrl}?v=${encodeURIComponent(cacheKey)}`);
+        const fetchUrl = musicXmlUrl.startsWith('blob:')
+          ? musicXmlUrl
+          : `${musicXmlUrl}?v=${encodeURIComponent(cacheKey)}`;
+        const xmlText = await api.fetchText(fetchUrl);
         if (cancelled || !containerRef.current) return;
 
         containerRef.current.innerHTML = '';
