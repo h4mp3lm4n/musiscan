@@ -396,4 +396,90 @@ mod tests {
         let xml = generate_musicxml(&syms, "Fuer Elise");
         assert!(xml.contains("<repeat direction=\"backward\"/>"));
     }
+
+    #[test]
+    fn beams_sixteenth_notes_and_cancels_runaway_slurs() {
+        let mk_16th = |pitch: &str, slur: &str| EncodedSymbol {
+            rhythm: "note_16".into(),
+            pitch: pitch.into(),
+            lift: "_".into(),
+            articulation: "_".into(),
+            slur: slur.into(),
+            position: "upper".into(),
+        };
+        let syms = vec![
+            EncodedSymbol {
+                rhythm: "clef_G2".into(),
+                pitch: ".".into(),
+                lift: ".".into(),
+                articulation: ".".into(),
+                slur: ".".into(),
+                position: "upper".into(),
+            },
+            EncodedSymbol {
+                rhythm: "timeSignature/4".into(),
+                pitch: ".".into(),
+                lift: ".".into(),
+                articulation: ".".into(),
+                slur: ".".into(),
+                position: ".".into(),
+            },
+            mk_16th("C5", "slurStart"), // unclosed runaway slur!
+            mk_16th("D5", "_"),
+            mk_16th("E5", "_"),
+            mk_16th("F5", "_"),
+            EncodedSymbol::control("barline"),
+        ];
+        let xml = generate_musicxml(&syms, "Beaming Test");
+        assert!(xml.contains("<beam number=\"1\">begin</beam>"));
+        assert!(xml.contains("<beam number=\"2\">continue</beam>"));
+        assert!(xml.contains("<beam number=\"2\">end</beam>"));
+        assert!(!xml.contains("<slur type=\"start\""), "unclosed slur must be removed");
+    }
+
+    #[test]
+    fn repairs_overfull_measure_rhythm_at_barline() {
+        let mk = |rhythm: &str, pitch: &str| EncodedSymbol {
+            rhythm: rhythm.into(),
+            pitch: pitch.into(),
+            lift: "_".into(),
+            articulation: "_".into(),
+            slur: "_".into(),
+            position: "upper".into(),
+        };
+        // 4/4 measure where last note was misread as half instead of quarter (5/4 total)
+        let syms = vec![
+            EncodedSymbol {
+                rhythm: "clef_G2".into(),
+                pitch: ".".into(),
+                lift: ".".into(),
+                articulation: ".".into(),
+                slur: ".".into(),
+                position: "upper".into(),
+            },
+            EncodedSymbol {
+                rhythm: "timeSignature/4".into(),
+                pitch: ".".into(),
+                lift: ".".into(),
+                articulation: ".".into(),
+                slur: ".".into(),
+                position: ".".into(),
+            },
+            // First measure clean 4/4 so nominator=1
+            mk("note_4", "C4"),
+            mk("note_4", "D4"),
+            mk("note_4", "E4"),
+            mk("note_4", "F4"),
+            EncodedSymbol::control("barline"),
+            // Second measure overfull 5/4 (quarter + quarter + quarter + half)
+            mk("note_4", "G4"),
+            mk("note_4", "A4"),
+            mk("note_4", "B4"),
+            mk("note_2", "C5"),
+            EncodedSymbol::control("barline"),
+        ];
+        let xml = generate_musicxml(&syms, "Rhythm Repair");
+        // The misread half note in measure 2 must be halved back to quarter
+        assert!(!xml.contains("<type>half</type>"));
+    }
 }

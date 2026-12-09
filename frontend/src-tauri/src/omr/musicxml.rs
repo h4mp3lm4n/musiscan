@@ -31,8 +31,6 @@ impl SymbolChord {
         let mut order: Vec<String> = Vec::new();
         let mut buckets: HashMap<String, Vec<EncodedSymbol>> = HashMap::new();
         for sym in &self.symbols {
-            // Normalize missing position (".") on notes/rests to "upper" so notes in the
-            // same chord are never split into colliding voices on staff 1.
             let norm_pos = if sym.position == NONOTE || sym.position.is_empty() {
                 "upper".to_string()
             } else {
@@ -147,6 +145,7 @@ enum MeasureItem {
         location: String,
         style: Option<String>,
         repeat: Option<String>,
+        ending: Option<(u32, String)>, // (volta_number, "start" | "stop" | "discontinue")
     },
 }
 
@@ -156,7 +155,7 @@ struct AttributesBlock {
     key_fifths: Option<i32>,
     time: Option<(i64, u32)>,
     staves: Option<u8>,
-    clefs: Vec<(u8, char, char)>, // (staff_num, sign, line)
+    clefs: Vec<(u8, char, char)>,
     multi_rest: Option<u32>,
 }
 
@@ -165,7 +164,7 @@ struct NoteItem {
     is_chord: bool,
     is_grace: bool,
     is_measure_rest: bool,
-    pitch: Option<(char, i8, u8)>, // (step, alter, octave); None = rest
+    pitch: Option<(char, i8, u8)>,
     duration: Option<i64>,
     note_type: Option<&'static str>,
     dots: u32,
@@ -173,6 +172,7 @@ struct NoteItem {
     voice: u8,
     staff: u8,
     position: String,
+    beams: Vec<(u8, &'static str)>, // (beam_number 1..3, "begin"|"continue"|"end"|"forward hook"|"backward hook")
     articulations: Vec<String>,
     ornaments: Vec<String>,
     fermata: bool,
@@ -207,6 +207,29 @@ fn duration_type_name(kern: u32) -> &'static str {
         64 => "64th",
         128 => "128th",
         _ => "quarter",
+    }
+}
+
+fn halve_note_type(nt: &'static str) -> &'static str {
+    match nt {
+        "breve" => "whole",
+        "whole" => "half",
+        "half" => "quarter",
+        "quarter" => "eighth",
+        "eighth" => "16th",
+        "16th" => "32nd",
+        "32nd" => "64th",
+        other => other,
+    }
+}
+
+fn beam_levels_for_type(nt: Option<&'static str>) -> u8 {
+    match nt {
+        Some("eighth") => 1,
+        Some("16th") => 2,
+        Some("32nd") => 3,
+        Some("64th") => 4,
+        _ => 0,
     }
 }
 
@@ -362,8 +385,6 @@ fn find_division_and_nominators(groups: &[SymbolChord]) -> (i64, Vec<Rational>) 
     for d in &durations {
         if d.is_positive() {
             let den = d.den as u64;
-            // Only factor denominators with standard musical prime factors (2, 3, 5, 7)
-            // so a noisy irregular tuplet never forces an inexact division truncation!
             let mut rem = den;
             for p in [2u64, 3, 5, 7] {
                 while rem % p == 0 {
@@ -485,6 +506,7 @@ fn build_note_or_rest(
         voice: xml_voice(staff, layer),
         staff,
         position: sym.position.clone(),
+        beams: Vec::new(),
         articulations,
         ornaments,
         fermata,
@@ -603,6 +625,7 @@ fn build_measure_rest_item(staff: u8, nominator: Rational, division: i64) -> Not
         } else {
             "upper".into()
         },
+        beams: Vec::new(),
         articulations: Vec::new(),
         ornaments: Vec::new(),
         fermata: false,
@@ -614,69 +637,107 @@ fn build_measure_rest_item(staff: u8, nominator: Rational, division: i64) -> Not
     }
 }
 
-fn rebalance_measure_voices(items: &mut [MeasureItem]) {
-    struct Event {
-        staff: u8,
-        start: i64,
-        end: i64,
-        indices: Vec<usize>,
-    }
+#[derive(Debug, Clone)]
+struct TimedChordEvent {
+    staff: u8,
+    voice: u8,
+    start: i64,
+    dur: i64,
+    notes: Vec<NoteItem>,
+}
 
-    let mut events: Vec<Event> = Vec::new();
+/// Measure-by-measure rhythm validation, voice separation, and automatic classical beaming!
+/// Rebuilds the measure's note stream voice-by-voice so:
+/// 1. Over-interpreted note durations (spurious dot or 2x duration) are corrected to fit the barline.
+/// 2. No voice can ever overflow past `expected_ticks` or shift neighboring voices horizontally.
+/// 3. Consecutive 8th/16th/32nd notes within the same beat group receive clean `<beam>` tags!
+fn finalize_measure(
+    items: Vec<MeasureItem>,
+    expected_ticks: i64,
+    beam_group_ticks: i64,
+    is_pickup_allowed: bool,
+) -> Vec<MeasureItem> {
+    // 1. Separate non-note structural elements (attributes, dynamics, left/right barlines)
+    let mut left_barlines: Vec<MeasureItem> = Vec::new();
+    let mut right_barlines: Vec<MeasureItem> = Vec::new();
+    let mut header_items: Vec<MeasureItem> = Vec::new();
+    let mut events: Vec<TimedChordEvent> = Vec::new();
+
     let mut cur_time: i64 = 0;
     let mut last_start: i64 = 0;
 
-    for (idx, item) in items.iter().enumerate() {
+    for item in items {
         match item {
-            MeasureItem::Backup(d) => cur_time = (cur_time - *d).max(0),
-            MeasureItem::Forward(d) => cur_time += *d,
+            MeasureItem::Backup(d) => cur_time = (cur_time - d).max(0),
+            MeasureItem::Forward(d) => cur_time += d,
+            MeasureItem::Barline { ref location, .. } => {
+                if location == "left" {
+                    left_barlines.push(item);
+                } else {
+                    right_barlines.push(item);
+                }
+            }
+            MeasureItem::Attributes(_) | MeasureItem::Dynamic { .. } => {
+                header_items.push(item);
+            }
             MeasureItem::Note(n) => {
                 let dur = n.duration.unwrap_or(0);
                 let start = if n.is_chord { last_start } else { cur_time };
-                let end = start + dur;
                 if n.is_chord {
                     if let Some(prev) = events.last_mut() {
-                        if prev.staff == n.staff && prev.start == start && prev.end == end {
-                            prev.indices.push(idx);
+                        if prev.staff == n.staff && prev.start == start && prev.dur == dur {
+                            prev.notes.push(n);
                             continue;
                         }
                     }
-                    events.push(Event {
+                    events.push(TimedChordEvent {
                         staff: n.staff,
+                        voice: n.voice,
                         start,
-                        end,
-                        indices: vec![idx],
+                        dur,
+                        notes: vec![n],
                     });
                 } else {
                     last_start = start;
                     cur_time += dur;
-                    events.push(Event {
+                    events.push(TimedChordEvent {
                         staff: n.staff,
+                        voice: n.voice,
                         start,
-                        end,
-                        indices: vec![idx],
+                        dur,
+                        notes: vec![n],
                     });
                 }
             }
-            _ => {}
         }
     }
 
-    let mut by_staff: HashMap<u8, Vec<Event>> = HashMap::new();
+    if events.is_empty() {
+        let mut out = left_barlines;
+        out.extend(header_items);
+        out.extend(right_barlines);
+        return out;
+    }
+
+    // 2. Rebalance non-overlapping voices per staff
+    let mut by_staff: BTreeMap<u8, Vec<TimedChordEvent>> = BTreeMap::new();
     for ev in events {
         by_staff.entry(ev.staff).or_default().push(ev);
     }
 
+    let mut by_voice: BTreeMap<(u8, u8), Vec<TimedChordEvent>> = BTreeMap::new();
+
     for (staff, mut staff_events) in by_staff {
-        staff_events.sort_by_key(|e| (e.start, e.end));
+        staff_events.sort_by_key(|e| (e.start, e.dur));
         let mut active: Vec<(i64, u8)> = Vec::new();
-        for ev in staff_events {
+        for mut ev in staff_events {
             active.retain(|&(end, _)| end > ev.start);
             let used: HashSet<u8> = active.iter().map(|&(_, v)| v).collect();
-            let prefers_second = match &items[ev.indices[0]] {
-                MeasureItem::Note(n) => n.position.ends_with('2'),
-                _ => false,
-            };
+            let prefers_second = ev
+                .notes
+                .first()
+                .map(|n| n.position.ends_with('2'))
+                .unwrap_or(false);
             let mut voice_no: u8 = if prefers_second { 2 } else { 1 };
             if used.contains(&voice_no) {
                 voice_no = 1;
@@ -684,23 +745,245 @@ fn rebalance_measure_voices(items: &mut [MeasureItem]) {
                     voice_no += 1;
                 }
             }
-            active.push((ev.end, voice_no));
+            active.push((ev.start + ev.dur, voice_no));
             let v_num = xml_voice(staff, voice_no - 1);
-            for idx in ev.indices {
-                if let MeasureItem::Note(ref mut n) = items[idx] {
-                    n.voice = v_num;
+            ev.voice = v_num;
+            for n in &mut ev.notes {
+                n.voice = v_num;
+            }
+            by_voice.entry((staff, v_num)).or_default().push(ev);
+        }
+    }
+
+    // 3. Measure-by-measure rhythm validation & automatic beaming per (staff, voice)
+    let mut out: Vec<MeasureItem> = Vec::new();
+    out.extend(left_barlines);
+    out.extend(header_items);
+
+    let total_voices = by_voice.len();
+    for (v_idx, ((_staff, _voice), mut v_events)) in by_voice.into_iter().enumerate() {
+        // Skip empty voices
+        if v_events.is_empty() {
+            continue;
+        }
+
+        // Enforce measure capacity if expected_ticks > 0
+        if expected_ticks > 0 {
+            repair_overfull_voice(&mut v_events, expected_ticks, is_pickup_allowed);
+        }
+
+        // Add classical beams (8th, 16th, 32nd) grouped by beat
+        if beam_group_ticks > 0 {
+            apply_beaming(&mut v_events, beam_group_ticks);
+        }
+
+        // Emit this voice cleanly from t = 0
+        let mut cursor_t: i64 = 0;
+        for ev in v_events {
+            if ev.start > cursor_t {
+                out.push(MeasureItem::Forward(ev.start - cursor_t));
+                cursor_t = ev.start;
+            }
+            let is_grace_only = ev.notes.iter().all(|n| n.is_grace);
+            for (ni, mut note) in ev.notes.into_iter().enumerate() {
+                note.is_chord = ni > 0 && !note.is_grace;
+                out.push(MeasureItem::Note(note));
+            }
+            if !is_grace_only {
+                cursor_t += ev.dur;
+            }
+        }
+
+        if v_idx + 1 < total_voices && cursor_t > 0 {
+            out.push(MeasureItem::Backup(cursor_t));
+        }
+    }
+
+    out.extend(right_barlines);
+    out
+}
+
+/// Repairs a voice inside a single measure when misread note lengths overflow past the barline.
+fn repair_overfull_voice(
+    events: &mut Vec<TimedChordEvent>,
+    expected_ticks: i64,
+    _is_pickup_allowed: bool,
+) {
+    // Recompute tight sequential start times where events touch or overlap
+    let mut t: i64 = 0;
+    for ev in events.iter_mut() {
+        if ev.start < t {
+            ev.start = t;
+        } else {
+            t = ev.start;
+        }
+        t += ev.dur;
+    }
+
+    let total_end = events.last().map(|e| e.start + e.dur).unwrap_or(0);
+    if total_end <= expected_ticks {
+        return;
+    }
+
+    let mut excess = total_end - expected_ticks;
+
+    // Pass 1: Remove a single spurious dot whose extra length exactly matches `excess`
+    // (a dotted note's total duration is 3x the dot's value, so dot_ticks == dur / 3)
+    for ev in events.iter_mut().rev() {
+        if excess <= 0 {
+            break;
+        }
+        let has_dot = ev.notes.first().map(|n| n.dots > 0).unwrap_or(false);
+        if has_dot && ev.dur % 3 == 0 && ev.dur / 3 == excess {
+            let new_dur = ev.dur - excess;
+            ev.dur = new_dur;
+            for n in &mut ev.notes {
+                n.dots = n.dots.saturating_sub(1);
+                n.duration = Some(new_dur);
+            }
+            excess = 0;
+            break;
+        }
+    }
+
+    // Pass 2: Halve a single note whose half-duration exactly matches `excess`
+    // (e.g. an 8th misread as quarter, or quarter misread as half)
+    if excess > 0 {
+        for ev in events.iter_mut().rev() {
+            if ev.dur % 2 == 0 && ev.dur / 2 == excess && ev.dur >= 2 {
+                let is_undotted = ev.notes.first().map(|n| n.dots == 0).unwrap_or(false);
+                if is_undotted {
+                    let new_dur = ev.dur / 2;
+                    ev.dur = new_dur;
+                    for n in &mut ev.notes {
+                        n.duration = Some(new_dur);
+                        if let Some(nt) = n.note_type {
+                            n.note_type = Some(halve_note_type(nt));
+                        }
+                    }
+                    excess = 0;
+                    break;
                 }
             }
         }
     }
+
+    // Re-pack start times cleanly after any Pass 1/2 edits
+    let mut cur_t: i64 = 0;
+    for ev in events.iter_mut() {
+        if ev.start > cur_t && excess > 0 {
+            // Pull back unnecessary gaps if measure is still overfull
+            let shift = (ev.start - cur_t).min(excess);
+            ev.start -= shift;
+            excess -= shift;
+        }
+        if ev.start < cur_t {
+            ev.start = cur_t;
+        }
+        cur_t = ev.start + ev.dur;
+    }
+
+    // Pass 3: Hard barline clamp so NO note ever overflows past `expected_ticks`
+    for ev in events.iter_mut() {
+        if ev.dur > 0 && ev.start + ev.dur > expected_ticks {
+            let remaining = (expected_ticks - ev.start).max(1);
+            if remaining < ev.dur {
+                // Step down note_type visually when clamped to <= half
+                if remaining * 2 <= ev.dur {
+                    for n in &mut ev.notes {
+                        if let Some(nt) = n.note_type {
+                            n.note_type = Some(halve_note_type(nt));
+                        }
+                        n.dots = 0;
+                    }
+                }
+                ev.dur = remaining;
+                for n in &mut ev.notes {
+                    n.duration = Some(remaining);
+                }
+            }
+        }
+    }
+    events.retain(|ev| ev.dur == 0 || ev.start < expected_ticks);
+}
+
+/// Applies standard MusicXML `<beam>` tags to consecutive 8th / 16th / 32nd notes within each beat group.
+fn apply_beaming(events: &mut [TimedChordEvent], beam_group_ticks: i64) {
+    // Identify contiguous runs of beamable non-rest, non-grace events in the same beat group
+    let n = events.len();
+    let mut i = 0usize;
+    while i < n {
+        let levels_i = primary_beam_levels(&events[i]);
+        if levels_i == 0 {
+            i += 1;
+            continue;
+        }
+        let group_id = events[i].start / beam_group_ticks;
+        let mut j = i + 1;
+        while j < n {
+            let levels_j = primary_beam_levels(&events[j]);
+            let same_group = (events[j].start / beam_group_ticks) == group_id;
+            let contiguous = events[j].start == events[j - 1].start + events[j - 1].dur;
+            if levels_j > 0 && same_group && contiguous {
+                j += 1;
+            } else {
+                break;
+            }
+        }
+
+        // Only beam runs of 2 or more notes
+        if j - i >= 2 {
+            let run = &mut events[i..j];
+            let run_len = run.len();
+            let levels: Vec<u8> = run.iter().map(primary_beam_levels).collect();
+
+            for k in 0..run_len {
+                let my_lvl = levels[k];
+                let prev_lvl = if k > 0 { levels[k - 1] } else { 0 };
+                let next_lvl = if k + 1 < run_len { levels[k + 1] } else { 0 };
+
+                let mut beams: Vec<(u8, &'static str)> = Vec::new();
+                for lvl in 1..=my_lvl.min(3) {
+                    let has_prev = prev_lvl >= lvl;
+                    let has_next = next_lvl >= lvl;
+                    let state = match (has_prev, has_next) {
+                        (false, true) => "begin",
+                        (true, true) => "continue",
+                        (true, false) => "end",
+                        (false, false) => {
+                            // Fractional hook (e.g., dotted 8th + 16th)
+                            if k == 0 {
+                                "forward hook"
+                            } else {
+                                "backward hook"
+                            }
+                        }
+                    };
+                    beams.push((lvl, state));
+                }
+                if let Some(first_note) = run[k].notes.first_mut() {
+                    first_note.beams = beams;
+                }
+            }
+        }
+        i = j;
+    }
+}
+
+fn primary_beam_levels(ev: &TimedChordEvent) -> u8 {
+    let Some(first) = ev.notes.first() else {
+        return 0;
+    };
+    if first.is_grace || first.pitch.is_none() || first.is_measure_rest {
+        return 0;
+    }
+    beam_levels_for_type(first.note_type)
 }
 
 fn convert_slurs_to_ties(measures: &mut [Vec<MeasureItem>]) {
-    // Track previous chord note indices: (measure_idx, item_idx) per (staff, voice)
     let mut prev_by_voice: HashMap<(u8, u8), Vec<(usize, usize)>> = HashMap::new();
 
     for m_idx in 0..measures.len() {
-        // Group notes in this measure into chord events
         let mut events: Vec<Vec<(usize, usize)>> = Vec::new();
         for i_idx in 0..measures[m_idx].len() {
             if let MeasureItem::Note(ref n) = measures[m_idx][i_idx] {
@@ -753,6 +1036,58 @@ fn convert_slurs_to_ties(measures: &mut [Vec<MeasureItem>]) {
     }
 }
 
+/// Prevents runaway slurs stretching across 5–10 measures when the OMR model misses a `slurStop`!
+/// Cancels orphan `slurStop`s, unclosed `slurStart`s at end of score, and any slur exceeding 2 measures.
+fn sanitize_slurs(measures: &mut [Vec<MeasureItem>]) {
+    const MAX_SLUR_MEASURES: usize = 2;
+    // Track open slur start location (measure_idx, item_idx) per staff
+    let mut open_by_staff: HashMap<u8, (usize, usize)> = HashMap::new();
+
+    for m_idx in 0..measures.len() {
+        for i_idx in 0..measures[m_idx].len() {
+            let (staff, has_stop, has_start) = match &measures[m_idx][i_idx] {
+                MeasureItem::Note(n) => (n.staff, n.slur_stop, n.slur_start),
+                _ => continue,
+            };
+
+            if has_stop {
+                if let Some((sm, si)) = open_by_staff.remove(&staff) {
+                    if m_idx.saturating_sub(sm) > MAX_SLUR_MEASURES {
+                        // Too long -> cancel both ends of runaway slur
+                        if let MeasureItem::Note(ref mut sn) = measures[sm][si] {
+                            sn.slur_start = false;
+                        }
+                        if let MeasureItem::Note(ref mut en) = measures[m_idx][i_idx] {
+                            en.slur_stop = false;
+                        }
+                    }
+                } else {
+                    // Orphan slurStop without open start -> drop
+                    if let MeasureItem::Note(ref mut en) = measures[m_idx][i_idx] {
+                        en.slur_stop = false;
+                    }
+                }
+            }
+
+            if has_start {
+                if let Some((prev_m, prev_i)) = open_by_staff.insert(staff, (m_idx, i_idx)) {
+                    // Previous slur was never closed before a new one started -> cancel previous
+                    if let MeasureItem::Note(ref mut pn) = measures[prev_m][prev_i] {
+                        pn.slur_start = false;
+                    }
+                }
+            }
+        }
+    }
+
+    // Cancel any slur still open at end of piece
+    for (_staff, (sm, si)) in open_by_staff {
+        if let MeasureItem::Note(ref mut sn) = measures[sm][si] {
+            sn.slur_start = false;
+        }
+    }
+}
+
 fn xml_escape(s: &str) -> String {
     s.replace('&', "&amp;")
         .replace('<', "&lt;")
@@ -760,13 +1095,52 @@ fn xml_escape(s: &str) -> String {
         .replace('"', "&quot;")
 }
 
-/// Converts a sequence of homr EncodedSymbols (with "newline" markers between systems)
-/// into a clean, OSMD- and MIDI-compatible MusicXML 4.0 document.
+fn measure_has_musical_content(items: &[MeasureItem]) -> bool {
+    items.iter().any(|it| matches!(it, MeasureItem::Note(_)))
+}
+
+fn add_or_merge_barline(
+    cur: &mut Vec<MeasureItem>,
+    location: &str,
+    style: Option<String>,
+    repeat: Option<String>,
+    ending: Option<(u32, String)>,
+) {
+    for item in cur.iter_mut() {
+        if let MeasureItem::Barline {
+            location: loc,
+            style: st,
+            repeat: rep,
+            ending: end,
+        } = item
+        {
+            if loc == location {
+                if style.is_some() {
+                    *st = style;
+                }
+                if repeat.is_some() && rep.is_none() {
+                    *rep = repeat;
+                }
+                if ending.is_some() && end.is_none() {
+                    *end = ending;
+                }
+                return;
+            }
+        }
+    }
+    cur.push(MeasureItem::Barline {
+        location: location.to_string(),
+        style,
+        repeat,
+        ending,
+    });
+}
+
+/// Converts a sequence of homr EncodedSymbols into a clean, beamed, measure-validated MusicXML 4.0 document.
 pub fn generate_musicxml(raw_symbols: &[EncodedSymbol], title: &str) -> String {
     let cleaned = remove_duplicated_symbols(raw_symbols, true);
     let has_two_staves = cleaned.iter().any(|s| is_lower_position(&s.position));
 
-    // Group & sort chords like homr's sort_token_chords
     let raw_groups = group_into_chords_raw(&cleaned);
     let sorted_groups: Vec<SymbolChord> = raw_groups
         .into_iter()
@@ -777,8 +1151,7 @@ pub fn generate_musicxml(raw_symbols: &[EncodedSymbol], title: &str) -> String {
         .collect();
     let groups = split_mixed_chords(sorted_groups);
 
-    // Preserve valid classical repeats (including a backward :| without an opening |: at bar 1,
-    // such as Für Elise!). Only skip an unclosed forward |: if there is no backward :| after it.
+    // Check whether any repeatEnd exists so dangling unclosed repeatStart at EOF is skipped
     let mut has_any_repeat_end = false;
     let mut last_repeat_end_idx: Option<usize> = None;
     for (gi, g) in groups.iter().enumerate() {
@@ -793,35 +1166,74 @@ pub fn generate_musicxml(raw_symbols: &[EncodedSymbol], title: &str) -> String {
     let (division, nominators) = find_division_and_nominators(&groups);
     let mut nominator = nominators.first().copied().unwrap_or(Rational::ONE);
     let mut time_sig_idx = 0usize;
-    let mut default_beats: i64 = (nominator.mul_int(4)).max(1) * (division / 4);
+    let mut active_beats: i64 = nominator.mul_int(4).max(1);
+    let mut active_beat_type: u32 = 4;
+    let mut default_beats: i64 = active_beats * (division / 4);
 
     let mut measures: Vec<Vec<MeasureItem>> = Vec::new();
     let mut cur: Vec<MeasureItem> = Vec::new();
     let mut clock = GroupClock::new();
     let mut rest_measures: u32 = 0;
 
-    // Initial attributes block in measure 1
-    let mut init_attr = AttributesBlock {
+    // Volta (1. / 2. ending) tracking matching homr/music_xml_generator.py
+    let mut volta_number: u32 = 1;
+    let mut last_volta_measure: isize = -10;
+    let mut open_volta_in_cur: Option<u32> = None;
+
+    cur.push(MeasureItem::Attributes(AttributesBlock {
         divisions: Some((division / 4).max(1)),
         staves: if has_two_staves { Some(2) } else { None },
         ..Default::default()
-    };
-    cur.push(MeasureItem::Attributes(init_attr.clone()));
+    }));
     let mut last_attr_idx: Option<usize> = Some(0);
-    let _ = &mut init_attr;
 
     let mut has_any_time = false;
     let mut has_upper_clef = false;
     let mut has_lower_clef = false;
 
+    let calc_expected_ticks = |beats: i64, beat_type: u32| -> i64 {
+        let bt = (beat_type as i64).max(1);
+        ((beats * division) / bt).max(1)
+    };
+    let calc_beam_group_ticks = |beats: i64, beat_type: u32| -> i64 {
+        // Compound meters (3/8, 6/8, 9/8, 12/8): beam per dotted quarter (3/8)
+        if beat_type == 8 && beats % 3 == 0 {
+            ((3 * division) / 8).max(1)
+        } else {
+            // Simple meters (2/4, 3/4, 4/4, etc.): beam per quarter note (1/4)
+            (division / 4).max(1)
+        }
+    };
+
     let close_measure = |measures: &mut Vec<Vec<MeasureItem>>,
                          cur: &mut Vec<MeasureItem>,
                          clock: &mut GroupClock,
                          rest_measures: &mut u32,
-                         nominator: Rational| {
-        rebalance_measure_voices(cur);
-        measures.push(std::mem::take(cur));
+                         open_volta_in_cur: &mut Option<u32>,
+                         last_volta_measure: &mut isize,
+                         nominator: Rational,
+                         active_beats: i64,
+                         active_beat_type: u32| {
+        // Avoid pushing empty ghost measures when consecutive barlines/repeats occur
+        if !measure_has_musical_content(cur) && !measures.is_empty() {
+            // Transfer any left barline/ending forward to the next measure instead of dropping it
+            cur.retain(|it| matches!(it, MeasureItem::Barline { location, .. } if location == "left"));
+            *clock = GroupClock::new();
+            return;
+        }
+        // Auto-close any open volta ending on this measure so OSMD never gets an unclosed ending
+        if let Some(vn) = open_volta_in_cur.take() {
+            add_or_merge_barline(cur, "right", None, None, Some((vn, "discontinue".into())));
+            *last_volta_measure = (measures.len() + 1) as isize;
+        }
+
+        let expected = calc_expected_ticks(active_beats, active_beat_type);
+        let beam_group = calc_beam_group_ticks(active_beats, active_beat_type);
+        let is_pickup = measures.is_empty();
+        let finalized = finalize_measure(std::mem::take(cur), expected, beam_group, is_pickup);
+        measures.push(finalized);
         *clock = GroupClock::new();
+
         for _ in 0..*rest_measures {
             let mut rm = Vec::new();
             rm.push(MeasureItem::Note(build_measure_rest_item(
@@ -898,10 +1310,8 @@ pub fn generate_musicxml(raw_symbols: &[EncodedSymbol], title: &str) -> String {
         }
 
         if rhythm == "newline" {
-            // Skip explicit <print new-system="yes"/> so OSMD smart auto-zoom wraps naturally on mobile!
             continue;
         } else if rhythm.starts_with("clef_") {
-            // Always start or reuse attributes block cleanly
             let idx = match prev_attr {
                 Some(i) => i,
                 None => {
@@ -950,6 +1360,8 @@ pub fn generate_musicxml(raw_symbols: &[EncodedSymbol], title: &str) -> String {
                     .unwrap_or(Rational::ONE);
                 time_sig_idx += 1;
                 let beats = nominator.mul_int(denom as i64).max(1);
+                active_beats = beats;
+                active_beat_type = denom;
                 default_beats = beats * (division / (denom as i64).max(1)).max(1);
                 let idx = match prev_attr {
                     Some(i) => i,
@@ -964,6 +1376,26 @@ pub fn generate_musicxml(raw_symbols: &[EncodedSymbol], title: &str) -> String {
                 }
                 last_attr_idx = Some(idx);
             }
+        } else if rhythm.starts_with("voltaStart") {
+            let cur_m_num = (measures.len() + 1) as isize;
+            if cur_m_num == last_volta_measure + 1 {
+                volta_number += 1;
+            } else {
+                volta_number = 1;
+            }
+            open_volta_in_cur = Some(volta_number);
+            add_or_merge_barline(&mut cur, "left", None, None, Some((volta_number, "start".into())));
+            last_attr_idx = prev_attr;
+        } else if rhythm.starts_with("voltaStop") || rhythm.starts_with("voltaDiscontinue") {
+            let vn = open_volta_in_cur.take().unwrap_or(volta_number);
+            let etype = if rhythm.starts_with("voltaStop") {
+                "stop"
+            } else {
+                "discontinue"
+            };
+            add_or_merge_barline(&mut cur, "right", None, None, Some((vn, etype.into())));
+            last_volta_measure = (measures.len() + 1) as isize;
+            last_attr_idx = prev_attr;
         } else if rhythm.contains("barline") {
             if rhythm != "barline" {
                 let style = if rhythm == "bolddoublebarline" {
@@ -971,50 +1403,106 @@ pub fn generate_musicxml(raw_symbols: &[EncodedSymbol], title: &str) -> String {
                 } else {
                     "light-light"
                 };
-                cur.push(MeasureItem::Barline {
-                    location: "right".into(),
-                    style: Some(style.into()),
-                    repeat: None,
-                });
+                add_or_merge_barline(&mut cur, "right", Some(style.into()), None, None);
             }
-            close_measure(&mut measures, &mut cur, &mut clock, &mut rest_measures, nominator);
+            close_measure(
+                &mut measures,
+                &mut cur,
+                &mut clock,
+                &mut rest_measures,
+                &mut open_volta_in_cur,
+                &mut last_volta_measure,
+                nominator,
+                active_beats,
+                active_beat_type,
+            );
             last_attr_idx = None;
         } else if rhythm == "repeatStart" {
-            if !cur.is_empty() {
-                close_measure(&mut measures, &mut cur, &mut clock, &mut rest_measures, nominator);
+            if measure_has_musical_content(&cur) {
+                close_measure(
+                    &mut measures,
+                    &mut cur,
+                    &mut clock,
+                    &mut rest_measures,
+                    &mut open_volta_in_cur,
+                    &mut last_volta_measure,
+                    nominator,
+                    active_beats,
+                    active_beat_type,
+                );
             }
             let can_open = has_any_repeat_end
-                && last_repeat_end_idx.map(|end_i| group_idx < end_i).unwrap_or(false);
+                && last_repeat_end_idx
+                    .map(|end_i| group_idx < end_i)
+                    .unwrap_or(false);
             if can_open {
-                cur.push(MeasureItem::Barline {
-                    location: "left".into(),
-                    style: Some("heavy-light".into()),
-                    repeat: Some("forward".into()),
-                });
+                add_or_merge_barline(
+                    &mut cur,
+                    "left",
+                    Some("heavy-light".into()),
+                    Some("forward".into()),
+                    None,
+                );
             }
             last_attr_idx = None;
         } else if rhythm == "repeatEnd" {
-            cur.push(MeasureItem::Barline {
-                location: "right".into(),
-                style: Some("light-heavy".into()),
-                repeat: Some("backward".into()),
-            });
-            close_measure(&mut measures, &mut cur, &mut clock, &mut rest_measures, nominator);
+            if let Some(vn) = open_volta_in_cur.take() {
+                add_or_merge_barline(&mut cur, "right", None, None, Some((vn, "stop".into())));
+                last_volta_measure = (measures.len() + 1) as isize;
+            }
+            add_or_merge_barline(
+                &mut cur,
+                "right",
+                Some("light-heavy".into()),
+                Some("backward".into()),
+                None,
+            );
+            close_measure(
+                &mut measures,
+                &mut cur,
+                &mut clock,
+                &mut rest_measures,
+                &mut open_volta_in_cur,
+                &mut last_volta_measure,
+                nominator,
+                active_beats,
+                active_beat_type,
+            );
             last_attr_idx = None;
         } else if rhythm == "repeatEndStart" {
-            cur.push(MeasureItem::Barline {
-                location: "right".into(),
-                style: Some("light-heavy".into()),
-                repeat: Some("backward".into()),
-            });
-            close_measure(&mut measures, &mut cur, &mut clock, &mut rest_measures, nominator);
-            let can_open = last_repeat_end_idx.map(|end_i| group_idx < end_i).unwrap_or(false);
+            if let Some(vn) = open_volta_in_cur.take() {
+                add_or_merge_barline(&mut cur, "right", None, None, Some((vn, "stop".into())));
+                last_volta_measure = (measures.len() + 1) as isize;
+            }
+            add_or_merge_barline(
+                &mut cur,
+                "right",
+                Some("light-heavy".into()),
+                Some("backward".into()),
+                None,
+            );
+            close_measure(
+                &mut measures,
+                &mut cur,
+                &mut clock,
+                &mut rest_measures,
+                &mut open_volta_in_cur,
+                &mut last_volta_measure,
+                nominator,
+                active_beats,
+                active_beat_type,
+            );
+            let can_open = last_repeat_end_idx
+                .map(|end_i| group_idx < end_i)
+                .unwrap_or(false);
             if can_open {
-                cur.push(MeasureItem::Barline {
-                    location: "left".into(),
-                    style: Some("heavy-light".into()),
-                    repeat: Some("forward".into()),
-                });
+                add_or_merge_barline(
+                    &mut cur,
+                    "left",
+                    Some("heavy-light".into()),
+                    Some("forward".into()),
+                    None,
+                );
             }
             last_attr_idx = None;
         } else if rhythm.starts_with("dynamic_") || first.articulation.starts_with("dynamic_") {
@@ -1040,8 +1528,18 @@ pub fn generate_musicxml(raw_symbols: &[EncodedSymbol], title: &str) -> String {
         }
     }
 
-    if !cur.is_empty() {
-        close_measure(&mut measures, &mut cur, &mut clock, &mut rest_measures, nominator);
+    if measure_has_musical_content(&cur) || measures.is_empty() {
+        close_measure(
+            &mut measures,
+            &mut cur,
+            &mut clock,
+            &mut rest_measures,
+            &mut open_volta_in_cur,
+            &mut last_volta_measure,
+            nominator,
+            active_beats,
+            active_beat_type,
+        );
     }
 
     // Ensure measure 1 exists and has valid time & clef defaults
@@ -1052,24 +1550,32 @@ pub fn generate_musicxml(raw_symbols: &[EncodedSymbol], title: &str) -> String {
             clefs: vec![(1, 'G', '2')],
             ..Default::default()
         })]);
-    } else if let Some(MeasureItem::Attributes(ref mut first_attr)) = measures[0].first_mut() {
-        if !has_any_time && first_attr.time.is_none() {
-            let beats = nominator.mul_int(4).max(1);
-            first_attr.time = Some((beats, 4));
-        }
-        if !has_upper_clef && !first_attr.clefs.iter().any(|&(sn, _, _)| sn == 1) {
-            first_attr.clefs.push((1, 'G', '2'));
-        }
-        if has_two_staves && !has_lower_clef && !first_attr.clefs.iter().any(|&(sn, _, _)| sn == 2)
-        {
-            first_attr.clefs.push((2, 'F', '4'));
+    } else {
+        for item in measures[0].iter_mut() {
+            if let MeasureItem::Attributes(ref mut first_attr) = item {
+                if !has_any_time && first_attr.time.is_none() {
+                    let beats = nominator.mul_int(4).max(1);
+                    first_attr.time = Some((beats, 4));
+                }
+                if !has_upper_clef && !first_attr.clefs.iter().any(|&(sn, _, _)| sn == 1) {
+                    first_attr.clefs.push((1, 'G', '2'));
+                }
+                if has_two_staves
+                    && !has_lower_clef
+                    && !first_attr.clefs.iter().any(|&(sn, _, _)| sn == 2)
+                {
+                    first_attr.clefs.push((2, 'F', '4'));
+                }
+                break;
+            }
         }
     }
 
     convert_slurs_to_ties(&mut measures);
+    sanitize_slurs(&mut measures);
 
     // Serialize to clean MusicXML 4.0 string
-    let mut xml = String::with_capacity(measures.len() * 600 + 1024);
+    let mut xml = String::with_capacity(measures.len() * 650 + 1024);
     xml.push_str("<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n");
     xml.push_str("<score-partwise version=\"4.0\">\n");
     xml.push_str("  <work><work-title>");
@@ -1153,10 +1659,14 @@ pub fn generate_musicxml(raw_symbols: &[EncodedSymbol], title: &str) -> String {
                     location,
                     style,
                     repeat,
+                    ending,
                 } => {
                     xml.push_str(&format!("      <barline location=\"{location}\">"));
                     if let Some(st) = style {
                         xml.push_str(&format!("<bar-style>{st}</bar-style>"));
+                    }
+                    if let Some((num, etype)) = ending {
+                        xml.push_str(&format!("<ending number=\"{num}\" type=\"{etype}\"/>"));
                     }
                     if let Some(rep) = repeat {
                         xml.push_str(&format!("<repeat direction=\"{rep}\"/>"));
@@ -1206,6 +1716,9 @@ pub fn generate_musicxml(raw_symbols: &[EncodedSymbol], title: &str) -> String {
                         ));
                     }
                     xml.push_str(&format!("<staff>{}</staff>", n.staff));
+                    for &(bnum, bval) in &n.beams {
+                        xml.push_str(&format!("<beam number=\"{bnum}\">{bval}</beam>"));
+                    }
 
                     let has_notations = n.tie_start
                         || n.tie_stop

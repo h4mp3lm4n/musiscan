@@ -148,16 +148,28 @@ function sanitizeScoreXml(xmlText: string): string {
         repeats.forEach((r) => r.parentNode?.removeChild(r));
         modified = true;
       }
-      // Strip unbalanced endings (e.g., start without stop)
-      const endings = Array.from(part.getElementsByTagName('ending'));
-      if (endings.length > 0) {
-        const starts = endings.filter((e) => e.getAttribute('type') === 'start').length;
-        const stops = endings.filter((e) => {
+      // Keep valid volta endings; auto-close any unclosed <ending type="start"/> so OSMD handles 1./2. endings cleanly
+      const measures = Array.from(part.getElementsByTagName('measure'));
+      for (const m of measures) {
+        const endings = Array.from(m.getElementsByTagName('ending'));
+        const startEl = endings.find((e) => e.getAttribute('type') === 'start');
+        const hasClose = endings.some((e) => {
           const t = e.getAttribute('type');
           return t === 'stop' || t === 'discontinue';
-        }).length;
-        if (starts !== stops) {
-          endings.forEach((e) => e.parentNode?.removeChild(e));
+        });
+        if (startEl && !hasClose) {
+          let rightBar = Array.from(m.getElementsByTagName('barline')).find(
+            (b) => b.getAttribute('location') === 'right'
+          );
+          if (!rightBar) {
+            rightBar = doc.createElement('barline');
+            rightBar.setAttribute('location', 'right');
+            m.appendChild(rightBar);
+          }
+          const closeEl = doc.createElement('ending');
+          closeEl.setAttribute('number', startEl.getAttribute('number') || '1');
+          closeEl.setAttribute('type', 'discontinue');
+          rightBar.appendChild(closeEl);
           modified = true;
         }
       }

@@ -98,9 +98,11 @@ export const App: React.FC = () => {
   const [searchQuery, setSearchQuery] = useState('');
   const [newProjectName, setNewProjectName] = useState('');
 
-  // Dedicated New-Scan form state (never mutates existing project!)
+  // Dedicated New-Scan multi-page staging queue (never mutates existing project or blocks between pages!)
   const [newScanTitle, setNewScanTitle] = useState('');
-  const [autoRecognizeOnScan, setAutoRecognizeOnScan] = useState(true);
+  const [stagedPages, setStagedPages] = useState<
+    Array<{ id: string; file: File; previewUrl: string | null }>
+  >([]);
 
   // Modals & Overlays
   const [cameraMode, setCameraMode] = useState<'new' | 'append' | null>(null);
@@ -119,6 +121,12 @@ export const App: React.FC = () => {
   const newScanFileInputRef = useRef<HTMLInputElement | null>(null);
   const appendFileInputRef = useRef<HTMLInputElement | null>(null);
   const importInputRef = useRef<HTMLInputElement | null>(null);
+
+  useEffect(() => {
+    if (typeof navigator !== 'undefined' && /Android/i.test(navigator.userAgent)) {
+      document.documentElement.classList.add('platform-android');
+    }
+  }, []);
 
   useEffect(() => {
     if (!busyMessage) {
@@ -335,9 +343,50 @@ export const App: React.FC = () => {
     return updated;
   };
 
-  /** ALWAYS creates a brand-new project for a new scan (never hooks into the last opened project!). */
-  const startNewScanWithFiles = async (files: File[]) => {
+  /** Adds files/photos to the multi-page New-Scan staging queue (does NOT block with OMR yet!). */
+  const stageNewScanFiles = (files: File[]) => {
     if (files.length === 0) return;
+    setErrorBanner(null);
+    const items = files.map((file, idx) => ({
+      id: `${Date.now()}-${idx}-${Math.random().toString(36).slice(2, 6)}`,
+      file,
+      previewUrl: file.type.startsWith('image/') ? URL.createObjectURL(file) : null,
+    }));
+    setStagedPages((prev) => [...prev, ...items]);
+    setActiveTab('scan');
+  };
+
+  const removeStagedPage = (id: string) => {
+    setStagedPages((prev) => {
+      const target = prev.find((p) => p.id === id);
+      if (target?.previewUrl) URL.revokeObjectURL(target.previewUrl);
+      return prev.filter((p) => p.id !== id);
+    });
+  };
+
+  const moveStagedPage = (index: number, dir: -1 | 1) => {
+    setStagedPages((prev) => {
+      const nextIdx = index + dir;
+      if (nextIdx < 0 || nextIdx >= prev.length) return prev;
+      const copy = [...prev];
+      [copy[index], copy[nextIdx]] = [copy[nextIdx], copy[index]];
+      return copy;
+    });
+  };
+
+  const clearStagedPages = () => {
+    setStagedPages((prev) => {
+      prev.forEach((p) => {
+        if (p.previewUrl) URL.revokeObjectURL(p.previewUrl);
+      });
+      return [];
+    });
+  };
+
+  /** Creates a brand-new project from ALL staged pages and optionally starts OMR in one batch! */
+  const commitStagedScan = async (runOmrNow: boolean) => {
+    if (stagedPages.length === 0) return;
+    const files = stagedPages.map((p) => p.file);
     setErrorBanner(null);
     setBusyPercent(2);
     setBusyMessage(`Neues Projekt wird angelegt (${files.length} Datei(en))…`);
@@ -351,11 +400,12 @@ export const App: React.FC = () => {
         : await localStore.uploadPages(created.id, files);
 
       setNewScanTitle('');
+      clearStagedPages();
       syncProject(withPages);
       setSelectedPageId(withPages.pages[0]?.id ?? null);
       void refreshTaxonomy(backendConnected);
 
-      if (autoRecognizeOnScan && activeEngineInfo?.available && withPages.pages.length > 0) {
+      if (runOmrNow && activeEngineInfo?.available && withPages.pages.length > 0) {
         const recognized = await runRecognitionForProject(withPages, false);
         setActiveTab(recognized.has_merged_musicxml ? 'practice' : 'detail');
       } else {
@@ -417,7 +467,7 @@ export const App: React.FC = () => {
   const handleNewScanFileChange = (e: React.ChangeEvent<HTMLInputElement>) => {
     const list = e.target.files ? Array.from(e.target.files) : [];
     e.target.value = '';
-    void startNewScanWithFiles(list);
+    stageNewScanFiles(list);
   };
 
   const handleAppendFileChange = (e: React.ChangeEvent<HTMLInputElement>) => {
@@ -435,7 +485,7 @@ export const App: React.FC = () => {
         f.type === 'application/pdf' ||
         f.name.toLowerCase().endsWith('.pdf')
     );
-    void startNewScanWithFiles(list);
+    stageNewScanFiles(list);
   };
 
   const handleMovePage = async (pageIndex: number, direction: -1 | 1) => {
@@ -947,9 +997,8 @@ export const App: React.FC = () => {
               <div className="scan-hero">
                 <h2>Neues Stück scannen</h2>
                 <p className="muted small">
-                  Jeder neue Scan legt automatisch ein <strong>eigenes, neues Projekt</strong> an.
-                  Zusätzliche Seiten zu einem bestehenden Stück kannst du jederzeit in dessen
-                  Detail-Ansicht anhängen.
+                  Sammle erst <strong>alle Seiten</strong> per Kamera, Bild oder PDF – erst danach
+                  startet die Erkennung für das komplette neue Projekt in einem Durchgang.
                 </p>
 
                 <div className="scan-title-row">
@@ -960,14 +1009,6 @@ export const App: React.FC = () => {
                     value={newScanTitle}
                     onChange={(e) => setNewScanTitle(e.target.value)}
                   />
-                  <label className="auto-rec-toggle">
-                    <input
-                      type="checkbox"
-                      checked={autoRecognizeOnScan}
-                      onChange={(e) => setAutoRecognizeOnScan(e.target.checked)}
-                    />
-                    <span className="small">Nach dem Laden direkt erkennen</span>
-                  </label>
                 </div>
 
                 <div className="scan-cta-grid">
@@ -978,8 +1019,12 @@ export const App: React.FC = () => {
                   >
                     <Camera size={22} />
                     <div>
-                      <strong>Kamera-Scan</strong>
-                      <span className="tiny">Foto aufnehmen &amp; optional zuschneiden</span>
+                      <strong>
+                        {stagedPages.length > 0 ? '+ Weitere Seite (Kamera)' : 'Kamera-Scan'}
+                      </strong>
+                      <span className="tiny">
+                        Große A4-Ausrichtung, Blitz-LED &amp; Serienaufnahme
+                      </span>
                     </div>
                   </button>
 
@@ -990,13 +1035,95 @@ export const App: React.FC = () => {
                   >
                     <ImagePlus size={22} />
                     <div>
-                      <strong>Bilder / PDF laden</strong>
+                      <strong>
+                        {stagedPages.length > 0 ? '+ Bilder / PDF ergänzen' : 'Bilder / PDF laden'}
+                      </strong>
                       <span className="tiny">PNG, JPG oder mehrseitige PDF-Partitur</span>
                     </div>
                   </button>
                 </div>
               </div>
             </section>
+
+            {/* Multi-Page Scan Queue BEFORE running OMR */}
+            {stagedPages.length > 0 && (
+              <section className="card">
+                <div className="row between wrap gap-2">
+                  <div>
+                    <h3>Scan-Stapel ({stagedPages.length} Datei(en) bereit)</h3>
+                    <span className="muted tiny">
+                      Füge erst alle gewünschten Seiten hinzu und starte dann die Erkennung.
+                    </span>
+                  </div>
+                  <div className="row gap-1 wrap">
+                    <button
+                      className="btn btn-primary btn-sm"
+                      onClick={() => void commitStagedScan(true)}
+                      disabled={!!busyMessage || !activeEngineInfo?.available}
+                    >
+                      <Play size={15} /> Jetzt erkennen ({stagedPages.length})
+                    </button>
+                    <button
+                      className="btn btn-secondary btn-sm"
+                      onClick={() => void commitStagedScan(false)}
+                      disabled={!!busyMessage}
+                    >
+                      Nur speichern
+                    </button>
+                    <button
+                      className="btn-icon danger-hover"
+                      onClick={clearStagedPages}
+                      disabled={!!busyMessage}
+                      title="Stapel leeren"
+                    >
+                      <Trash2 size={15} />
+                    </button>
+                  </div>
+                </div>
+
+                <div className="pages-grid">
+                  {stagedPages.map((sp, idx) => (
+                    <div key={sp.id} className="page-card">
+                      <div className="page-thumb-wrap">
+                        <span className="page-num">Seite {idx + 1}</span>
+                        {sp.previewUrl ? (
+                          <img src={sp.previewUrl} alt={sp.file.name} className="page-thumb" />
+                        ) : (
+                          <FileMusic size={34} className="muted" />
+                        )}
+                      </div>
+                      <div className="page-meta">
+                        <strong className="truncate">{sp.file.name}</strong>
+                        <div className="page-actions">
+                          <div className="row gap-1">
+                            <button
+                              className="btn-icon"
+                              disabled={idx === 0}
+                              onClick={() => moveStagedPage(idx, -1)}
+                            >
+                              <ArrowUp size={14} />
+                            </button>
+                            <button
+                              className="btn-icon"
+                              disabled={idx === stagedPages.length - 1}
+                              onClick={() => moveStagedPage(idx, 1)}
+                            >
+                              <ArrowDown size={14} />
+                            </button>
+                          </div>
+                          <button
+                            className="btn-icon danger-hover"
+                            onClick={() => removeStagedPage(sp.id)}
+                          >
+                            <Trash2 size={14} />
+                          </button>
+                        </div>
+                      </div>
+                    </div>
+                  ))}
+                </div>
+              </section>
+            )}
 
             {/* Compact OMR Engine Picker */}
             {capabilities && (
@@ -1440,10 +1567,11 @@ export const App: React.FC = () => {
 
       {cameraMode && (
         <CameraModal
+          initialPagesCount={cameraMode === 'new' ? stagedPages.length : 0}
           onCapture={(file) =>
             cameraMode === 'append'
               ? appendFilesToActiveProject([file])
-              : startNewScanWithFiles([file])
+              : stageNewScanFiles([file])
           }
           onClose={() => setCameraMode(null)}
         />
