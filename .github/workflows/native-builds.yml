@@ -31,6 +31,10 @@ jobs:
         working-directory: frontend
         run: npm ci
 
+      - name: Run Rust OMR Unit Tests
+        working-directory: frontend/src-tauri
+        run: cargo test --lib
+
       - name: Build Tauri 2.0 Windows App
         working-directory: frontend
         run: npm run tauri:build
@@ -88,7 +92,26 @@ jobs:
         working-directory: frontend
         run: |
           npx tauri android init --ci
+
+          # Bundle official Microsoft ONNX Runtime 1.22.0 ARM64 shared library into APK jniLibs
+          mkdir -p src-tauri/gen/android/app/src/main/jniLibs/arm64-v8a
+          curl -fSL "https://repo1.maven.org/maven2/com/microsoft/onnxruntime/onnxruntime-android/1.22.0/onnxruntime-android-1.22.0.aar" -o /tmp/onnxruntime-android.aar
+          unzip -p /tmp/onnxruntime-android.aar jni/arm64-v8a/libonnxruntime.so > src-tauri/gen/android/app/src/main/jniLibs/arm64-v8a/libonnxruntime.so
+          ls -lh src-tauri/gen/android/app/src/main/jniLibs/arm64-v8a/libonnxruntime.so
+
+          # Ensure Android CAMERA permission is declared in AndroidManifest.xml
+          MANIFEST="src-tauri/gen/android/app/src/main/AndroidManifest.xml"
+          if ! grep -q "android.permission.CAMERA" "$MANIFEST"; then
+            sed -i 's|<uses-permission android:name="android.permission.INTERNET" />|<uses-permission android:name="android.permission.INTERNET" />\n    <uses-permission android:name="android.permission.CAMERA" />\n    <uses-feature android:name="android.hardware.camera" android:required="false" />|' "$MANIFEST"
+          fi
+          cat "$MANIFEST"
+
           npx tauri android build --apk --debug --target aarch64
+
+          # Verify libonnxruntime.so is packaged inside the built APK
+          APK_FILE=$(find src-tauri/gen/android/app/build/outputs/apk -name "*.apk" | head -n 1)
+          echo "Built APK: $APK_FILE"
+          unzip -l "$APK_FILE" | grep -E "libonnxruntime\.so|libmusiscan_lib\.so"
 
       - name: Upload Android APK Artifact
         uses: actions/upload-artifact@v4

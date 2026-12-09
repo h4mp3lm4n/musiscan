@@ -1,10 +1,20 @@
+pub mod models;
+pub mod musicxml;
 pub mod preprocess;
+pub mod segnet;
+pub mod transformer;
+pub mod vocab;
 
 use base64::{engine::general_purpose::STANDARD as B64, Engine as _};
 use serde::{Deserialize, Serialize};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::Command;
-use tauri::{AppHandle, Emitter};
+use std::sync::OnceLock;
+use tauri::{AppHandle, Emitter, Manager};
+
+use self::vocab::EncodedSymbol;
+
+static ORT_INIT: OnceLock<Result<(), String>> = OnceLock::new();
 
 #[derive(Debug, Clone, Serialize)]
 pub struct NativeEngineInfo {
@@ -36,79 +46,70 @@ pub struct NativeRecognizeResult {
     pub shadow_normalized: bool,
 }
 
-fn find_homr_exe() -> Option<PathBuf> {
-    // 1. Check bundled / workspace venv on Desktop
-    let mut candidates: Vec<PathBuf> = vec![
-        PathBuf::from(r"..\backend\.venv\Scripts\homr.exe"),
-        PathBuf::from(r"..\..\backend\.venv\Scripts\homr.exe"),
-        PathBuf::from(r"backend\.venv\Scripts\homr.exe"),
-    ];
-    if let Ok(exe) = std::env::current_exe() {
-        if let Some(dir) = exe.parent() {
-            candidates.push(dir.join("homr.exe"));
-            candidates.push(dir.join("homr"));
+fn ensure_ort_initialized() -> Result<(), String> {
+    let res = ORT_INIT.get_or_init(|| {
+        #[cfg(target_os = "android")]
+        {
+            ort::init_from("libonnxruntime.so")
+                .with_name("musiscan")
+                .commit()
+                .map(|_| ())
+                .map_err(|e| format!("ONNX Runtime (Android) konnte nicht geladen werden: {e}"))
         }
-    }
-    for c in candidates {
-        if c.exists() {
-            return Some(c);
+        #[cfg(not(target_os = "android"))]
+        {
+            ort::init()
+                .with_name("musiscan")
+                .commit()
+                .map(|_| ())
+                .map_err(|e| format!("ONNX Runtime konnte nicht initialisiert werden: {e}"))
         }
-    }
-    // 2. Fallback to PATH
-    if Command::new("homr").arg("--help").output().is_ok() {
-        return Some(PathBuf::from("homr"));
-    }
-    None
+    });
+    res.clone()
 }
 
 fn find_audiveris_exe() -> Option<PathBuf> {
-    let candidates = [
-        PathBuf::from(r"C:\Program Files\Audiveris\Audiveris.exe"),
-        PathBuf::from(r"C:\Program Files (x86)\Audiveris\Audiveris.exe"),
-    ];
-    for c in candidates {
-        if c.exists() {
-            return Some(c);
+    #[cfg(target_os = "windows")]
+    {
+        let candidates = [
+            PathBuf::from(r"C:\Program Files\Audiveris\Audiveris.exe"),
+            PathBuf::from(r"C:\Program Files (x86)\Audiveris\Audiveris.exe"),
+        ];
+        for c in candidates {
+            if c.exists() {
+                return Some(c);
+            }
         }
     }
     None
 }
 
 pub fn detect_capabilities() -> NativeCapabilities {
-    let has_homr = find_homr_exe().is_some();
     let has_audiveris = find_audiveris_exe().is_some();
 
-    let mut engines = Vec::new();
-    engines.push(NativeEngineInfo {
+    let mut engines = vec![NativeEngineInfo {
         id: "hybrid".into(),
         name: "MusiScan Nativ (Rust + ONNX)".into(),
         short_label: "Nativ (ONNX)".into(),
-        description: "Schnelle native Bild-Vorverarbeitung in Rust (Schattenkorrektur & Optimierung) + ONNX-Notenerkennung direkt auf dem Gerät – 100 % offline.".into(),
-        available: has_homr,
-        recommended_for: "Gedruckte Noten, PDFs & Kamera-Fotos (höchste Qualität)".into(),
-    });
+        description: "Vollständig native Notenerkennung in Rust + ONNX Runtime (Segnet + TrOMR) mit automatischer Schatten- und Schiefstandkorrektur – 100 % offline nach einmaligem Modell-Download.".into(),
+        available: true,
+        recommended_for: "Gedruckte Noten, PDFs, Kamera-Fotos & saubere Handschrift".into(),
+    }];
+
     if has_audiveris {
         engines.push(NativeEngineInfo {
             id: "audiveris".into(),
-            name: "Audiveris Präzision (Nativ)".into(),
+            name: "Audiveris Präzision (Desktop)".into(),
             short_label: "Audiveris".into(),
-            description: "Klassische Hochpräzisions-OMR für komplexe mehrstimmige Partituren & Chornoten.".into(),
+            description: "Klassische Hochpräzisions-OMR für komplexe mehrstimmige Druck-Partituren & Chornoten.".into(),
             available: true,
             recommended_for: "Mehrstimmige Druck-Partituren & Chornoten".into(),
         });
     }
 
-    let recommended = if has_homr {
-        "hybrid".into()
-    } else if has_audiveris {
-        "audiveris".into()
-    } else {
-        "wasm".into()
-    };
-
     NativeCapabilities {
         platform: std::env::consts::OS.to_string(),
-        recommended_engine: recommended,
+        recommended_engine: "hybrid".into(),
         engines,
     }
 }
@@ -128,90 +129,173 @@ pub fn recognize_image_native(
     image_base64: &str,
     engine: &str,
 ) -> Result<NativeRecognizeResult, String> {
-    emit_progress(app, 8, "Schritt 1/4: Bild wird nativ dekodiert & vorbereitet…");
+    emit_progress(app, 3, "Bild wird geladen…");
 
-    // Strip optional data URL prefix
     let clean_b64 = match image_base64.find(',') {
         Some(idx) => &image_base64[idx + 1..],
         None => image_base64,
     };
     let raw_bytes = B64
         .decode(clean_b64.trim())
-        .map_err(|e| format!("Ungültige Base64-Bilddaten: {e}"))?;
+        .map_err(|e| format!("Ungültige Bilddaten: {e}"))?;
 
+    // Optional Desktop Audiveris path (Windows only)
+    if engine == "audiveris" {
+        return run_audiveris_cli(app, &raw_bytes);
+    }
+
+    // Native Pure-Rust + ONNX Runtime (homr) Pipeline (Windows, Android, iOS)
+    ensure_ort_initialized()?;
+
+    let data_dir = app
+        .path()
+        .app_data_dir()
+        .or_else(|_| app.path().app_cache_dir())
+        .map_err(|e| format!("App-Speicherordner nicht verfügbar: {e}"))?;
+
+    let model_paths = models::ensure_models_downloaded(&data_dir, |pct, msg| {
+        emit_progress(app, pct, &msg);
+    })?;
+
+    let (musicxml, shadow_normalized) =
+        run_native_onnx_pipeline(&raw_bytes, &model_paths, |pct, msg| {
+            emit_progress(app, pct, &msg);
+        })?;
+
+    emit_progress(app, 100, "Notensatz fertig!");
+    Ok(NativeRecognizeResult {
+        musicxml,
+        engine_used: "hybrid".into(),
+        shadow_normalized,
+    })
+}
+
+/// Core pure-Rust + ONNX homr pipeline (can also be called directly in tests/CLI without Tauri).
+pub fn run_native_onnx_pipeline<F>(
+    raw_bytes: &[u8],
+    model_paths: &models::HomrModelPaths,
+    mut on_progress: F,
+) -> Result<(String, bool), String>
+where
+    F: FnMut(u8, String),
+{
+    let threads = std::thread::available_parallelism()
+        .map(|n| n.get().clamp(2, 4))
+        .unwrap_or(2);
+
+    on_progress(
+        32,
+        "Schattenkorrektur & Kontrastoptimierung…".to_string(),
+    );
+    let (clean_gray, tele) = preprocess::preprocess_sheet_to_gray(raw_bytes)?;
+    let scaled_gray = segnet::normalize_page_scale(&clean_gray);
+
+    on_progress(35, "Notenlinien & Systeme werden gesucht…".to_string());
+    let masks = segnet::run_segnet(&model_paths.segnet, &scaled_gray, threads, |done, total| {
+        let pct = 35 + ((done * 23) / total.max(1)) as u8;
+        on_progress(
+            pct.min(58),
+            format!("Notenlinien werden erkannt (Ausschnitt {done}/{total})…"),
+        );
+    })?;
+
+    on_progress(
+        60,
+        "Notensysteme werden ausgerichtet & zugeschnitten…".to_string(),
+    );
+    let systems = segnet::extract_systems_from_segnet(&scaled_gray, &masks)?;
+    // Release Segnet masks immediately to keep mobile RAM low before loading Transformer
+    drop(masks);
+    drop(scaled_gray);
+
+    let total_systems = systems.len();
+    on_progress(
+        62,
+        format!(
+            "{total_systems} Notensystem{} gefunden – Symbole werden gelesen…",
+            if total_systems == 1 { "" } else { "e" }
+        ),
+    );
+
+    let mut tr = transformer::HomrTransformer::load(
+        &model_paths.encoder,
+        &model_paths.decoder,
+        threads,
+    )?;
+
+    let mut all_symbols: Vec<EncodedSymbol> = Vec::new();
+    for (idx, sys) in systems.iter().enumerate() {
+        let pct = 64 + ((idx * 30) / total_systems.max(1)) as u8;
+        on_progress(
+            pct.min(94),
+            format!(
+                "Noten, Rhythmen & Tonhöhen werden gelesen (System {}/{total_systems})…",
+                idx + 1
+            ),
+        );
+        let syms = tr.predict_system(&sys.canvas_gray, sys.is_grandstaff)?;
+        if !all_symbols.is_empty() && !syms.is_empty() {
+            all_symbols.push(EncodedSymbol::control("newline"));
+        }
+        all_symbols.extend(syms);
+    }
+
+    if all_symbols.is_empty() {
+        return Err(
+            "Es konnten keine Notensymbole aus den erkannten Systemen gelesen werden."
+                .to_string(),
+        );
+    }
+
+    on_progress(96, "MusicXML-Notensatz wird erstellt…".to_string());
+    let xml = musicxml::generate_musicxml(&all_symbols, "MusiScan");
+    Ok((xml, tele.shadow_normalized))
+}
+
+fn run_audiveris_cli(
+    app: &AppHandle,
+    raw_bytes: &[u8],
+) -> Result<NativeRecognizeResult, String> {
+    let exe = find_audiveris_exe().ok_or("Audiveris ist auf diesem Gerät nicht installiert.")?;
     let tmp_dir = tempfile::tempdir().map_err(|e| format!("Temp-Ordner Fehler: {e}"))?;
     let cleaned_path = tmp_dir.path().join("input.png");
 
-    emit_progress(app, 20, "Schritt 2/4: Schattenkorrektur & Kontrastoptimierung (Rust)…");
-    let tele = preprocess::preprocess_sheet_bytes(&raw_bytes, &cleaned_path)?;
+    emit_progress(app, 20, "Schattenkorrektur & Kontrastoptimierung…");
+    let tele = preprocess::preprocess_sheet_bytes(raw_bytes, &cleaned_path)?;
 
-    if engine == "audiveris" {
-        let exe = find_audiveris_exe().ok_or("Audiveris ist auf diesem Gerät nicht installiert.")?;
-        let out_dir = tmp_dir.path().join("aud_out");
-        std::fs::create_dir_all(&out_dir).map_err(|e| e.to_string())?;
-        emit_progress(app, 40, "Schritt 3/4: Partitur wird mit Audiveris erkannt…");
+    let out_dir = tmp_dir.path().join("aud_out");
+    std::fs::create_dir_all(&out_dir).map_err(|e| e.to_string())?;
+    emit_progress(app, 45, "Partitur wird mit Audiveris erkannt…");
 
-        let status = Command::new(exe)
-            .args([
-                "-batch",
-                "-export",
-                "-output",
-                out_dir.to_str().unwrap_or("."),
-                cleaned_path.to_str().unwrap_or("input.png"),
-            ])
-            .output()
-            .map_err(|e| format!("Audiveris Startfehler: {e}"))?;
-
-        if !status.status.success() {
-            return Err(format!(
-                "Audiveris fehlgeschlagen: {}",
-                String::from_utf8_lossy(&status.stderr)
-            ));
-        }
-
-        // Locate generated .xml or .musicxml
-        let xml_text = find_first_xml_recursive(&out_dir)
-            .ok_or("Audiveris hat keine MusicXML-Datei erzeugt.")?;
-        emit_progress(app, 100, "Schritt 4/4: Notensatz fertig!");
-        return Ok(NativeRecognizeResult {
-            musicxml: xml_text,
-            engine_used: "audiveris".into(),
-            shadow_normalized: tele.shadow_normalized,
-        });
-    }
-
-    // Default: Native homr ONNX engine
-    let homr_exe = find_homr_exe().ok_or(
-        "Lokale ONNX-OMR-Engine (homr) auf diesem Gerät nicht gefunden – bitte Browser-Modus oder Backend nutzen.",
-    )?;
-
-    emit_progress(app, 38, "Schritt 3/4: Notenlinien, Schlüssel & Tonhöhen werden erkannt (ONNX)…");
-    let output = Command::new(homr_exe)
-        .arg(&cleaned_path)
-        .current_dir(tmp_dir.path())
+    let status = Command::new(exe)
+        .args([
+            "-batch",
+            "-export",
+            "-output",
+            out_dir.to_str().unwrap_or("."),
+            cleaned_path.to_str().unwrap_or("input.png"),
+        ])
         .output()
-        .map_err(|e| format!("ONNX-OMR Startfehler: {e}"))?;
+        .map_err(|e| format!("Audiveris Startfehler: {e}"))?;
 
-    if !output.status.success() {
-        let err = String::from_utf8_lossy(&output.stderr);
-        let out = String::from_utf8_lossy(&output.stdout);
-        return Err(format!("ONNX-OMR fehlgeschlagen: {err} {out}"));
+    if !status.status.success() {
+        return Err(format!(
+            "Audiveris fehlgeschlagen: {}",
+            String::from_utf8_lossy(&status.stderr)
+        ));
     }
 
-    emit_progress(app, 90, "Schritt 4/4: MusicXML wird finalisiert…");
-    let xml_path = tmp_dir.path().join("input.musicxml");
-    let xml_text = std::fs::read_to_string(&xml_path)
-        .map_err(|_| "ONNX-OMR hat keine MusicXML-Datei erzeugt.".to_string())?;
-
-    emit_progress(app, 100, "Erkennung abgeschlossen!");
+    let xml_text = find_first_xml_recursive(&out_dir)
+        .ok_or("Audiveris hat keine MusicXML-Datei erzeugt.")?;
+    emit_progress(app, 100, "Notensatz fertig!");
     Ok(NativeRecognizeResult {
         musicxml: xml_text,
-        engine_used: "hybrid".into(),
+        engine_used: "audiveris".into(),
         shadow_normalized: tele.shadow_normalized,
     })
 }
 
-fn find_first_xml_recursive(dir: &PathBuf) -> Option<String> {
+fn find_first_xml_recursive(dir: &Path) -> Option<String> {
     let entries = std::fs::read_dir(dir).ok()?;
     for entry in entries.flatten() {
         let path = entry.path();
@@ -228,4 +312,63 @@ fn find_first_xml_recursive(dir: &PathBuf) -> Option<String> {
         }
     }
     None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::musicxml::generate_musicxml;
+    use super::vocab::EncodedSymbol;
+
+    #[test]
+    fn generates_valid_musicxml_from_homr_symbols() {
+        let syms = vec![
+            EncodedSymbol {
+                rhythm: "clef_G2".into(),
+                pitch: ".".into(),
+                lift: ".".into(),
+                articulation: ".".into(),
+                slur: ".".into(),
+                position: "upper".into(),
+            },
+            EncodedSymbol {
+                rhythm: "timeSignature/4".into(),
+                pitch: ".".into(),
+                lift: ".".into(),
+                articulation: ".".into(),
+                slur: ".".into(),
+                position: ".".into(),
+            },
+            EncodedSymbol {
+                rhythm: "note_4".into(),
+                pitch: "C4".into(),
+                lift: "_".into(),
+                articulation: "_".into(),
+                slur: "_".into(),
+                position: "upper".into(),
+            },
+            EncodedSymbol {
+                rhythm: "note_4".into(),
+                pitch: "E4".into(),
+                lift: "_".into(),
+                articulation: "_".into(),
+                slur: "_".into(),
+                position: "upper".into(),
+            },
+            EncodedSymbol {
+                rhythm: "note_2".into(),
+                pitch: "G4".into(),
+                lift: "_".into(),
+                articulation: "_".into(),
+                slur: "_".into(),
+                position: "upper".into(),
+            },
+            EncodedSymbol::control("barline"),
+        ];
+        let xml = generate_musicxml(&syms, "Test");
+        assert!(xml.contains("<score-partwise version=\"4.0\">"));
+        assert!(xml.contains("<step>C</step>"));
+        assert!(xml.contains("<step>E</step>"));
+        assert!(xml.contains("<step>G</step>"));
+        assert!(xml.contains("<beats>4</beats>"));
+    }
 }

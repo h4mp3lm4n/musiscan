@@ -44,7 +44,7 @@ export async function getTauriCapabilities(): Promise<SystemCapabilities | null>
         name: e.name,
         short_label: e.short_label,
         description: e.description,
-        supports_handwriting: false,
+        supports_handwriting: e.id !== 'audiveris',
         available: e.available,
         status_message: `Nativ bereit (${res.platform})`,
         recommended_for: e.recommended_for,

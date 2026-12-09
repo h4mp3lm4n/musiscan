@@ -11,10 +11,9 @@ pub struct PreprocessTelemetry {
 /// - Caps oversized camera photos cleanly to <= 2400px while preserving crisp staff lines
 /// - Detects uneven smartphone lighting / shadows via fast integral-image box blur
 /// - Divides out uneven background illumination so black notes pop cleanly against white paper
-pub fn preprocess_sheet_bytes(
+pub fn preprocess_sheet_to_gray(
     raw_bytes: &[u8],
-    out_png_path: &Path,
-) -> Result<PreprocessTelemetry, String> {
+) -> Result<(GrayImage, PreprocessTelemetry), String> {
     let mut img = image::load_from_memory(raw_bytes)
         .map_err(|e| format!("Bild konnte nicht dekodiert werden: {e}"))?;
 
@@ -36,12 +35,16 @@ pub fn preprocess_sheet_bytes(
     let mut max_bg = 0u8;
     for p in bg.pixels() {
         let v = p[0];
-        if v < min_bg { min_bg = v; }
-        if v > max_bg { max_bg = v; }
+        if v < min_bg {
+            min_bg = v;
+        }
+        if v > max_bg {
+            max_bg = v;
+        }
     }
     let uneven = (max_bg.saturating_sub(min_bg)) > 26 || max_bg < 230;
 
-    let final_img: DynamicImage = if uneven {
+    let final_gray: GrayImage = if uneven {
         let mut out = GrayImage::new(gw, gh);
         for y in 0..gh {
             for x in 0..gw {
@@ -53,21 +56,31 @@ pub fn preprocess_sheet_bytes(
                 out.put_pixel(x, y, Luma([stretched]));
             }
         }
-        DynamicImage::ImageLuma8(out)
+        out
     } else {
-        DynamicImage::ImageLuma8(gray)
+        gray
     };
 
-    final_img
+    Ok((
+        final_gray,
+        PreprocessTelemetry {
+            width: gw,
+            height: gh,
+            shadow_normalized: uneven,
+        },
+    ))
+}
+
+pub fn preprocess_sheet_bytes(
+    raw_bytes: &[u8],
+    out_png_path: &Path,
+) -> Result<PreprocessTelemetry, String> {
+    let (final_gray, tele) = preprocess_sheet_to_gray(raw_bytes)?;
+    DynamicImage::ImageLuma8(final_gray)
         .to_rgb8()
         .save(out_png_path)
         .map_err(|e| format!("Vorverarbeitetes Bild konnte nicht gespeichert werden: {e}"))?;
-
-    Ok(PreprocessTelemetry {
-        width: gw,
-        height: gh,
-        shadow_normalized: uneven,
-    })
+    Ok(tele)
 }
 
 fn box_blur_gray(src: &GrayImage, radius: i32) -> GrayImage {

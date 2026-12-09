@@ -29,6 +29,7 @@ import {
 } from 'lucide-react';
 import { api, getBackendOrigin, setBackendOrigin } from './api';
 import { localStore } from './browser/localStore';
+import { isTauriNative } from './native/tauriBridge';
 import { CameraModal } from './components/CameraModal';
 import { ProjectMetadataEditor } from './components/ProjectMetadataEditor';
 import { ScorePreview } from './components/ScorePreview';
@@ -124,7 +125,8 @@ export const App: React.FC = () => {
     setErrorBanner(null);
     const configuredOrigin = getBackendOrigin();
     const isLocalHost =
-      window.location.hostname === 'localhost' || window.location.hostname === '127.0.0.1';
+      !isTauriNative() &&
+      (window.location.hostname === 'localhost' || window.location.hostname === '127.0.0.1');
 
     // Only probe HTTP backend if explicitly configured or running on localhost (avoids 404 spam on GitHub Pages)
     if (configuredOrigin || isLocalHost) {
