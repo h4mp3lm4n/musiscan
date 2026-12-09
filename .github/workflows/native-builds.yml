@@ -93,11 +93,12 @@ jobs:
         run: |
           npx tauri android init --ci
 
-          # Bundle official Microsoft ONNX Runtime 1.22.0 ARM64 shared library into APK jniLibs
-          mkdir -p src-tauri/gen/android/app/src/main/jniLibs/arm64-v8a
-          curl -fSL "https://repo1.maven.org/maven2/com/microsoft/onnxruntime/onnxruntime-android/1.22.0/onnxruntime-android-1.22.0.aar" -o /tmp/onnxruntime-android.aar
-          unzip -p /tmp/onnxruntime-android.aar jni/arm64-v8a/libonnxruntime.so > src-tauri/gen/android/app/src/main/jniLibs/arm64-v8a/libonnxruntime.so
-          ls -lh src-tauri/gen/android/app/src/main/jniLibs/arm64-v8a/libonnxruntime.so
+          # Add official Microsoft ONNX Runtime 1.22.0 Android AAR via Gradle (avoids curl 429 rate-limits)
+          GRADLE_FILE="src-tauri/gen/android/app/build.gradle.kts"
+          if ! grep -q "onnxruntime-android" "$GRADLE_FILE"; then
+            sed -i 's|dependencies {|dependencies {\n    implementation("com.microsoft.onnxruntime:onnxruntime-android:1.22.0")|' "$GRADLE_FILE"
+          fi
+          grep -A 5 "dependencies {" "$GRADLE_FILE"
 
           # Ensure Android CAMERA permission is declared in AndroidManifest.xml
           MANIFEST="src-tauri/gen/android/app/src/main/AndroidManifest.xml"
