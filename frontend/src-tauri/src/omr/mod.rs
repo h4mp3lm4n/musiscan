@@ -34,9 +34,45 @@ pub struct NativeCapabilities {
 }
 
 #[derive(Debug, Clone, Serialize)]
+pub struct CvSystemBox {
+    pub x0: f32,
+    pub y0: f32,
+    pub x1: f32,
+    pub y1: f32,
+    pub is_grandstaff: bool,
+}
+
+#[derive(Debug, Clone, Serialize)]
 pub struct OmrProgressPayload {
     pub percent: u8,
     pub step: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub stage: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub preview_data_url: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub systems: Option<Vec<CvSystemBox>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub active_system: Option<usize>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub completed_systems: Option<usize>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub symbols_found: Option<usize>,
+}
+
+impl OmrProgressPayload {
+    pub fn simple(percent: u8, step: impl Into<String>) -> Self {
+        Self {
+            percent,
+            step: step.into(),
+            stage: None,
+            preview_data_url: None,
+            systems: None,
+            active_system: None,
+            completed_systems: None,
+            symbols_found: None,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -91,7 +127,7 @@ pub fn detect_capabilities() -> NativeCapabilities {
         id: "hybrid".into(),
         name: "MusiScan Nativ (Rust + ONNX)".into(),
         short_label: "Nativ (ONNX)".into(),
-        description: "Vollständig native Notenerkennung in Rust + ONNX Runtime (Segnet + TrOMR) mit automatischer Schatten- und Schiefstandkorrektur – 100 % offline nach einmaligem Modell-Download.".into(),
+        description: "Native Notenerkennung (Segnet + TrOMR) mit automatischer Schatten- und Schiefstandkorrektur.".into(),
         available: true,
         recommended_for: "Gedruckte Noten, PDFs, Kamera-Fotos & saubere Handschrift".into(),
     }];
@@ -115,13 +151,11 @@ pub fn detect_capabilities() -> NativeCapabilities {
 }
 
 fn emit_progress(app: &AppHandle, percent: u8, step: &str) {
-    let _ = app.emit(
-        "omr-progress",
-        OmrProgressPayload {
-            percent,
-            step: step.to_string(),
-        },
-    );
+    let _ = app.emit("omr-progress", OmrProgressPayload::simple(percent, step));
+}
+
+fn emit_cv_progress(app: &AppHandle, payload: OmrProgressPayload) {
+    let _ = app.emit("omr-progress", payload);
 }
 
 pub fn recognize_image_native(
@@ -158,11 +192,23 @@ pub fn recognize_image_native(
     })?;
 
     let (musicxml, shadow_normalized) =
-        run_native_onnx_pipeline(&raw_bytes, &model_paths, |pct, msg| {
-            emit_progress(app, pct, &msg);
+        run_native_onnx_pipeline(&raw_bytes, &model_paths, |payload| {
+            emit_cv_progress(app, payload);
         })?;
 
-    emit_progress(app, 100, "Notensatz fertig!");
+    emit_cv_progress(
+        app,
+        OmrProgressPayload {
+            percent: 100,
+            step: "Notensatz fertig!".into(),
+            stage: Some("done".into()),
+            preview_data_url: None,
+            systems: None,
+            active_system: None,
+            completed_systems: None,
+            symbols_found: None,
+        },
+    );
     Ok(NativeRecognizeResult {
         musicxml,
         engine_used: "hybrid".into(),
@@ -177,45 +223,91 @@ pub fn run_native_onnx_pipeline<F>(
     mut on_progress: F,
 ) -> Result<(String, bool), String>
 where
-    F: FnMut(u8, String),
+    F: FnMut(OmrProgressPayload),
 {
     let threads = std::thread::available_parallelism()
         .map(|n| n.get().clamp(2, 4))
         .unwrap_or(2);
 
-    on_progress(
-        32,
-        "Schattenkorrektur & Kontrastoptimierung…".to_string(),
-    );
+    on_progress(OmrProgressPayload {
+        percent: 30,
+        step: "Schattenkorrektur & Kontrastoptimierung…".into(),
+        stage: Some("preprocess".into()),
+        preview_data_url: None,
+        systems: None,
+        active_system: None,
+        completed_systems: None,
+        symbols_found: None,
+    });
     let (clean_gray, tele) = preprocess::preprocess_sheet_to_gray(raw_bytes)?;
     let scaled_gray = segnet::normalize_page_scale(&clean_gray);
+    let clean_preview = segnet::render_gray_preview_data_url(&scaled_gray);
 
-    on_progress(35, "Notenlinien & Systeme werden gesucht…".to_string());
+    on_progress(OmrProgressPayload {
+        percent: 34,
+        step: "Notenlinien & Symbole werden segmentiert…".into(),
+        stage: Some("segnet".into()),
+        preview_data_url: clean_preview,
+        systems: None,
+        active_system: None,
+        completed_systems: None,
+        symbols_found: None,
+    });
+
     let masks = segnet::run_segnet(&model_paths.segnet, &scaled_gray, threads, |done, total| {
         let pct = 35 + ((done * 23) / total.max(1)) as u8;
-        on_progress(
-            pct.min(58),
-            format!("Notenlinien werden erkannt (Ausschnitt {done}/{total})…"),
-        );
+        on_progress(OmrProgressPayload {
+            percent: pct.min(58),
+            step: format!("Notenlinien & Köpfe erkennen ({done}/{total})…"),
+            stage: Some("segnet".into()),
+            preview_data_url: None,
+            systems: None,
+            active_system: None,
+            completed_systems: None,
+            symbols_found: None,
+        });
     })?;
 
-    on_progress(
-        60,
-        "Notensysteme werden ausgerichtet & zugeschnitten…".to_string(),
-    );
-    let systems = segnet::extract_systems_from_segnet(&scaled_gray, &masks)?;
+    on_progress(OmrProgressPayload {
+        percent: 60,
+        step: "Notensysteme werden ausgerichtet & zugeschnitten…".into(),
+        stage: Some("systems".into()),
+        preview_data_url: None,
+        systems: None,
+        active_system: None,
+        completed_systems: None,
+        symbols_found: None,
+    });
+    let extracted = segnet::extract_systems_from_segnet(&scaled_gray, &masks)?;
+    let systems = extracted.systems;
+    let cv_boxes: Vec<CvSystemBox> = systems
+        .iter()
+        .map(|s| CvSystemBox {
+            x0: s.bbox[0],
+            y0: s.bbox[1],
+            x1: s.bbox[2],
+            y1: s.bbox[3],
+            is_grandstaff: s.is_grandstaff,
+        })
+        .collect();
     // Release Segnet masks immediately to keep mobile RAM low before loading Transformer
     drop(masks);
     drop(scaled_gray);
 
     let total_systems = systems.len();
-    on_progress(
-        62,
-        format!(
-            "{total_systems} Notensystem{} gefunden – Symbole werden gelesen…",
+    on_progress(OmrProgressPayload {
+        percent: 62,
+        step: format!(
+            "{total_systems} Notensystem{} erkannt – Noten werden gelesen…",
             if total_systems == 1 { "" } else { "e" }
         ),
-    );
+        stage: Some("decode".into()),
+        preview_data_url: extracted.cv_overlay_data_url,
+        systems: Some(cv_boxes.clone()),
+        active_system: Some(0),
+        completed_systems: Some(0),
+        symbols_found: Some(0),
+    });
 
     let mut tr = transformer::HomrTransformer::load(
         &model_paths.encoder,
@@ -224,16 +316,24 @@ where
     )?;
 
     let mut all_symbols: Vec<EncodedSymbol> = Vec::new();
+    let mut note_sym_count: usize = 0;
     for (idx, sys) in systems.iter().enumerate() {
         let pct = 64 + ((idx * 30) / total_systems.max(1)) as u8;
-        on_progress(
-            pct.min(94),
-            format!(
-                "Noten, Rhythmen & Tonhöhen werden gelesen (System {}/{total_systems})…",
+        on_progress(OmrProgressPayload {
+            percent: pct.min(94),
+            step: format!(
+                "System {}/{total_systems} wird gelesen ({note_sym_count} Symbole)…",
                 idx + 1
             ),
-        );
+            stage: Some("decode".into()),
+            preview_data_url: None,
+            systems: None,
+            active_system: Some(idx),
+            completed_systems: Some(idx),
+            symbols_found: Some(note_sym_count),
+        });
         let syms = tr.predict_system(&sys.canvas_gray, sys.is_grandstaff)?;
+        note_sym_count += syms.iter().filter(|s| s.is_note_or_rest()).count();
         if !all_symbols.is_empty() && !syms.is_empty() {
             all_symbols.push(EncodedSymbol::control("newline"));
         }
@@ -247,7 +347,16 @@ where
         );
     }
 
-    on_progress(96, "MusicXML-Notensatz wird erstellt…".to_string());
+    on_progress(OmrProgressPayload {
+        percent: 96,
+        step: format!("MusicXML-Notensatz wird erstellt ({note_sym_count} Symbole)…"),
+        stage: Some("musicxml".into()),
+        preview_data_url: None,
+        systems: None,
+        active_system: None,
+        completed_systems: Some(total_systems),
+        symbols_found: Some(note_sym_count),
+    });
     let xml = musicxml::generate_musicxml(&all_symbols, "MusiScan");
     Ok((xml, tele.shadow_normalized))
 }
@@ -481,5 +590,166 @@ mod tests {
         let xml = generate_musicxml(&syms, "Rhythm Repair");
         // The misread half note in measure 2 must be halved back to quarter
         assert!(!xml.contains("<type>half</type>"));
+    }
+
+    #[test]
+    fn renders_visual_tuplet_brackets_for_triplets() {
+        let mk = |rhythm: &str, pitch: &str, pos: &str| EncodedSymbol {
+            rhythm: rhythm.into(),
+            pitch: pitch.into(),
+            lift: "_".into(),
+            articulation: "_".into(),
+            slur: "_".into(),
+            position: pos.into(),
+        };
+        // Genuine eighth-note triplet (3 x note_12 = 1/4) against quarter note (note_4 = 1/4)
+        let syms = vec![
+            mk("clef_G2", ".", "upper"),
+            EncodedSymbol::control("chord"),
+            mk("clef_F4", ".", "lower"),
+            EncodedSymbol::control("timeSignature/4"),
+            mk("note_12", "C5", "upper"),
+            EncodedSymbol::control("chord"),
+            mk("note_4", "C3", "lower"),
+            mk("note_12", "D5", "upper"),
+            mk("note_12", "E5", "upper"),
+            mk("note_4", "F5", "upper"),
+            EncodedSymbol::control("chord"),
+            mk("note_4", "F3", "lower"),
+            mk("note_2", "G5", "upper"),
+            EncodedSymbol::control("chord"),
+            mk("note_2", "G3", "lower"),
+            EncodedSymbol::control("barline"),
+        ];
+        let xml = generate_musicxml(&syms, "Triplet Display");
+        assert!(xml.contains("<actual-notes>3</actual-notes><normal-notes>2</normal-notes>"));
+        assert!(xml.contains("<tuplet type=\"start\" bracket=\"yes\"/>"));
+        assert!(xml.contains("<tuplet type=\"stop\"/>"));
+    }
+
+    #[test]
+    fn fixes_spurious_triplet_sixteenths_against_half_notes_like_allegretto() {
+        let mk = |rhythm: &str, pitch: &str, pos: &str| EncodedSymbol {
+            rhythm: rhythm.into(),
+            pitch: pitch.into(),
+            lift: "_".into(),
+            articulation: "_".into(),
+            slur: "_".into(),
+            position: pos.into(),
+        };
+        // Allegretto m.1 pattern: rest_24 + 7x note_24 (= 8 slots) against note_2, twice in 4/4
+        let mut syms = vec![
+            mk("clef_G2", ".", "upper"),
+            EncodedSymbol::control("chord"),
+            mk("clef_F4", ".", "lower"),
+            EncodedSymbol::control("timeSignature/4"),
+        ];
+        for bass in ["C3", "C4"] {
+            syms.push(mk("rest_24", "_", "upper"));
+            syms.push(EncodedSymbol::control("chord"));
+            syms.push(mk("note_2", bass, "lower"));
+            for p in ["G4", "C5", "G4", "E5", "G4", "C5", "G4"] {
+                syms.push(mk("note_24", p, "upper"));
+            }
+        }
+        syms.push(EncodedSymbol::control("barline"));
+
+        let xml = generate_musicxml(&syms, "Allegretto Fix");
+        assert!(xml.contains("<beats>4</beats><beat-type>4</beat-type>"));
+        assert!(xml.contains("<type>16th</type>"));
+        assert!(
+            !xml.contains("<time-modification>"),
+            "spurious 16th-triplets over 8-slot 16th runs must become clean 16th notes"
+        );
+    }
+
+    #[test]
+    fn normalizes_spurious_system1_c_clef_on_grandstaff() {
+        let mk = |rhythm: &str, pitch: &str, pos: &str| EncodedSymbol {
+            rhythm: rhythm.into(),
+            pitch: pitch.into(),
+            lift: "_".into(),
+            articulation: "_".into(),
+            slur: "_".into(),
+            position: pos.into(),
+        };
+        let syms = vec![
+            // System 1: clipped left margin -> misread clef_C3 instead of clef_G2
+            mk("clef_C3", ".", "upper"),
+            EncodedSymbol::control("chord"),
+            mk("clef_F4", ".", "lower"),
+            EncodedSymbol::control("timeSignature/4"),
+            mk("note_4", "E5", "upper"),
+            EncodedSymbol::control("chord"),
+            mk("note_4", "A3", "lower"),
+            mk("note_4", "D5", "upper"),
+            EncodedSymbol::control("chord"),
+            mk("note_4", "A3", "lower"),
+            EncodedSymbol::control("barline"),
+            EncodedSymbol::control("newline"),
+            // System 2: clean clef_G2 + clef_F4
+            mk("clef_G2", ".", "upper"),
+            EncodedSymbol::control("chord"),
+            mk("clef_F4", ".", "lower"),
+            mk("note_4", "C5", "upper"),
+            EncodedSymbol::control("chord"),
+            mk("note_4", "A3", "lower"),
+            mk("note_4", "B4", "upper"),
+            EncodedSymbol::control("chord"),
+            mk("note_4", "A3", "lower"),
+            EncodedSymbol::control("barline"),
+            EncodedSymbol::control("newline"),
+            // System 3: clean clef_G2 + clef_F4
+            mk("clef_G2", ".", "upper"),
+            EncodedSymbol::control("chord"),
+            mk("clef_F4", ".", "lower"),
+            mk("note_2", "A4", "upper"),
+            EncodedSymbol::control("chord"),
+            mk("note_2", "A3", "lower"),
+            EncodedSymbol::control("barline"),
+        ];
+        let xml = generate_musicxml(&syms, "Ungarisch Clef Fix");
+        assert!(xml.contains("<clef number=\"1\"><sign>G</sign><line>2</line></clef>"));
+        assert!(!xml.contains("<sign>C</sign>"));
+    }
+
+    #[test]
+    fn splits_double_length_measure_when_barline_missed() {
+        let mk = |rhythm: &str, pitch: &str| EncodedSymbol {
+            rhythm: rhythm.into(),
+            pitch: pitch.into(),
+            lift: "_".into(),
+            articulation: "_".into(),
+            slur: "_".into(),
+            position: "upper".into(),
+        };
+        let syms = vec![
+            mk("clef_G2", "."),
+            EncodedSymbol::control("timeSignature/4"),
+            // Clean 4/4 measure 1
+            mk("note_4", "C4"),
+            mk("note_4", "D4"),
+            mk("note_4", "E4"),
+            mk("note_4", "F4"),
+            EncodedSymbol::control("barline"),
+            // Clean 4/4 measure 2
+            mk("note_4", "G4"),
+            mk("note_4", "A4"),
+            mk("note_4", "B4"),
+            mk("note_4", "C5"),
+            EncodedSymbol::control("barline"),
+            // Missed barline: 8 quarter notes merged into one bar -> must split into measures 3 & 4!
+            mk("note_4", "C5"),
+            mk("note_4", "B4"),
+            mk("note_4", "A4"),
+            mk("note_4", "G4"),
+            mk("note_4", "F4"),
+            mk("note_4", "E4"),
+            mk("note_4", "D4"),
+            mk("note_4", "C4"),
+            EncodedSymbol::control("barline"),
+        ];
+        let xml = generate_musicxml(&syms, "Missed Barline Split");
+        assert!(xml.contains("<measure number=\"4\">"));
     }
 }

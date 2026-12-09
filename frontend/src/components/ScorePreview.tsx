@@ -234,6 +234,7 @@ export const ScorePreview: React.FC<ScorePreviewProps> = ({
   const playingRef = useRef(false);
   const stepIndexRef = useRef(0);
   const timerRef = useRef<number | null>(null);
+  const nextDueAtRef = useRef<number | null>(null);
   const bpmRef = useRef(100);
   const loopStartRef = useRef<number | null>(null);
   const loopEndRef = useRef<number | null>(null);
@@ -338,6 +339,7 @@ export const ScorePreview: React.FC<ScorePreviewProps> = ({
       window.clearTimeout(timerRef.current);
       timerRef.current = null;
     }
+    nextDueAtRef.current = null;
   };
 
   const stopAllSound = () => {
@@ -699,12 +701,23 @@ export const ScorePreview: React.FC<ScorePreviewProps> = ({
     const nextStep = steps[nextIdx];
     const secPerBeat = 60 / bpmRef.current;
     const deltaBeats = nextStep
-      ? Math.max(0.05, nextStep.beat - current.beat)
+      ? Math.max(0.02, nextStep.beat - current.beat)
       : Math.max(0.5, totalBeatsRef.current - current.beat);
+
+    // Drift-compensated wall-clock scheduling so dense 16th-note runs stay locked to the cursor
+    const now = performance.now();
+    const stepMs = deltaBeats * secPerBeat * 1000;
+    const baseTime =
+      nextDueAtRef.current !== null && Math.abs(now - nextDueAtRef.current) < 250
+        ? nextDueAtRef.current
+        : now;
+    const targetTime = baseTime + stepMs;
+    nextDueAtRef.current = targetTime;
+    const delayMs = Math.max(4, Math.round(targetTime - now));
 
     timerRef.current = window.setTimeout(() => {
       scheduleNextStep();
-    }, Math.round(deltaBeats * secPerBeat * 1000));
+    }, delayMs);
   }, [moveOsmdCursorToStep, stopPlayback]);
 
   /** Jump cursor & playback position directly to any step index! */

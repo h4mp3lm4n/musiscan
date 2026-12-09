@@ -1,4 +1,5 @@
-use image::{imageops::FilterType, GrayImage, Luma};
+use base64::{engine::general_purpose::STANDARD as B64, Engine as _};
+use image::{codecs::jpeg::JpegEncoder, imageops::FilterType, GrayImage, Luma, Rgb, RgbImage};
 use ndarray::Array4;
 use ort::session::{builder::GraphOptimizationLevel, Session};
 use ort::value::Tensor;
@@ -12,6 +13,12 @@ pub const TR_OMR_WIDTH: u32 = 1280;
 pub struct DetectedSystem {
     pub canvas_gray: GrayImage, // exact 1280x256 white-padded grayscale ready for encoder
     pub is_grandstaff: bool,
+    pub bbox: [f32; 4], // normalized [x0, y0, x1, y1] in 0.0..=1.0 on deskewed page
+}
+
+pub struct ExtractedPageSystems {
+    pub systems: Vec<DetectedSystem>,
+    pub cv_overlay_data_url: Option<String>,
 }
 
 pub struct SegnetMasks {
@@ -334,13 +341,19 @@ fn estimate_unit_size(row_counts: &[u32]) -> f32 {
 pub fn extract_systems_from_segnet(
     gray: &GrayImage,
     masks: &SegnetMasks,
-) -> Result<Vec<DetectedSystem>, String> {
+) -> Result<ExtractedPageSystems, String> {
     let w = masks.width;
     let h = masks.height;
 
     // 1. Deskew using Segnet staff mask if page is noticeably tilted
     let skew = estimate_skew_deg(&masks.staff, w, h);
-    let (work_gray, staff_mask, conn_mask): (GrayImage, Vec<u8>, Vec<u8>) = if skew.abs() > 0.35 {
+    let (work_gray, staff_mask, conn_mask, notehead_mask, clefs_mask): (
+        GrayImage,
+        Vec<u8>,
+        Vec<u8>,
+        Vec<u8>,
+        Vec<u8>,
+    ) = if skew.abs() > 0.35 {
         let g = rotate_gray_bilinear(gray, skew);
         let st = rotate_mask_nearest(&masks.staff, w, h, skew);
         let combined: Vec<u8> = masks
@@ -350,7 +363,9 @@ pub fn extract_systems_from_segnet(
             .map(|(&a, &b)| a | b)
             .collect();
         let cn = rotate_mask_nearest(&combined, w, h, skew);
-        (g, st, cn)
+        let nh = rotate_mask_nearest(&masks.notehead, w, h, skew);
+        let cl = rotate_mask_nearest(&masks.clefs_keys, w, h, skew);
+        (g, st, cn, nh, cl)
     } else {
         let combined: Vec<u8> = masks
             .symbols
@@ -358,7 +373,13 @@ pub fn extract_systems_from_segnet(
             .zip(masks.stems_rests.iter())
             .map(|(&a, &b)| a | b)
             .collect();
-        (gray.clone(), masks.staff.clone(), combined)
+        (
+            gray.clone(),
+            masks.staff.clone(),
+            combined,
+            masks.notehead.clone(),
+            masks.clefs_keys.clone(),
+        )
     };
 
     // 2. Horizontal projection of staff pixels
@@ -551,10 +572,12 @@ pub fn extract_systems_from_segnet(
     }
 
     // 4. Crop each system cleanly with homr margins and fit onto 1280x256 white canvas
+    // Using 3.0 * refined_unit vertically keeps ledger lines intact while preventing excessive
+    // horizontal compression on dense 16th-note piano systems.
     let mut out: Vec<DetectedSystem> = Vec::with_capacity(systems_raw.len());
     for (idx, &(y_top, y_bot, x_min, x_max, is_grandstaff)) in systems_raw.iter().enumerate() {
         let pad_x = (refined_unit * 2.2).round() as usize;
-        let pad_y = (refined_unit * 4.0).round() as usize;
+        let pad_y = (refined_unit * 3.0).round() as usize;
 
         let prev_limit = if idx > 0 {
             let prev_bot = systems_raw[idx - 1].1;
@@ -584,16 +607,160 @@ pub fn extract_systems_from_segnet(
         let cropped = image::imageops::crop_imm(&work_gray, cx0 as u32, cy0 as u32, crop_w, crop_h)
             .to_image();
         let canvas = fit_on_tromr_canvas(&cropped);
+        let wf = w.max(1) as f32;
+        let hf = h.max(1) as f32;
         out.push(DetectedSystem {
             canvas_gray: canvas,
             is_grandstaff,
+            bbox: [
+                cx0 as f32 / wf,
+                cy0 as f32 / hf,
+                cx1 as f32 / wf,
+                cy1 as f32 / hf,
+            ],
         });
     }
 
     if out.is_empty() {
         return Err("Keine gültigen Notenzeilen extrahiert.".to_string());
     }
-    Ok(out)
+
+    let cv_overlay_data_url = render_segnet_overlay_data_url(
+        &work_gray,
+        &staff_mask,
+        &notehead_mask,
+        &clefs_mask,
+        &conn_mask,
+    );
+
+    Ok(ExtractedPageSystems {
+        systems: out,
+        cv_overlay_data_url,
+    })
+}
+
+/// Encodes a compact 360px-wide JPEG preview of the preprocessed sheet for live CV visualization.
+pub fn render_gray_preview_data_url(gray: &GrayImage) -> Option<String> {
+    let (w, h) = gray.dimensions();
+    if w == 0 || h == 0 {
+        return None;
+    }
+    let target_w = 360u32.min(w);
+    let target_h = ((h as f64) * (target_w as f64) / (w as f64)).round().max(1.0) as u32;
+    let small = image::imageops::resize(gray, target_w, target_h, FilterType::Triangle);
+    let mut rgb = RgbImage::new(target_w, target_h);
+    for (x, y, px) in small.enumerate_pixels() {
+        let v = px[0];
+        rgb.put_pixel(x, y, Rgb([v, v, v]));
+    }
+    encode_rgb_jpeg_data_url(&rgb, 74)
+}
+
+/// Composites the real Segnet neural-network pixel masks (staves, noteheads, clefs, stems/symbols)
+/// onto a compact 360px-wide preview so the user can watch the computer vision pipeline live.
+fn render_segnet_overlay_data_url(
+    gray: &GrayImage,
+    staff_mask: &[u8],
+    notehead_mask: &[u8],
+    clefs_mask: &[u8],
+    conn_mask: &[u8],
+) -> Option<String> {
+    let (w, h) = gray.dimensions();
+    if w == 0 || h == 0 {
+        return None;
+    }
+    let wi = w as usize;
+    let hi = h as usize;
+    let target_w = 360u32.min(w);
+    let target_h = ((h as f64) * (target_w as f64) / (w as f64)).round().max(1.0) as u32;
+    let small = image::imageops::resize(gray, target_w, target_h, FilterType::Triangle);
+    let mut rgb = RgbImage::new(target_w, target_h);
+
+    let sx_ratio = wi as f32 / target_w as f32;
+    let sy_ratio = hi as f32 / target_h as f32;
+
+    for py in 0..target_h {
+        let sy0 = ((py as f32) * sy_ratio).floor() as usize;
+        let sy1 = (((py + 1) as f32) * sy_ratio).ceil() as usize;
+        let sy1 = sy1.max(sy0 + 1).min(hi);
+        for px in 0..target_w {
+            let sx0 = ((px as f32) * sx_ratio).floor() as usize;
+            let sx1 = (((px + 1) as f32) * sx_ratio).ceil() as usize;
+            let sx1 = sx1.max(sx0 + 1).min(wi);
+
+            let mut has_note = false;
+            let mut has_clef = false;
+            let mut has_conn = false;
+            let mut has_staff = false;
+
+            // Sample up to 2x2 points inside the source footprint for crisp thin staff/notehead visibility
+            let step_y = ((sy1 - sy0) / 2).max(1);
+            let step_x = ((sx1 - sx0) / 2).max(1);
+            let mut y = sy0;
+            while y < sy1 {
+                let row = y * wi;
+                let mut x = sx0;
+                while x < sx1 {
+                    let idx = row + x;
+                    if notehead_mask[idx] != 0 {
+                        has_note = true;
+                    } else if clefs_mask[idx] != 0 {
+                        has_clef = true;
+                    } else if conn_mask[idx] != 0 {
+                        has_conn = true;
+                    } else if staff_mask[idx] != 0 {
+                        has_staff = true;
+                    }
+                    x += step_x;
+                }
+                y += step_y;
+            }
+
+            // Slightly darken paper into a sleek blueprint/CV aesthetic so overlays pop
+            let base = small.get_pixel(px, py)[0] as f32;
+            let mut r = base * 0.92;
+            let mut g = base * 0.95;
+            let mut b = base * 0.99;
+
+            // Priority: notehead (emerald) > clef/key (amber) > stems/symbols (violet) > staff (sky)
+            let blend = |orig: (f32, f32, f32), tint: (f32, f32, f32), a: f32| -> (f32, f32, f32) {
+                (
+                    orig.0 * (1.0 - a) + tint.0 * a,
+                    orig.1 * (1.0 - a) + tint.1 * a,
+                    orig.2 * (1.0 - a) + tint.2 * a,
+                )
+            };
+
+            if has_note {
+                (r, g, b) = blend((r, g, b), (16.0, 210.0, 140.0), 0.78);
+            } else if has_clef {
+                (r, g, b) = blend((r, g, b), (245.0, 175.0, 25.0), 0.76);
+            } else if has_conn {
+                (r, g, b) = blend((r, g, b), (150.0, 110.0, 250.0), 0.62);
+            } else if has_staff {
+                (r, g, b) = blend((r, g, b), (14.0, 165.0, 233.0), 0.68);
+            }
+
+            rgb.put_pixel(
+                px,
+                py,
+                Rgb([
+                    r.clamp(0.0, 255.0) as u8,
+                    g.clamp(0.0, 255.0) as u8,
+                    b.clamp(0.0, 255.0) as u8,
+                ]),
+            );
+        }
+    }
+
+    encode_rgb_jpeg_data_url(&rgb, 78)
+}
+
+fn encode_rgb_jpeg_data_url(rgb: &RgbImage, quality: u8) -> Option<String> {
+    let mut buf: Vec<u8> = Vec::with_capacity(24 * 1024);
+    let mut enc = JpegEncoder::new_with_quality(&mut buf, quality);
+    enc.encode_image(rgb).ok()?;
+    Some(format!("data:image/jpeg;base64,{}", B64.encode(&buf)))
 }
 
 /// Exact replica of homr/staff_parsing.py `get_tr_omr_canvas_size` + `center_image_on_canvas`.

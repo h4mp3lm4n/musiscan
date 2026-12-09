@@ -70,9 +70,7 @@ where
 
         on_progress(
             5 + ((done_count * 25) / total_missing.max(1)) as u8,
-            format!(
-                "Erkennungspaket wird einmalig geladen ({idx}/3: {label})… Danach 100 % offline nutzbar."
-            ),
+            format!("Erkennungspaket wird geladen ({idx}/3: {label})…"),
         );
 
         let resp = ureq::get(&zip_url)

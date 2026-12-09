@@ -16,6 +16,7 @@ import {
   getTauriCapabilities,
   isTauriNative,
   recognizeViaTauriNative,
+  type OmrCvProgress,
 } from '../native/tauriBridge';
 import { splitPdfInBrowser } from './pdfSplit';
 
@@ -342,14 +343,14 @@ export const localStore = {
       engines: [
         {
           id: 'pro',
-          name: 'Browser-KI (SMT++ 16 MB WASM)',
-          short_label: 'Browser-OMR (WASM)',
+          name: 'Browser-KI (SMT++ WASM)',
+          short_label: 'Browser-OMR',
           description:
-            'Läuft 100 % lokal direkt im Browser auf GitHub Pages – ohne Server, ohne Python! Lädt das 16 MB große SMT++ GGUF-Modell einmalig in den Browser-Cache.',
+            'Direkte Notenerkennung im Browser über WebAssembly mit dem kompakten SMT++ Modell.',
           supports_handwriting: true,
           available: true,
-          status_message: 'Bereit direkt im Browser (WebAssembly)',
-          recommended_for: 'Direkte Nutzung auf GitHub Pages (Handy & Desktop, offline-fähig)',
+          status_message: 'Bereit im Browser',
+          recommended_for: 'Direkte Nutzung im Browser auf Handy & Desktop',
         },
       ],
     };
@@ -577,7 +578,8 @@ export const localStore = {
     projectId: string,
     pageId: string,
     engine: EngineMode,
-    onStatus?: (msg: string) => void
+    onStatus?: (msg: string) => void,
+    onCvProgress?: (ev: OmrCvProgress) => void
   ): Promise<ProjectInfo> {
     const project = await idbGet<ProjectInfo>(STORE_PROJECTS, projectId);
     if (!project) throw new Error('Projekt nicht gefunden.');
@@ -587,6 +589,15 @@ export const localStore = {
     const imgBlob = await idbGet<Blob>(STORE_BLOBS, `img:${projectId}:${pageId}`);
     if (!imgBlob) throw new Error('Seitenbild nicht im Browser-Speicher gefunden.');
 
+    const fallbackPreviewUrl = URL.createObjectURL(imgBlob);
+    onCvProgress?.({
+      percent: 4,
+      step: `Lade „${page.filename}“…`,
+      stage: 'preprocess',
+      preview_data_url: fallbackPreviewUrl,
+      pageFilename: page.filename,
+    });
+
     const t0 = performance.now();
     try {
       let musicxml: string;
@@ -594,12 +605,26 @@ export const localStore = {
       let engineUsed: EngineMode = engine;
 
       if (isTauriNative() && engine !== 'pro') {
-        const res = await recognizeViaTauriNative(imgBlob, engine, onStatus);
+        const res = await recognizeViaTauriNative(imgBlob, engine, onStatus, (ev) => {
+          onCvProgress?.({
+            ...ev,
+            pageFilename: page.filename,
+          });
+        });
         musicxml = res.musicxml;
         engineUsed = res.engineUsed;
         midiBlob = await musicXmlToMidiInBrowser(musicxml);
       } else {
-        const res = await recognizeImageInBrowser(imgBlob, onStatus);
+        const res = await recognizeImageInBrowser(imgBlob, (msg) => {
+          onStatus?.(msg);
+          const m = msg.match(/(\d+)\s*%/);
+          onCvProgress?.({
+            percent: m ? parseInt(m[1], 10) : 50,
+            step: msg,
+            stage: 'decode',
+            pageFilename: page.filename,
+          });
+        });
         musicxml = res.musicxml;
         midiBlob = res.midiBlob;
         engineUsed = 'pro';
@@ -627,6 +652,8 @@ export const localStore = {
       page.engine_used = engine;
       page.duration_sec = Math.round(((performance.now() - t0) / 1000) * 10) / 10;
       page.error_message = err instanceof Error ? err.message : String(err);
+    } finally {
+      URL.revokeObjectURL(fallbackPreviewUrl);
     }
 
     await idbPut(STORE_PROJECTS, project);
@@ -637,18 +664,28 @@ export const localStore = {
     projectId: string,
     engine: EngineMode,
     force = false,
-    onStatus?: (msg: string) => void
+    onStatus?: (msg: string) => void,
+    onCvProgress?: (ev: OmrCvProgress) => void
   ): Promise<ProjectInfo> {
     let project = await idbGet<ProjectInfo>(STORE_PROJECTS, projectId);
     if (!project) throw new Error('Projekt nicht gefunden.');
     project.pages.sort((a, b) => a.order - b.order);
 
-    for (let i = 0; i < project.pages.length; i++) {
-      const p = project.pages[i];
-      if (force || p.status !== 'done') {
-        onStatus?.(`Seite ${i + 1}/${project.pages.length}: ${p.filename}…`);
-        project = await this.recognizePage(projectId, p.id, engine, onStatus);
-      }
+    const targets = project.pages.filter((p) => force || p.status !== 'done');
+    const total = Math.max(1, targets.length);
+    for (let i = 0; i < targets.length; i++) {
+      const p = targets[i];
+      onStatus?.(`Seite ${i + 1}/${total}: ${p.filename}…`);
+      project = await this.recognizePage(projectId, p.id, engine, onStatus, (ev) => {
+        const overallPct = Math.min(99, Math.round(((i + ev.percent / 100) / total) * 100));
+        onCvProgress?.({
+          ...ev,
+          percent: overallPct,
+          pageIndex: i + 1,
+          pageTotal: total,
+          pageFilename: p.filename,
+        });
+      });
     }
     return project;
   },

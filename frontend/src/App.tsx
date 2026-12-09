@@ -41,10 +41,11 @@ import {
 import { api, getBackendOrigin, setBackendOrigin } from './api';
 import { localStore } from './browser/localStore';
 import { forscoreStore } from './browser/forscoreStore';
-import { isTauriNative } from './native/tauriBridge';
+import { isTauriNative, type OmrCvProgress } from './native/tauriBridge';
 import { CameraModal } from './components/CameraModal';
 import { ProjectMetadataEditor } from './components/ProjectMetadataEditor';
 import { ScorePreview, type OriginalPageAsset } from './components/ScorePreview';
+import { ScanProgressOverlay, type LiveCvState } from './components/ScanProgressOverlay';
 import type {
   EngineMode,
   GroupByMode,
@@ -123,6 +124,7 @@ export const App: React.FC = () => {
   const [backendUrlInput, setBackendUrlInput] = useState(getBackendOrigin());
   const [busyMessage, setBusyMessage] = useState<string | null>(null);
   const [busyPercent, setBusyPercent] = useState<number | null>(null);
+  const [liveCv, setLiveCv] = useState<LiveCvState | null>(null);
   const [busyElapsedSec, setBusyElapsedSec] = useState(0);
   const [errorBanner, setErrorBanner] = useState<string | null>(null);
   const [isDragging, setIsDragging] = useState(false);
@@ -364,22 +366,82 @@ export const App: React.FC = () => {
     }
   };
 
+  const mergeCvProgress = useCallback((ev: OmrCvProgress) => {
+    setBusyPercent(ev.percent);
+    setBusyMessage(ev.step);
+    setLiveCv((prev) => {
+      const isNewPage =
+        ev.pageIndex !== undefined && prev?.pageIndex !== undefined && ev.pageIndex !== prev.pageIndex;
+      return {
+        percent: ev.percent,
+        step: ev.step,
+        stage: ev.stage ?? prev?.stage,
+        previewDataUrl: ev.preview_data_url ?? (isNewPage ? null : prev?.previewDataUrl ?? null),
+        systems: ev.systems ?? (isNewPage ? [] : prev?.systems ?? []),
+        activeSystem:
+          ev.active_system !== undefined
+            ? ev.active_system
+            : isNewPage
+              ? null
+              : prev?.activeSystem ?? null,
+        completedSystems:
+          ev.completed_systems !== undefined
+            ? ev.completed_systems
+            : isNewPage
+              ? 0
+              : prev?.completedSystems ?? 0,
+        symbolsFound:
+          ev.symbols_found !== undefined
+            ? ev.symbols_found
+            : isNewPage
+              ? 0
+              : prev?.symbolsFound ?? 0,
+        pageIndex: ev.pageIndex ?? prev?.pageIndex,
+        pageTotal: ev.pageTotal ?? prev?.pageTotal,
+        pageFilename: ev.pageFilename ?? prev?.pageFilename,
+      };
+    });
+  }, []);
+
   const runRecognitionForProject = async (target: ProjectInfo, force = false) => {
     if (target.pages.length === 0) return target;
     setBusyPercent(5);
     setBusyMessage(`Starte Erkennung (${target.pages.length} Seite(n))…`);
-    const updated = backendConnected
-      ? await api.recognizeProjectStream(target.id, selectedEngine, force, (pct, step) => {
-          setBusyPercent(pct);
-          setBusyMessage(step);
-        })
-      : await localStore.recognizeProject(target.id, selectedEngine, force, (msg) => {
-          const m = msg.match(/(\d+)\s*%/);
-          if (m) setBusyPercent(parseInt(m[1], 10));
-          setBusyMessage(msg);
-        });
-    syncProject(updated);
-    return updated;
+    setLiveCv({
+      percent: 5,
+      step: `Starte Erkennung (${target.pages.length} Seite(n))…`,
+      stage: 'preprocess',
+      previewDataUrl: null,
+      systems: [],
+      activeSystem: null,
+      completedSystems: 0,
+      symbolsFound: 0,
+      pageIndex: 1,
+      pageTotal: target.pages.length,
+    });
+    try {
+      const updated = backendConnected
+        ? await api.recognizeProjectStream(target.id, selectedEngine, force, (pct, step) => {
+            setBusyPercent(pct);
+            setBusyMessage(step);
+            setLiveCv((prev) => (prev ? { ...prev, percent: pct, step } : null));
+          })
+        : await localStore.recognizeProject(
+            target.id,
+            selectedEngine,
+            force,
+            (msg) => {
+              const m = msg.match(/(\d+)\s*%/);
+              if (m) setBusyPercent(parseInt(m[1], 10));
+              setBusyMessage(msg);
+            },
+            mergeCvProgress
+          );
+      syncProject(updated);
+      return updated;
+    } finally {
+      setLiveCv(null);
+    }
   };
 
   /** Adds files/photos to the multi-page New-Scan staging queue (does NOT block with OMR yet!). */
@@ -582,17 +644,37 @@ export const App: React.FC = () => {
     setErrorBanner(null);
     setBusyPercent(5);
     setBusyMessage(`Starte Erkennung für „${page.filename}“…`);
+    setLiveCv({
+      percent: 5,
+      step: `Starte Erkennung für „${page.filename}“…`,
+      stage: 'preprocess',
+      previewDataUrl: null,
+      systems: [],
+      activeSystem: null,
+      completedSystems: 0,
+      symbolsFound: 0,
+      pageIndex: 1,
+      pageTotal: 1,
+      pageFilename: page.filename,
+    });
     try {
       const updated = backendConnected
         ? await api.recognizePageStream(activeProject.id, page.id, selectedEngine, (pct, step) => {
             setBusyPercent(pct);
             setBusyMessage(step);
+            setLiveCv((prev) => (prev ? { ...prev, percent: pct, step } : null));
           })
-        : await localStore.recognizePage(activeProject.id, page.id, selectedEngine, (msg) => {
-            const m = msg.match(/(\d+)\s*%/);
-            if (m) setBusyPercent(parseInt(m[1], 10));
-            setBusyMessage(msg);
-          });
+        : await localStore.recognizePage(
+            activeProject.id,
+            page.id,
+            selectedEngine,
+            (msg) => {
+              const m = msg.match(/(\d+)\s*%/);
+              if (m) setBusyPercent(parseInt(m[1], 10));
+              setBusyMessage(msg);
+            },
+            mergeCvProgress
+          );
       syncProject(updated);
       setSelectedPageId(page.id);
     } catch (err) {
@@ -600,6 +682,7 @@ export const App: React.FC = () => {
     } finally {
       setBusyMessage(null);
       setBusyPercent(null);
+      setLiveCv(null);
     }
   };
 
@@ -770,7 +853,7 @@ export const App: React.FC = () => {
               {backendConnected
                 ? 'Verbunden mit lokalem Backend.'
                 : isTauriNative()
-                  ? 'Native Rust + ONNX Engine aktiv (100 % offline nach Modell-Download).'
+                  ? 'Native Erkennungs-Engine aktiv.'
                   : 'Browser-Modus aktiv. Optional eigenes Backend verbinden:'}
             </span>
           </div>
@@ -800,24 +883,21 @@ export const App: React.FC = () => {
         </div>
       )}
 
-      {busyMessage && (
-        <div className="banner-busy" style={{ flexDirection: 'column', alignItems: 'stretch', gap: '0.4rem' }}>
-          <div className="row between gap-2">
-            <div className="row gap-2">
-              <Loader2 size={15} className="spin" />
-              <span>{busyMessage}</span>
-            </div>
-            <span className="tiny" style={{ fontVariantNumeric: 'tabular-nums', opacity: 0.85 }}>
-              {busyPercent !== null ? `${busyPercent} % · ` : ''}
-              {busyElapsedSec} s
-            </span>
-          </div>
-          {busyPercent !== null && (
-            <div className="audio-progress-track" style={{ height: 5 }}>
-              <div className="audio-progress-fill" style={{ width: `${busyPercent}%` }} />
-            </div>
-          )}
-        </div>
+      {(liveCv || busyMessage) && (
+        <ScanProgressOverlay
+          cv={
+            liveCv ?? {
+              percent: busyPercent ?? 35,
+              step: busyMessage ?? '',
+              previewDataUrl: null,
+              systems: [],
+              activeSystem: null,
+              completedSystems: 0,
+              symbolsFound: 0,
+            }
+          }
+          elapsedSec={busyElapsedSec}
+        />
       )}
 
       {/* Hidden File Inputs */}
@@ -1354,7 +1434,7 @@ export const App: React.FC = () => {
                         {stagedPages.length > 0 ? '+ Weitere Seite (Kamera)' : 'Kamera-Scan'}
                       </strong>
                       <span className="tiny">
-                        Große A4-Ausrichtung, Blitz-LED &amp; Serienaufnahme
+                        Ausrichtungsraster, Blitz-LED &amp; Serienaufnahme
                       </span>
                     </div>
                   </button>

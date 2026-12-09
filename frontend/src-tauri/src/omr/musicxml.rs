@@ -1,7 +1,7 @@
 use std::collections::{BTreeMap, HashMap, HashSet};
 
 use super::vocab::{
-    group_into_chords_raw, is_lower_position, lcm, remove_duplicated_symbols, EncodedSymbol,
+    gcd, group_into_chords_raw, is_lower_position, lcm, remove_duplicated_symbols, EncodedSymbol,
     Rational, EMPTY, NONOTE,
 };
 
@@ -181,6 +181,8 @@ struct NoteItem {
     slur_stop: bool,
     tie_start: bool,
     tie_stop: bool,
+    tuplet_start: bool,
+    tuplet_stop: bool,
 }
 
 fn staff_of(sym: &EncodedSymbol) -> u8 {
@@ -339,11 +341,262 @@ fn split_mixed_chords(groups: Vec<SymbolChord>) -> Vec<SymbolChord> {
     result
 }
 
+/// On a piano grand staff (2 staves, >= 2 systems), fixes a clipped left margin where a time
+/// signature like `2/4` at the edge of System 1 (or any single system) is misread as a rare
+/// C-clef (`clef_C1..C5`) while the rest of the page consistently starts with `clef_G2` / `clef_F4`.
+fn normalize_grandstaff_clefs(symbols: &mut [EncodedSymbol], has_two_staves: bool) {
+    if !has_two_staves {
+        return;
+    }
+
+    // Split symbol indices into systems delimited by `newline`
+    let mut sys_ranges: Vec<(usize, usize)> = Vec::new();
+    let mut start = 0usize;
+    for (i, s) in symbols.iter().enumerate() {
+        if s.rhythm == "newline" {
+            if i > start {
+                sys_ranges.push((start, i));
+            }
+            start = i + 1;
+        }
+    }
+    if start < symbols.len() {
+        sys_ranges.push((start, symbols.len()));
+    }
+    if sys_ranges.len() < 2 {
+        return;
+    }
+
+    // For each staff (1 = upper, 2 = lower), find the initial clef index in each system
+    // (occurring before the first note/rest in that system).
+    for target_staff in [1u8, 2u8] {
+        let mut initial_clefs: Vec<Option<(usize, String)>> = Vec::with_capacity(sys_ranges.len());
+        let mut non_c_counts: HashMap<String, usize> = HashMap::new();
+
+        for &(s0, s1) in &sys_ranges {
+            let mut found: Option<(usize, String)> = None;
+            for idx in s0..s1 {
+                let sym = &symbols[idx];
+                if sym.is_note_or_rest() {
+                    break;
+                }
+                if sym.rhythm.starts_with("clef_") && staff_of(sym) == target_staff {
+                    if found.is_none() {
+                        found = Some((idx, sym.rhythm.clone()));
+                        if !sym.rhythm.starts_with("clef_C") {
+                            *non_c_counts.entry(sym.rhythm.clone()).or_insert(0) += 1;
+                        }
+                    }
+                }
+            }
+            initial_clefs.push(found);
+        }
+
+        let Some((dominant_clef, dom_count)) =
+            non_c_counts.into_iter().max_by_key(|(_, c)| *c)
+        else {
+            continue;
+        };
+
+        // Require clear consensus on the page (>= 2 systems and >= 50% of systems)
+        if dom_count >= 2 && dom_count * 2 >= sys_ranges.len() {
+            for entry in initial_clefs.into_iter().flatten() {
+                let (idx, clef_name) = entry;
+                if clef_name.starts_with("clef_C") {
+                    symbols[idx].rhythm = dominant_clef.clone();
+                }
+            }
+        }
+    }
+}
+
+/// Computes voice-alignment error `(break_count, total_gap_and_mismatch)` for a single measure
+/// using `GroupClock`. A musically synchronized measure (including genuine triplets like 3x1/12
+/// against 1/4) has `(0, 0)`, whereas spurious triplets caused by printed fingerings ("3" over
+/// 16th-note runs, e.g., 8x1/24 against 1/2) produce large alignment breaks that vanish to `(0, 0)`
+/// when de-tupletized via `remove_tuplet()`.
+fn measure_voice_sync_error(measure_groups: &[SymbolChord]) -> (usize, Rational) {
+    let mut clock = GroupClock::new();
+    let mut breaks = 0usize;
+    let mut err_sum = Rational::ZERO;
+
+    for g in measure_groups {
+        if !g.symbols.iter().any(|s| s.is_note_or_rest()) {
+            continue;
+        }
+        let gap = clock.wait_for_voices(g);
+        if gap.is_positive() {
+            breaks += 1;
+            err_sum = err_sum.add(gap);
+        }
+        clock.advance(g);
+    }
+
+    let max_end = clock
+        .voice_free
+        .values()
+        .copied()
+        .max()
+        .unwrap_or(clock.time);
+
+    for &end in clock.voice_free.values() {
+        if end < max_end {
+            breaks += 1;
+            err_sum = err_sum.add(max_end.sub(end));
+        }
+    }
+
+    (breaks, err_sum)
+}
+
+fn is_standard_measure_fraction(r: Rational) -> bool {
+    matches!(
+        (r.num, r.den),
+        (1, 1) | (3, 4) | (1, 2) | (3, 8) | (9, 8) | (3, 2) | (1, 4) | (5, 4) | (6, 4)
+    )
+}
+
+/// Removes spurious triplets caused by printed fingerings ("3") over 8th/16th runs when
+/// de-tupletizing strictly improves polyphonic voice alignment (or fixes an incomplete single-voice
+/// run into a standard bar length). Real triplets (where alignment is already clean) are untouched.
+fn fix_spurious_tuplets(groups: &mut [SymbolChord]) {
+    // Identify measure slices [m0..m1)
+    let mut ranges: Vec<(usize, usize)> = Vec::new();
+    let mut m_start = 0usize;
+    for (i, g) in groups.iter().enumerate() {
+        if g.is_barline() {
+            if i > m_start {
+                ranges.push((m_start, i));
+            }
+            m_start = i + 1;
+        }
+    }
+    if m_start < groups.len() {
+        ranges.push((m_start, groups.len()));
+    }
+
+    for (m0, m1) in ranges {
+        let slice = &mut groups[m0..m1];
+
+        // Collect all positions present and which ones have tuplet symbols
+        let mut all_positions: HashSet<String> = HashSet::new();
+        let mut tuplet_positions: HashMap<String, (usize, u32)> = HashMap::new(); // pos -> (count, actual_notes)
+
+        for g in slice.iter() {
+            for s in &g.symbols {
+                if s.is_note_or_rest() && !s.rhythm.contains('G') && !s.rhythm.ends_with('m') {
+                    let pos = if s.position == NONOTE || s.position.is_empty() {
+                        "upper".to_string()
+                    } else {
+                        s.position.clone()
+                    };
+                    all_positions.insert(pos.clone());
+                    let d = s.get_duration();
+                    if d.actual_notes != d.normal_notes {
+                        let entry = tuplet_positions.entry(pos).or_insert((0, d.actual_notes));
+                        entry.0 += 1;
+                    }
+                }
+            }
+        }
+
+        if tuplet_positions.is_empty() {
+            continue;
+        }
+
+        if all_positions.len() >= 2 {
+            // Polyphonic / Grand-staff measure: test each tuplet-bearing position against GroupClock!
+            let mut base_err = measure_voice_sync_error(slice);
+            if base_err.0 == 0 {
+                continue; // Already perfectly synchronized (e.g. genuine triplets!)
+            }
+
+            let mut pos_list: Vec<String> = tuplet_positions.keys().cloned().collect();
+            pos_list.sort();
+
+            for pos in pos_list {
+                let mut candidate: Vec<SymbolChord> = slice.to_vec();
+                for g in &mut candidate {
+                    for s in &mut g.symbols {
+                        let sp = if s.position == NONOTE || s.position.is_empty() {
+                            "upper"
+                        } else {
+                            s.position.as_str()
+                        };
+                        if sp == pos && s.is_note_or_rest() && !s.rhythm.contains('G') {
+                            let d = s.get_duration();
+                            if d.actual_notes != d.normal_notes {
+                                *s = s.remove_tuplet();
+                            }
+                        }
+                    }
+                }
+                let cand_err = measure_voice_sync_error(&candidate);
+                if cand_err < base_err {
+                    slice.clone_from_slice(&candidate);
+                    base_err = cand_err;
+                }
+            }
+        } else {
+            // Single-voice measure: only de-tupletize if count is NOT divisible by actual_notes
+            // AND converting yields an exact standard measure duration.
+            let Some((pos, (count, actual))) = tuplet_positions.into_iter().next() else {
+                continue;
+            };
+            if actual > 1 && count % (actual as usize) != 0 {
+                let mut candidate: Vec<SymbolChord> = slice.to_vec();
+                let mut total_after = Rational::ZERO;
+                for g in &mut candidate {
+                    for s in &mut g.symbols {
+                        let sp = if s.position == NONOTE || s.position.is_empty() {
+                            "upper"
+                        } else {
+                            s.position.as_str()
+                        };
+                        if sp == pos && s.is_note_or_rest() && !s.rhythm.contains('G') {
+                            let d = s.get_duration();
+                            if d.actual_notes != d.normal_notes {
+                                *s = s.remove_tuplet();
+                            }
+                        }
+                    }
+                    let d = g.get_duration();
+                    if d.is_positive() {
+                        total_after = total_after.add(d);
+                    }
+                }
+                if is_standard_measure_fraction(total_after) {
+                    slice.clone_from_slice(&candidate);
+                }
+            }
+        }
+    }
+}
+
 fn find_division_and_nominators(groups: &[SymbolChord]) -> (i64, Vec<Rational>) {
     let mut durations: Vec<Rational> = vec![Rational::new(1, 4)];
-    let mut cur_measure = Rational::ZERO;
+    let mut clock = GroupClock::new();
+    let mut measure_has_notes = false;
     let mut segments: Vec<Vec<Rational>> = vec![Vec::new()];
     let mut has_ts = false;
+
+    let flush_measure = |clock: &mut GroupClock,
+                         measure_has_notes: &mut bool,
+                         segments: &mut Vec<Vec<Rational>>| {
+        if *measure_has_notes {
+            let m_len = clock
+                .voice_free
+                .values()
+                .copied()
+                .max()
+                .unwrap_or(clock.time);
+            if m_len.is_positive() {
+                segments.last_mut().unwrap().push(m_len);
+            }
+            *clock = GroupClock::new();
+            *measure_has_notes = false;
+        }
+    };
 
     for chord in groups {
         let first = match chord.symbols.first() {
@@ -351,18 +604,14 @@ fn find_division_and_nominators(groups: &[SymbolChord]) -> (i64, Vec<Rational>) 
             None => continue,
         };
         if first.rhythm.starts_with("timeSignature") {
-            if cur_measure.is_positive() {
-                segments.last_mut().unwrap().push(cur_measure);
-                cur_measure = Rational::ZERO;
-            }
+            flush_measure(&mut clock, &mut measure_has_notes, &mut segments);
             if has_ts {
                 segments.push(Vec::new());
             }
             has_ts = true;
-        } else if chord.is_barline() && cur_measure.is_positive() {
-            segments.last_mut().unwrap().push(cur_measure);
-            cur_measure = Rational::ZERO;
-        } else {
+        } else if chord.is_barline() {
+            flush_measure(&mut clock, &mut measure_has_notes, &mut segments);
+        } else if chord.symbols.iter().any(|s| s.is_note_or_rest()) {
             for sym in &chord.symbols {
                 if sym.is_note_or_rest() {
                     let f = sym.get_duration().fraction;
@@ -371,15 +620,12 @@ fn find_division_and_nominators(groups: &[SymbolChord]) -> (i64, Vec<Rational>) 
                     }
                 }
             }
-            let d = chord.get_duration();
-            if d.is_positive() {
-                cur_measure = cur_measure.add(d);
-            }
+            clock.wait_for_voices(chord);
+            clock.advance(chord);
+            measure_has_notes = true;
         }
     }
-    if cur_measure.is_positive() {
-        segments.last_mut().unwrap().push(cur_measure);
-    }
+    flush_measure(&mut clock, &mut measure_has_notes, &mut segments);
 
     let mut common: u64 = 4;
     for d in &durations {
@@ -401,7 +647,7 @@ fn find_division_and_nominators(groups: &[SymbolChord]) -> (i64, Vec<Rational>) 
     }
     let division = (common as i64).max(4);
 
-    let mut all_measures: Vec<Rational> = segments
+    let all_measures: Vec<Rational> = segments
         .iter()
         .flat_map(|s| s.iter().copied())
         .collect();
@@ -535,6 +781,8 @@ fn build_note_or_rest(
         slur_stop,
         tie_start: false,
         tie_stop: false,
+        tuplet_start: false,
+        tuplet_stop: false,
     }
 }
 
@@ -654,6 +902,8 @@ fn build_measure_rest_item(staff: u8, nominator: Rational, division: i64) -> Not
         slur_stop: false,
         tie_start: false,
         tie_stop: false,
+        tuplet_start: false,
+        tuplet_stop: false,
     }
 }
 
@@ -666,17 +916,16 @@ struct TimedChordEvent {
     notes: Vec<NoteItem>,
 }
 
-/// Measure-by-measure rhythm validation, voice separation, and automatic classical beaming!
-/// Rebuilds the measure's note stream voice-by-voice so:
-/// 1. Over-interpreted note durations (spurious dot or 2x duration) are corrected to fit the barline.
-/// 2. No voice can ever overflow past `expected_ticks` or shift neighboring voices horizontally.
-/// 3. Consecutive 8th/16th/32nd notes within the same beat group receive clean `<beam>` tags!
+/// Measure-by-measure rhythm validation, voice separation, automatic tuplet brackets,
+/// automatic classical beaming, and missed-barline auto-splitting!
+/// Returns 1 measure normally, or 2+ measures if a missed barline merged multiple complete measures.
 fn finalize_measure(
     items: Vec<MeasureItem>,
     expected_ticks: i64,
     beam_group_ticks: i64,
+    division: i64,
     is_pickup_allowed: bool,
-) -> Vec<MeasureItem> {
+) -> Vec<Vec<MeasureItem>> {
     // 1. Separate non-note structural elements (attributes, dynamics, left/right barlines)
     let mut left_barlines: Vec<MeasureItem> = Vec::new();
     let mut right_barlines: Vec<MeasureItem> = Vec::new();
@@ -736,91 +985,241 @@ fn finalize_measure(
         let mut out = left_barlines;
         out.extend(header_items);
         out.extend(right_barlines);
-        return out;
+        return vec![out];
     }
 
-    // 2. Rebalance non-overlapping voices per staff
-    let mut by_staff: BTreeMap<u8, Vec<TimedChordEvent>> = BTreeMap::new();
-    for ev in events {
-        by_staff.entry(ev.staff).or_default().push(ev);
+    // 1b. Missed-barline auto-split: if a single measure spans >= ~2x expected_ticks AND all notes
+    // cleanly align at `expected_ticks` (no note crosses the barline), split into separate measures!
+    let mut event_slices: Vec<Vec<TimedChordEvent>> = Vec::new();
+    let mut remaining = events;
+    let mut splits_done = 0usize;
+    while expected_ticks > 0 && splits_done < 3 {
+        let max_end = remaining
+            .iter()
+            .map(|e| e.start + e.dur)
+            .max()
+            .unwrap_or(0);
+        // Only split if clearly at least ~1.85x a full measure (e.g. 2 merged 4/4 bars)
+        if max_end < expected_ticks * 2 - (expected_ticks / 8) {
+            break;
+        }
+        let crosses_boundary = remaining
+            .iter()
+            .any(|e| e.dur > 0 && e.start < expected_ticks && (e.start + e.dur) > expected_ticks);
+        let has_before = remaining.iter().any(|e| e.start < expected_ticks);
+        let has_after = remaining.iter().any(|e| e.start >= expected_ticks);
+        if crosses_boundary || !has_before || !has_after {
+            break;
+        }
+        let mut head: Vec<TimedChordEvent> = Vec::new();
+        let mut tail: Vec<TimedChordEvent> = Vec::new();
+        for mut ev in remaining {
+            if ev.start < expected_ticks {
+                head.push(ev);
+            } else {
+                ev.start -= expected_ticks;
+                tail.push(ev);
+            }
+        }
+        event_slices.push(head);
+        remaining = tail;
+        splits_done += 1;
     }
+    event_slices.push(remaining);
 
-    let mut by_voice: BTreeMap<(u8, u8), Vec<TimedChordEvent>> = BTreeMap::new();
+    let total_slices = event_slices.len();
+    let mut finalized_measures: Vec<Vec<MeasureItem>> = Vec::with_capacity(total_slices);
 
-    for (staff, mut staff_events) in by_staff {
-        staff_events.sort_by_key(|e| (e.start, e.dur));
-        let mut active: Vec<(i64, u8)> = Vec::new();
-        for mut ev in staff_events {
-            active.retain(|&(end, _)| end > ev.start);
-            let used: HashSet<u8> = active.iter().map(|&(_, v)| v).collect();
-            let prefers_second = ev
-                .notes
-                .first()
-                .map(|n| n.position.ends_with('2'))
-                .unwrap_or(false);
-            let mut voice_no: u8 = if prefers_second { 2 } else { 1 };
-            if used.contains(&voice_no) {
-                voice_no = 1;
-                while used.contains(&voice_no) && voice_no < 4 {
-                    voice_no += 1;
+    for (slice_idx, slice_events) in event_slices.into_iter().enumerate() {
+        // 2. Rebalance non-overlapping voices per staff
+        let mut by_staff: BTreeMap<u8, Vec<TimedChordEvent>> = BTreeMap::new();
+        for ev in slice_events {
+            by_staff.entry(ev.staff).or_default().push(ev);
+        }
+
+        let mut by_voice: BTreeMap<(u8, u8), Vec<TimedChordEvent>> = BTreeMap::new();
+
+        for (staff, mut staff_events) in by_staff {
+            staff_events.sort_by_key(|e| (e.start, e.dur));
+            let mut active: Vec<(i64, u8)> = Vec::new();
+            for mut ev in staff_events {
+                active.retain(|&(end, _)| end > ev.start);
+                let used: HashSet<u8> = active.iter().map(|&(_, v)| v).collect();
+                let prefers_second = ev
+                    .notes
+                    .first()
+                    .map(|n| n.position.ends_with('2'))
+                    .unwrap_or(false);
+                let mut voice_no: u8 = if prefers_second { 2 } else { 1 };
+                if used.contains(&voice_no) {
+                    voice_no = 1;
+                    while used.contains(&voice_no) && voice_no < 4 {
+                        voice_no += 1;
+                    }
+                }
+                active.push((ev.start + ev.dur, voice_no));
+                let v_num = xml_voice(staff, voice_no - 1);
+                ev.voice = v_num;
+                for n in &mut ev.notes {
+                    n.voice = v_num;
+                }
+                by_voice.entry((staff, v_num)).or_default().push(ev);
+            }
+        }
+
+        // 3. Measure-by-measure rhythm validation, visual tuplet brackets & automatic beaming
+        let mut out: Vec<MeasureItem> = Vec::new();
+        if slice_idx == 0 {
+            out.extend(left_barlines.clone());
+            out.extend(header_items.clone());
+        }
+
+        let total_voices = by_voice.len();
+        for (v_idx, ((_staff, _voice), mut v_events)) in by_voice.into_iter().enumerate() {
+            if v_events.is_empty() {
+                continue;
+            }
+
+            if expected_ticks > 0 {
+                repair_overfull_voice(
+                    &mut v_events,
+                    expected_ticks,
+                    is_pickup_allowed && slice_idx == 0,
+                );
+            }
+
+            // Mark visual `<tuplet type="start"/>` and `<tuplet type="stop"/>` brackets!
+            if division > 0 {
+                apply_tuplets(&mut v_events, division);
+            }
+
+            // Add classical beams (8th, 16th, 32nd) grouped by beat
+            if beam_group_ticks > 0 {
+                apply_beaming(&mut v_events, beam_group_ticks);
+            }
+
+            // Emit this voice cleanly from t = 0
+            let mut cursor_t: i64 = 0;
+            for ev in v_events {
+                if ev.start > cursor_t {
+                    out.push(MeasureItem::Forward(ev.start - cursor_t));
+                    cursor_t = ev.start;
+                }
+                let is_grace_only = ev.notes.iter().all(|n| n.is_grace);
+                for (ni, mut note) in ev.notes.into_iter().enumerate() {
+                    note.is_chord = ni > 0 && !note.is_grace;
+                    out.push(MeasureItem::Note(note));
+                }
+                if !is_grace_only {
+                    cursor_t += ev.dur;
                 }
             }
-            active.push((ev.start + ev.dur, voice_no));
-            let v_num = xml_voice(staff, voice_no - 1);
-            ev.voice = v_num;
-            for n in &mut ev.notes {
-                n.voice = v_num;
+
+            if v_idx + 1 < total_voices && cursor_t > 0 {
+                out.push(MeasureItem::Backup(cursor_t));
             }
-            by_voice.entry((staff, v_num)).or_default().push(ev);
         }
+
+        if slice_idx + 1 == total_slices {
+            out.extend(right_barlines.clone());
+        }
+        finalized_measures.push(out);
     }
 
-    // 3. Measure-by-measure rhythm validation & automatic beaming per (staff, voice)
-    let mut out: Vec<MeasureItem> = Vec::new();
-    out.extend(left_barlines);
-    out.extend(header_items);
+    finalized_measures
+}
 
-    let total_voices = by_voice.len();
-    for (v_idx, ((_staff, _voice), mut v_events)) in by_voice.into_iter().enumerate() {
-        // Skip empty voices
-        if v_events.is_empty() {
+fn is_power_of_two_u64(v: u64) -> bool {
+    v > 0 && (v & (v - 1)) == 0
+}
+
+/// Checks whether `ticks / division` reduces to a power-of-two denominator (i.e. ends cleanly
+/// on a non-tuplet beat grid like 1/8, 1/4, 1/2, 1/1).
+fn lands_on_beat_grid(ticks: i64, division: i64) -> bool {
+    if ticks <= 0 || division <= 0 {
+        return false;
+    }
+    let g = gcd(ticks as u64, division as u64);
+    let den = (division as u64) / g;
+    is_power_of_two_u64(den)
+}
+
+/// Marks `<tuplet type="start"/>` and `<tuplet type="stop"/>` on consecutive tuplet notes/rests
+/// within a voice (exact Rust port of homr's `TupletParser`), so OSMD renders the visual "3"
+/// numeral and bracket whenever `<time-modification>` is present!
+fn apply_tuplets(events: &mut [TimedChordEvent], division: i64) {
+    let n = events.len();
+    let mut i = 0usize;
+
+    while i < n {
+        let tm_i = events[i]
+            .notes
+            .first()
+            .and_then(|note| if note.is_grace { None } else { note.time_mod });
+        let Some(target_tm) = tm_i else {
+            i += 1;
             continue;
-        }
+        };
 
-        // Enforce measure capacity if expected_ticks > 0
-        if expected_ticks > 0 {
-            repair_overfull_voice(&mut v_events, expected_ticks, is_pickup_allowed);
-        }
-
-        // Add classical beams (8th, 16th, 32nd) grouped by beat
-        if beam_group_ticks > 0 {
-            apply_beaming(&mut v_events, beam_group_ticks);
-        }
-
-        // Emit this voice cleanly from t = 0
-        let mut cursor_t: i64 = 0;
-        for ev in v_events {
-            if ev.start > cursor_t {
-                out.push(MeasureItem::Forward(ev.start - cursor_t));
-                cursor_t = ev.start;
-            }
-            let is_grace_only = ev.notes.iter().all(|n| n.is_grace);
-            for (ni, mut note) in ev.notes.into_iter().enumerate() {
-                note.is_chord = ni > 0 && !note.is_grace;
-                out.push(MeasureItem::Note(note));
-            }
-            if !is_grace_only {
-                cursor_t += ev.dur;
+        // Collect contiguous run with the same time_mod (e.g. (3, 2))
+        let mut j = i + 1;
+        while j < n {
+            let tm_j = events[j]
+                .notes
+                .first()
+                .and_then(|note| if note.is_grace { None } else { note.time_mod });
+            if tm_j == Some(target_tm) {
+                j += 1;
+            } else {
+                break;
             }
         }
 
-        if v_idx + 1 < total_voices && cursor_t > 0 {
-            out.push(MeasureItem::Backup(cursor_t));
+        // Split run into complete tuplets by accumulated duration OR beat-grid landing
+        let split_run = |use_end_grid: bool| -> (Vec<(usize, usize)>, Vec<usize>) {
+            let mut groups: Vec<(usize, usize)> = Vec::new();
+            let mut pending: Vec<usize> = Vec::new();
+            let mut acc_dur: i64 = 0;
+            for k in i..j {
+                pending.push(k);
+                acc_dur += events[k].dur;
+                let check_ticks = if use_end_grid {
+                    events[k].start + events[k].dur
+                } else {
+                    acc_dur
+                };
+                if lands_on_beat_grid(check_ticks, division) {
+                    groups.push((pending[0], k));
+                    pending.clear();
+                    acc_dur = 0;
+                }
+            }
+            (groups, pending)
+        };
+
+        let (by_len, left_len) = split_run(false);
+        let (by_grid, left_grid) = split_run(true);
+        let (mut tuplets, left_over) = if left_len.len() <= left_grid.len() {
+            (by_len, left_len)
+        } else {
+            (by_grid, left_grid)
+        };
+
+        if !left_over.is_empty() {
+            tuplets.push((left_over[0], *left_over.last().unwrap()));
         }
+
+        for (first_idx, last_idx) in tuplets {
+            if let Some(first_note) = events[first_idx].notes.first_mut() {
+                first_note.tuplet_start = true;
+            }
+            if let Some(last_note) = events[last_idx].notes.first_mut() {
+                last_note.tuplet_stop = true;
+            }
+        }
+
+        i = j;
     }
-
-    out.extend(right_barlines);
-    out
 }
 
 /// Repairs a voice inside a single measure when misread note lengths overflow past the barline.
@@ -1131,8 +1530,9 @@ fn add_or_merge_barline(
 
 /// Converts a sequence of homr EncodedSymbols into a clean, beamed, measure-validated MusicXML 4.0 document.
 pub fn generate_musicxml(raw_symbols: &[EncodedSymbol], title: &str) -> String {
-    let cleaned = remove_duplicated_symbols(raw_symbols, true);
+    let mut cleaned = remove_duplicated_symbols(raw_symbols, true);
     let has_two_staves = cleaned.iter().any(|s| is_lower_position(&s.position));
+    normalize_grandstaff_clefs(&mut cleaned, has_two_staves);
 
     let raw_groups = group_into_chords_raw(&cleaned);
     let sorted_groups: Vec<SymbolChord> = raw_groups
@@ -1142,7 +1542,8 @@ pub fn generate_musicxml(raw_symbols: &[EncodedSymbol], title: &str) -> String {
             SymbolChord { symbols: chord }
         })
         .collect();
-    let groups = split_mixed_chords(sorted_groups);
+    let mut groups = split_mixed_chords(sorted_groups);
+    fix_spurious_tuplets(&mut groups);
 
     // Check whether any repeatEnd exists so dangling unclosed repeatStart at EOF is skipped
     let mut has_any_repeat_end = false;
@@ -1157,9 +1558,12 @@ pub fn generate_musicxml(raw_symbols: &[EncodedSymbol], title: &str) -> String {
     }
 
     let (division, nominators) = find_division_and_nominators(&groups);
+    let round_beats = |nom: Rational, denom: i64| -> i64 {
+        ((nom.num * denom + nom.den / 2) / nom.den).max(1)
+    };
     let mut nominator = nominators.first().copied().unwrap_or(Rational::ONE);
     let mut time_sig_idx = 0usize;
-    let mut active_beats: i64 = nominator.mul_int(4).max(1);
+    let mut active_beats: i64 = round_beats(nominator, 4);
     let mut active_beat_type: u32 = 4;
     let mut default_beats: i64 = active_beats * (division / 4);
 
@@ -1223,8 +1627,9 @@ pub fn generate_musicxml(raw_symbols: &[EncodedSymbol], title: &str) -> String {
         let expected = calc_expected_ticks(active_beats, active_beat_type);
         let beam_group = calc_beam_group_ticks(active_beats, active_beat_type);
         let is_pickup = measures.is_empty();
-        let finalized = finalize_measure(std::mem::take(cur), expected, beam_group, is_pickup);
-        measures.push(finalized);
+        let finalized_list =
+            finalize_measure(std::mem::take(cur), expected, beam_group, division, is_pickup);
+        measures.extend(finalized_list);
         *clock = GroupClock::new();
 
         for _ in 0..*rest_measures {
@@ -1352,7 +1757,7 @@ pub fn generate_musicxml(raw_symbols: &[EncodedSymbol], title: &str) -> String {
                     .copied()
                     .unwrap_or(Rational::ONE);
                 time_sig_idx += 1;
-                let beats = nominator.mul_int(denom as i64).max(1);
+                let beats = round_beats(nominator, denom as i64);
                 active_beats = beats;
                 active_beat_type = denom;
                 default_beats = beats * (division / (denom as i64).max(1)).max(1);
@@ -1547,7 +1952,7 @@ pub fn generate_musicxml(raw_symbols: &[EncodedSymbol], title: &str) -> String {
         for item in measures[0].iter_mut() {
             if let MeasureItem::Attributes(ref mut first_attr) = item {
                 if !has_any_time && first_attr.time.is_none() {
-                    let beats = nominator.mul_int(4).max(1);
+                    let beats = round_beats(nominator, 4);
                     first_attr.time = Some((beats, 4));
                 }
                 if !has_upper_clef && !first_attr.clefs.iter().any(|&(sn, _, _)| sn == 1) {
@@ -1717,6 +2122,8 @@ pub fn generate_musicxml(raw_symbols: &[EncodedSymbol], title: &str) -> String {
                         || n.tie_stop
                         || n.slur_start
                         || n.slur_stop
+                        || n.tuplet_start
+                        || n.tuplet_stop
                         || n.fermata
                         || n.arpeggiate
                         || !n.articulations.is_empty()
@@ -1728,6 +2135,12 @@ pub fn generate_musicxml(raw_symbols: &[EncodedSymbol], title: &str) -> String {
                         }
                         if n.tie_start {
                             xml.push_str("<tied type=\"start\"/>");
+                        }
+                        if n.tuplet_start {
+                            xml.push_str("<tuplet type=\"start\" bracket=\"yes\"/>");
+                        }
+                        if n.tuplet_stop {
+                            xml.push_str("<tuplet type=\"stop\"/>");
                         }
                         if n.slur_stop {
                             xml.push_str(&format!(

@@ -1,5 +1,27 @@
 import type { EngineMode, SystemCapabilities } from '../types';
 
+export interface CvSystemBox {
+  x0: number;
+  y0: number;
+  x1: number;
+  y1: number;
+  is_grandstaff: boolean;
+}
+
+export interface OmrCvProgress {
+  percent: number;
+  step: string;
+  stage?: 'preprocess' | 'segnet' | 'systems' | 'decode' | 'musicxml' | 'done' | string;
+  preview_data_url?: string;
+  systems?: CvSystemBox[];
+  active_system?: number;
+  completed_systems?: number;
+  symbols_found?: number;
+  pageIndex?: number;
+  pageTotal?: number;
+  pageFilename?: string;
+}
+
 interface NativeCapabilitiesResponse {
   platform: string;
   recommended_engine: string;
@@ -65,14 +87,16 @@ export async function getTauriCapabilities(): Promise<SystemCapabilities | null>
 export async function recognizeViaTauriNative(
   imageBlob: Blob,
   engine: EngineMode,
-  onStatus?: (msg: string) => void
+  onStatus?: (msg: string) => void,
+  onProgress?: (ev: OmrCvProgress) => void
 ): Promise<{ musicxml: string; engineUsed: EngineMode }> {
   const { invoke } = await import('@tauri-apps/api/core');
   const { listen } = await import('@tauri-apps/api/event');
 
-  const unlisten = await listen<{ percent: number; step: string }>('omr-progress', (ev) => {
-    const { percent, step } = ev.payload;
-    onStatus?.(`${step} (${percent} %)`);
+  const unlisten = await listen<OmrCvProgress>('omr-progress', (ev) => {
+    const payload = ev.payload;
+    onProgress?.(payload);
+    onStatus?.(`${payload.step} (${payload.percent} %)`);
   });
 
   try {

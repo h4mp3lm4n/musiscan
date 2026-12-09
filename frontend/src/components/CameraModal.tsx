@@ -243,14 +243,14 @@ export const CameraModal: React.FC<CameraModalProps> = ({
               onClick={() =>
                 setA4Orientation((o) => (o === 'portrait' ? 'landscape' : 'portrait'))
               }
-              title="A4-Rahmen Hoch-/Querformat umschalten"
+              title="Hoch-/Querformat umschalten"
             >
               {a4Orientation === 'portrait' ? (
                 <RectangleVertical size={15} />
               ) : (
                 <RectangleHorizontal size={15} />
               )}
-              <span className="hide-xs">{a4Orientation === 'portrait' ? 'A4 Hoch' : 'A4 Quer'}</span>
+              <span className="hide-xs">{a4Orientation === 'portrait' ? 'Hoch' : 'Quer'}</span>
             </button>
           )}
           <button
@@ -322,16 +322,19 @@ export const CameraModal: React.FC<CameraModalProps> = ({
         ) : (
           <>
             <video ref={videoRef} autoPlay playsInline muted className="camera-video-lg" />
-            {/* Exact A4 Sheet Alignment Guide (210x297 = 1:1.414) */}
+            {/* Sheet Alignment Frame with 3x3 Gridlines (no obstructive text banner) */}
             <div className="a4-guide-backdrop" aria-hidden="true">
               <div className={`a4-frame ${a4Orientation}`}>
                 <span className="a4-corner tl" />
                 <span className="a4-corner tr" />
                 <span className="a4-corner bl" />
                 <span className="a4-corner br" />
-                <span className="a4-label">
-                  A4-Blatt gerade ausrichten ({a4Orientation === 'portrait' ? 'Hoch' : 'Quer'})
-                </span>
+                <span className="a4-grid-h" style={{ top: '25%' }} />
+                <span className="a4-grid-h" style={{ top: '50%' }} />
+                <span className="a4-grid-h" style={{ top: '75%' }} />
+                <span className="a4-grid-v" style={{ left: '33.33%' }} />
+                <span className="a4-grid-v" style={{ left: '66.66%' }} />
+                <span className="a4-center-cross" />
               </div>
             </div>
           </>
