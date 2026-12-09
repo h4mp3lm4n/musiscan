@@ -105,9 +105,11 @@ impl HomrTransformer {
         let mut cur_slur: i64 = NONOTE_TOKEN;
 
         // Initial empty KV caches: [1, 8, 0, 64] f32
+        // Note: Must use ndarray::Array4::zeros (not raw (Vec, Vec)) because ort's ToShape
+        // rejects 0-sized dimensions whereas OwnedTensorArrayData for ndarray::Array allows 0!
         let mut caches: Vec<DynValue> = Vec::with_capacity(NUM_KV_CACHES);
         for _ in 0..NUM_KV_CACHES {
-            let empty_cache = Tensor::<f32>::from_array((vec![1usize, 8, 0, 64], Vec::<f32>::new()))
+            let empty_cache = Tensor::from_array(Array4::<f32>::zeros((1, 8, 0, 64)))
                 .map_err(|e| format!("KV-Cache Init Fehler: {e}"))?;
             caches.push(empty_cache.into_dyn());
         }
@@ -222,4 +224,16 @@ fn argmax_last_dim(outputs: &ort::session::SessionOutputs<'_>, name: &str) -> Re
         }
     }
     Ok(best_idx)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn empty_kv_cache_tensor_accepts_zero_seq_len() {
+        let t = Tensor::from_array(Array4::<f32>::zeros((1, 8, 0, 64)))
+            .expect("empty KV cache tensor with dim=0 must succeed");
+        let _dyn = t.into_dyn();
+    }
 }

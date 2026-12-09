@@ -106,15 +106,25 @@ jobs:
           fi
           cat "$MANIFEST"
 
-          npx tauri android build --apk --debug --target aarch64
+          npx tauri android build --apk --target aarch64
 
-          # Verify libonnxruntime.so is packaged inside the built APK
-          APK_FILE=$(find src-tauri/gen/android/app/build/outputs/apk -name "*.apk" | head -n 1)
-          echo "Built APK: $APK_FILE"
-          unzip -l "$APK_FILE" | grep -E "libonnxruntime\.so|libmusiscan_lib\.so"
+          # Align & sign the optimized Release APK with a test keystore so Android installs it directly
+          BUILD_TOOLS=$(ls -d "$ANDROID_HOME"/build-tools/* | sort -V | tail -n 1)
+          UNSIGNED_APK=$(find src-tauri/gen/android/app/build/outputs/apk -name "*release*.apk" | head -n 1)
+          echo "Unsigned Release APK: $UNSIGNED_APK"
+          keytool -genkeypair -v -keystore /tmp/musiscan-release.keystore -storepass musiscan -keypass musiscan -alias musiscan -keyalg RSA -keysize 2048 -validity 10000 -dname "CN=MusiScan,O=MusiScan,C=DE"
+          mkdir -p src-tauri/gen/android/app/build/outputs/apk/signed
+          ALIGNED_APK="src-tauri/gen/android/app/build/outputs/apk/signed/MusiScan-arm64-aligned.apk"
+          SIGNED_APK="src-tauri/gen/android/app/build/outputs/apk/signed/MusiScan-Android-arm64.apk"
+          "$BUILD_TOOLS/zipalign" -f -p 4 "$UNSIGNED_APK" "$ALIGNED_APK"
+          "$BUILD_TOOLS/apksigner" sign --ks /tmp/musiscan-release.keystore --ks-pass pass:musiscan --key-pass pass:musiscan --ks-key-alias musiscan --out "$SIGNED_APK" "$ALIGNED_APK"
+          "$BUILD_TOOLS/apksigner" verify --verbose "$SIGNED_APK"
+          rm -f "$ALIGNED_APK"
+          ls -lh "$SIGNED_APK"
+          unzip -l "$SIGNED_APK" | grep -E "libonnxruntime\.so|libmusiscan_lib\.so"
 
       - name: Upload Android APK Artifact
         uses: actions/upload-artifact@v4
         with:
           name: MusiScan-Android-APK
-          path: frontend/src-tauri/gen/android/app/build/outputs/apk/**/*.apk
+          path: frontend/src-tauri/gen/android/app/build/outputs/apk/signed/MusiScan-Android-arm64.apk

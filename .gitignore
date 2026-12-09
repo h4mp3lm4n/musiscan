@@ -10,6 +10,7 @@ frontend/node_modules/
 frontend/dist/
 frontend/src-tauri/target/
 frontend/src-tauri/gen/
+releases/
 
 # OS
 .DS_Store
