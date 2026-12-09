@@ -654,23 +654,49 @@ fn find_division_and_nominators(groups: &[SymbolChord]) -> (i64, Vec<Rational>) 
     if all_measures.is_empty() {
         return (division, vec![Rational::ONE; segments.len()]);
     }
+    let factor_overlong_measure = |r: Rational| -> Rational {
+        // Real musical meters never exceed 6/4 (3/2 whole notes) per measure;
+        // anything >= 2 whole notes (e.g. 8/4 = 2/1, 12/4 = 3/1, 9/4) is multiple bars with missed barlines!
+        if r <= Rational::new(3, 2) {
+            return r;
+        }
+        // Check exact multiples of standard meters: 4/4 (1/1), 3/4, 2/4 (1/2), 3/8
+        let candidates = [
+            Rational::ONE,
+            Rational::new(3, 4),
+            Rational::new(1, 2),
+            Rational::new(3, 8),
+        ];
+        for cand in candidates {
+            // r / cand == (r.num * cand.den) / (r.den * cand.num) is an integer >= 2
+            let num = r.num * cand.den;
+            let den = r.den * cand.num;
+            if den > 0 && num % den == 0 && (num / den) >= 2 {
+                return cand;
+            }
+        }
+        Rational::ONE
+    };
+
     let pick_typical_measure = |vals: &[Rational]| -> Rational {
         let mut counts: HashMap<Rational, usize> = HashMap::new();
         for &v in vals {
-            *counts.entry(v).or_insert(0) += 1;
+            let norm = factor_overlong_measure(v);
+            *counts.entry(norm).or_insert(0) += 1;
         }
         // Standard musical measure lengths (whole=4/4, 3/4=6/8, 1/2=2/4, 3/8, 9/8, 3/2=6/4)
         let is_standard = |r: Rational| -> bool {
             matches!(
                 (r.num, r.den),
-                (1, 1) | (3, 4) | (1, 2) | (3, 8) | (9, 8) | (3, 2) | (1, 4)
+                (1, 1) | (3, 4) | (1, 2) | (3, 8) | (9, 8) | (3, 2) | (1, 4) | (5, 4)
             )
         };
         counts
             .into_iter()
             .max_by(|&(r1, c1), &(r2, c2)| {
-                c1.cmp(&c2)
-                    .then_with(|| is_standard(r1).cmp(&is_standard(r2)))
+                is_standard(r1)
+                    .cmp(&is_standard(r2))
+                    .then_with(|| c1.cmp(&c2))
                     .then_with(|| r2.cmp(&r1)) // on tie, prefer smaller (non-overfull) measure!
             })
             .map(|(r, _)| r)
@@ -988,37 +1014,72 @@ fn finalize_measure(
         return vec![out];
     }
 
-    // 1b. Missed-barline auto-split: if a single measure spans >= ~2x expected_ticks AND all notes
-    // cleanly align at `expected_ticks` (no note crosses the barline), split into separate measures!
+    // 1b. Missed-barline auto-split: if a single measure spans >= ~1.85x expected_ticks
+    // (e.g. 2, 3, or more bars merged because barlines were missed), split cleanly at every
+    // `expected_ticks` boundary! If an individual note/chord crosses the barline, split it
+    // cleanly with a tie so valid MusicXML 4.0 and exact rhythm are preserved.
     let mut event_slices: Vec<Vec<TimedChordEvent>> = Vec::new();
     let mut remaining = events;
     let mut splits_done = 0usize;
-    while expected_ticks > 0 && splits_done < 3 {
+    while expected_ticks > 0 && splits_done < 32 {
         let max_end = remaining
             .iter()
             .map(|e| e.start + e.dur)
             .max()
             .unwrap_or(0);
-        // Only split if clearly at least ~1.85x a full measure (e.g. 2 merged 4/4 bars)
+        // Only split if clearly at least ~1.85x a full measure (e.g. 2+ merged 4/4 bars)
         if max_end < expected_ticks * 2 - (expected_ticks / 8) {
             break;
         }
-        let crosses_boundary = remaining
-            .iter()
-            .any(|e| e.dur > 0 && e.start < expected_ticks && (e.start + e.dur) > expected_ticks);
         let has_before = remaining.iter().any(|e| e.start < expected_ticks);
-        let has_after = remaining.iter().any(|e| e.start >= expected_ticks);
-        if crosses_boundary || !has_before || !has_after {
+        let has_after = remaining
+            .iter()
+            .any(|e| e.start >= expected_ticks || (e.start + e.dur) > expected_ticks);
+        if !has_before || !has_after {
             break;
         }
         let mut head: Vec<TimedChordEvent> = Vec::new();
         let mut tail: Vec<TimedChordEvent> = Vec::new();
         for mut ev in remaining {
-            if ev.start < expected_ticks {
+            if ev.start + ev.dur <= expected_ticks {
                 head.push(ev);
-            } else {
+            } else if ev.start >= expected_ticks {
                 ev.start -= expected_ticks;
                 tail.push(ev);
+            } else {
+                // Event crosses the restored barline -> split cleanly with a tie!
+                let head_dur = (expected_ticks - ev.start).max(1);
+                let tail_dur = ((ev.start + ev.dur) - expected_ticks).max(1);
+                let (head_type, head_dots) = ticks_to_note_type_dots(head_dur, division);
+                let (tail_type, tail_dots) = ticks_to_note_type_dots(tail_dur, division);
+
+                let mut head_ev = ev.clone();
+                head_ev.dur = head_dur;
+                for n in &mut head_ev.notes {
+                    n.duration = Some(head_dur);
+                    n.note_type = Some(head_type);
+                    n.dots = head_dots;
+                    n.time_mod = None;
+                    if n.pitch.is_some() {
+                        n.tie_start = true;
+                    }
+                }
+                head.push(head_ev);
+
+                let mut tail_ev = ev;
+                tail_ev.start = 0;
+                tail_ev.dur = tail_dur;
+                for n in &mut tail_ev.notes {
+                    n.duration = Some(tail_dur);
+                    n.note_type = Some(tail_type);
+                    n.dots = tail_dots;
+                    n.time_mod = None;
+                    n.slur_start = false;
+                    if n.pitch.is_some() {
+                        n.tie_stop = true;
+                    }
+                }
+                tail.push(tail_ev);
             }
         }
         event_slices.push(head);
@@ -1127,6 +1188,36 @@ fn finalize_measure(
     }
 
     finalized_measures
+}
+
+fn ticks_to_note_type_dots(ticks: i64, division: i64) -> (&'static str, u32) {
+    let div = division.max(1);
+    let table: &[(&'static str, u32, i64, i64)] = &[
+        ("whole", 0, 1, 1),
+        ("half", 1, 3, 4),
+        ("half", 0, 1, 2),
+        ("quarter", 1, 3, 8),
+        ("quarter", 0, 1, 4),
+        ("eighth", 1, 3, 16),
+        ("eighth", 0, 1, 8),
+        ("16th", 1, 3, 32),
+        ("16th", 0, 1, 16),
+        ("32nd", 0, 1, 32),
+    ];
+    let mut best = ("quarter", 0u32);
+    let mut best_diff = i64::MAX;
+    for &(nt, dots, num, den) in table {
+        let cand = (div * num) / den;
+        if cand <= 0 {
+            continue;
+        }
+        let diff = (cand - ticks).abs();
+        if diff < best_diff {
+            best_diff = diff;
+            best = (nt, dots);
+        }
+    }
+    best
 }
 
 fn is_power_of_two_u64(v: u64) -> bool {
@@ -1578,6 +1669,7 @@ pub fn generate_musicxml(raw_symbols: &[EncodedSymbol], title: &str) -> String {
     let mut volta_number: u32 = 1;
     let mut last_volta_measure: isize = -10;
     let mut open_volta_in_cur: Option<u32> = None;
+    let mut volta_closed_in_cur: bool = false;
 
     cur.push(MeasureItem::Attributes(AttributesBlock {
         divisions: Some((division / 4).max(1)),
@@ -1609,6 +1701,7 @@ pub fn generate_musicxml(raw_symbols: &[EncodedSymbol], title: &str) -> String {
                          clock: &mut GroupClock,
                          rest_measures: &mut u32,
                          open_volta_in_cur: &mut Option<u32>,
+                         volta_closed_in_cur: &mut bool,
                          last_volta_measure: &mut isize,
                          nominator: Rational,
                          active_beats: i64,
@@ -1623,7 +1716,7 @@ pub fn generate_musicxml(raw_symbols: &[EncodedSymbol], title: &str) -> String {
         // Auto-close any open volta ending on this measure so OSMD never gets an unclosed ending
         if let Some(vn) = open_volta_in_cur.take() {
             add_or_merge_barline(cur, "right", None, None, Some((vn, "discontinue".into())));
-            *last_volta_measure = (measures.len() + 1) as isize;
+            *volta_closed_in_cur = true;
         }
 
         let expected = calc_expected_ticks(active_beats, active_beat_type);
@@ -1632,6 +1725,10 @@ pub fn generate_musicxml(raw_symbols: &[EncodedSymbol], title: &str) -> String {
         let finalized_list =
             finalize_measure(std::mem::take(cur), expected, beam_group, division, is_pickup);
         measures.extend(finalized_list);
+        if *volta_closed_in_cur {
+            *last_volta_measure = measures.len() as isize;
+            *volta_closed_in_cur = false;
+        }
         *clock = GroupClock::new();
 
         for _ in 0..*rest_measures {
@@ -1784,9 +1881,18 @@ pub fn generate_musicxml(raw_symbols: &[EncodedSymbol], title: &str) -> String {
                 volta_number = 1;
             }
             open_volta_in_cur = Some(volta_number);
+            volta_closed_in_cur = false;
             add_or_merge_barline(&mut cur, "left", None, None, Some((volta_number, "start".into())));
             last_attr_idx = prev_attr;
         } else if rhythm.starts_with("voltaStop") || rhythm.starts_with("voltaDiscontinue") {
+            // homr often emits `repeatEnd` followed immediately by a trailing `voltaStop` before
+            // the next measure begins. Because `repeatEnd` already closed the volta & measure,
+            // ignore any trailing `voltaStop` on an empty next measure so `last_volta_measure`
+            // is NOT shifted forward (which previously caused Ending 2 to be numbered "1"!).
+            if open_volta_in_cur.is_none() && !measure_has_musical_content(&cur) {
+                last_attr_idx = prev_attr;
+                continue;
+            }
             let vn = open_volta_in_cur.take().unwrap_or(volta_number);
             let etype = if rhythm.starts_with("voltaStop") {
                 "stop"
@@ -1794,6 +1900,7 @@ pub fn generate_musicxml(raw_symbols: &[EncodedSymbol], title: &str) -> String {
                 "discontinue"
             };
             add_or_merge_barline(&mut cur, "right", None, None, Some((vn, etype.into())));
+            volta_closed_in_cur = true;
             last_volta_measure = (measures.len() + 1) as isize;
             last_attr_idx = prev_attr;
         } else if rhythm.contains("barline") {
@@ -1811,6 +1918,7 @@ pub fn generate_musicxml(raw_symbols: &[EncodedSymbol], title: &str) -> String {
                 &mut clock,
                 &mut rest_measures,
                 &mut open_volta_in_cur,
+                &mut volta_closed_in_cur,
                 &mut last_volta_measure,
                 nominator,
                 active_beats,
@@ -1825,6 +1933,7 @@ pub fn generate_musicxml(raw_symbols: &[EncodedSymbol], title: &str) -> String {
                     &mut clock,
                     &mut rest_measures,
                     &mut open_volta_in_cur,
+                    &mut volta_closed_in_cur,
                     &mut last_volta_measure,
                     nominator,
                     active_beats,
@@ -1848,7 +1957,7 @@ pub fn generate_musicxml(raw_symbols: &[EncodedSymbol], title: &str) -> String {
         } else if rhythm == "repeatEnd" {
             if let Some(vn) = open_volta_in_cur.take() {
                 add_or_merge_barline(&mut cur, "right", None, None, Some((vn, "stop".into())));
-                last_volta_measure = (measures.len() + 1) as isize;
+                volta_closed_in_cur = true;
             }
             add_or_merge_barline(
                 &mut cur,
@@ -1863,6 +1972,7 @@ pub fn generate_musicxml(raw_symbols: &[EncodedSymbol], title: &str) -> String {
                 &mut clock,
                 &mut rest_measures,
                 &mut open_volta_in_cur,
+                &mut volta_closed_in_cur,
                 &mut last_volta_measure,
                 nominator,
                 active_beats,
@@ -1872,7 +1982,7 @@ pub fn generate_musicxml(raw_symbols: &[EncodedSymbol], title: &str) -> String {
         } else if rhythm == "repeatEndStart" {
             if let Some(vn) = open_volta_in_cur.take() {
                 add_or_merge_barline(&mut cur, "right", None, None, Some((vn, "stop".into())));
-                last_volta_measure = (measures.len() + 1) as isize;
+                volta_closed_in_cur = true;
             }
             add_or_merge_barline(
                 &mut cur,
@@ -1887,6 +1997,7 @@ pub fn generate_musicxml(raw_symbols: &[EncodedSymbol], title: &str) -> String {
                 &mut clock,
                 &mut rest_measures,
                 &mut open_volta_in_cur,
+                &mut volta_closed_in_cur,
                 &mut last_volta_measure,
                 nominator,
                 active_beats,
@@ -1935,6 +2046,7 @@ pub fn generate_musicxml(raw_symbols: &[EncodedSymbol], title: &str) -> String {
             &mut clock,
             &mut rest_measures,
             &mut open_volta_in_cur,
+            &mut volta_closed_in_cur,
             &mut last_volta_measure,
             nominator,
             active_beats,

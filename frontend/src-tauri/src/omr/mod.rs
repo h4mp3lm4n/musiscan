@@ -752,4 +752,91 @@ mod tests {
         let xml = generate_musicxml(&syms, "Missed Barline Split");
         assert!(xml.contains("<measure number=\"4\">"));
     }
+
+    #[test]
+    fn numbers_fur_elise_volta_endings_1_and_2_despite_trailing_volta_stop() {
+        let mk = |rhythm: &str, pitch: &str| EncodedSymbol {
+            rhythm: rhythm.into(),
+            pitch: pitch.into(),
+            lift: "_".into(),
+            articulation: "_".into(),
+            slur: "_".into(),
+            position: "upper".into(),
+        };
+        // Exact token sequence emitted by homr on fur_elise.png System 1:
+        // barline -> voltaStart -> notes -> repeatEnd -> trailing voltaStop -> barline -> voltaStart -> notes -> voltaStop -> repeatStart
+        let syms = vec![
+            mk("clef_G2", "."),
+            EncodedSymbol::control("timeSignature/8"),
+            mk("note_8", "E5"),
+            mk("note_8", "D5"),
+            mk("note_8", "E5"),
+            EncodedSymbol::control("barline"),
+            // Ending 1
+            EncodedSymbol::control("voltaStart"),
+            mk("note_4", "A4"),
+            mk("note_8", "E5"),
+            EncodedSymbol::control("repeatEnd"),
+            EncodedSymbol::control("voltaStop"),
+            EncodedSymbol::control("barline"),
+            // Ending 2
+            EncodedSymbol::control("voltaStart"),
+            mk("note_4", "A4"),
+            mk("note_8", "C5"),
+            EncodedSymbol::control("voltaStop"),
+            EncodedSymbol::control("repeatStart"),
+            mk("note_4", "G4"),
+            mk("note_8", "F4"),
+            EncodedSymbol::control("repeatEnd"),
+        ];
+        let xml = generate_musicxml(&syms, "Fuer Elise Volta");
+        assert!(xml.contains("<ending number=\"1\" type=\"start\"/>"));
+        assert!(xml.contains("<ending number=\"1\" type=\"stop\"/>"));
+        assert!(xml.contains("<ending number=\"2\" type=\"start\"/>"));
+        assert!(xml.contains("<ending number=\"2\" type=\"stop\"/>"));
+        assert_eq!(
+            xml.matches("<ending number=\"1\" type=\"start\"/>").count(),
+            1,
+            "Ending 2 must be numbered 2, not 1!"
+        );
+    }
+
+    #[test]
+    fn splits_3_bar_system_without_interior_barlines_like_allegretto() {
+        let mk = |rhythm: &str, pitch: &str, pos: &str| EncodedSymbol {
+            rhythm: rhythm.into(),
+            pitch: pitch.into(),
+            lift: "_".into(),
+            articulation: "_".into(),
+            slur: "_".into(),
+            position: pos.into(),
+        };
+        // 3 consecutive 4/4 measures with ZERO interior barlines (only 1 barline at end of system!)
+        // and spurious note_24 sixteenths — must infer 4/4 (not 12/4!), fix rhythm, and restore all 3 bars!
+        let mut syms = vec![
+            mk("clef_G2", ".", "upper"),
+            EncodedSymbol::control("chord"),
+            mk("clef_F4", ".", "lower"),
+            EncodedSymbol::control("timeSignature/4"),
+        ];
+        for _bar in 0..3 {
+            for bass in ["C3", "C4"] {
+                syms.push(mk("rest_24", "_", "upper"));
+                syms.push(EncodedSymbol::control("chord"));
+                syms.push(mk("note_2", bass, "lower"));
+                for p in ["G4", "C5", "G4", "E5", "G4", "C5", "G4"] {
+                    syms.push(mk("note_24", p, "upper"));
+                }
+            }
+        }
+        syms.push(EncodedSymbol::control("barline"));
+
+        let xml = generate_musicxml(&syms, "Allegretto Missing Barlines");
+        assert!(xml.contains("<beats>4</beats><beat-type>4</beat-type>"));
+        assert!(!xml.contains("<time-modification>"));
+        assert!(xml.contains("<measure number=\"1\">"));
+        assert!(xml.contains("<measure number=\"2\">"));
+        assert!(xml.contains("<measure number=\"3\">"));
+        assert!(!xml.contains("<measure number=\"4\">"));
+    }
 }

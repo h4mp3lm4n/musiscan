@@ -158,29 +158,43 @@ function sanitizeScoreXml(xmlText: string): string {
         repeats.forEach((r) => r.parentNode?.removeChild(r));
         modified = true;
       }
-      // Keep valid volta endings; auto-close any unclosed <ending type="start"/> so OSMD handles 1./2. endings cleanly
+      // Keep valid volta endings; fix any duplicate consecutive "1" endings (e.g. from older scans)
+      // and auto-close any unclosed <ending type="start"/> so OSMD handles 1./2. endings cleanly!
       const measures = Array.from(part.getElementsByTagName('measure'));
-      for (const m of measures) {
+      let prevVoltaMeasureIdx = -10;
+      let prevVoltaNum = 0;
+      for (let mIdx = 0; mIdx < measures.length; mIdx++) {
+        const m = measures[mIdx];
         const endings = Array.from(m.getElementsByTagName('ending'));
         const startEl = endings.find((e) => e.getAttribute('type') === 'start');
-        const hasClose = endings.some((e) => {
-          const t = e.getAttribute('type');
-          return t === 'stop' || t === 'discontinue';
-        });
-        if (startEl && !hasClose) {
-          let rightBar = Array.from(m.getElementsByTagName('barline')).find(
-            (b) => b.getAttribute('location') === 'right'
-          );
-          if (!rightBar) {
-            rightBar = doc.createElement('barline');
-            rightBar.setAttribute('location', 'right');
-            m.appendChild(rightBar);
+        if (startEl) {
+          let num = parseInt(startEl.getAttribute('number') || '1', 10) || 1;
+          if (mIdx === prevVoltaMeasureIdx + 1 && num <= prevVoltaNum) {
+            num = prevVoltaNum + 1;
+            endings.forEach((el) => el.setAttribute('number', String(num)));
+            modified = true;
           }
-          const closeEl = doc.createElement('ending');
-          closeEl.setAttribute('number', startEl.getAttribute('number') || '1');
-          closeEl.setAttribute('type', 'discontinue');
-          rightBar.appendChild(closeEl);
-          modified = true;
+          const hasClose = endings.some((e) => {
+            const t = e.getAttribute('type');
+            return t === 'stop' || t === 'discontinue';
+          });
+          if (!hasClose) {
+            let rightBar = Array.from(m.getElementsByTagName('barline')).find(
+              (b) => b.getAttribute('location') === 'right'
+            );
+            if (!rightBar) {
+              rightBar = doc.createElement('barline');
+              rightBar.setAttribute('location', 'right');
+              m.appendChild(rightBar);
+            }
+            const closeEl = doc.createElement('ending');
+            closeEl.setAttribute('number', String(num));
+            closeEl.setAttribute('type', 'discontinue');
+            rightBar.appendChild(closeEl);
+            modified = true;
+          }
+          prevVoltaMeasureIdx = mIdx;
+          prevVoltaNum = num;
         }
       }
     }
@@ -233,6 +247,7 @@ export const ScorePreview: React.FC<ScorePreviewProps> = ({
   // Playback scheduler refs
   const playingRef = useRef(false);
   const stepIndexRef = useRef(0);
+  const cursorStepRef = useRef(0);
   const timerRef = useRef<number | null>(null);
   const nextDueAtRef = useRef<number | null>(null);
   const bpmRef = useRef(100);
@@ -366,6 +381,7 @@ export const ScorePreview: React.FC<ScorePreviewProps> = ({
         cursor.next();
       }
       cursor.show();
+      cursorStepRef.current = targetIdx;
     } catch {
       // ignore
     }
@@ -409,6 +425,7 @@ export const ScorePreview: React.FC<ScorePreviewProps> = ({
     cursor.reset();
     let cumBeat = 0;
     let prevRawBeat: number | null = null;
+    let prevMeasureNumber: number | null = null;
     let lastAdvance = 0.5;
     let maxBeats = 0;
     let maxMeasure = 1;
@@ -417,20 +434,24 @@ export const ScorePreview: React.FC<ScorePreviewProps> = ({
     while (!cursor.Iterator.EndReached && guard < 12000) {
       guard++;
       const rawBeat = cursor.Iterator.currentTimeStamp.RealValue * 4;
+      const measureNumber = (cursor.Iterator.CurrentMeasureIndex ?? 0) + 1;
+      if (measureNumber > maxMeasure) maxMeasure = measureNumber;
+
       if (prevRawBeat !== null) {
         const diff = rawBeat - prevRawBeat;
-        if (diff > 0.0001) {
+        const skippedMeasures =
+          prevMeasureNumber !== null && measureNumber > prevMeasureNumber + 1;
+        if (diff > 0.0001 && !skippedMeasures) {
           cumBeat += diff;
           lastAdvance = diff;
         } else {
-          // Valid repeat jumped cursor backwards — advance timeline monotonically!
-          cumBeat += Math.max(0.25, lastAdvance);
+          // Valid repeat jumped cursor backwards OR volta 2. jumped forward over ending 1. —
+          // advance timeline by previous step's musical duration (no silent gap)!
+          cumBeat += Math.max(0.125, lastAdvance);
         }
       }
       prevRawBeat = rawBeat;
-
-      const measureNumber = (cursor.Iterator.CurrentMeasureIndex ?? 0) + 1;
-      if (measureNumber > maxMeasure) maxMeasure = measureNumber;
+      prevMeasureNumber = measureNumber;
 
       const notesUnder = cursor.NotesUnderCursor();
       const stepNotes: StepNote[] = [];
@@ -466,6 +487,7 @@ export const ScorePreview: React.FC<ScorePreviewProps> = ({
 
     cursor.reset();
     cursor.show();
+    cursorStepRef.current = 0;
     return { steps, maxBeats, maxMeasure };
   };
 
@@ -685,13 +707,13 @@ export const ScorePreview: React.FC<ScorePreviewProps> = ({
 
     const cursor = osmdRef.current?.cursor;
     if (cursor) {
-      if (idx === 0) {
-        cursor.reset();
-        cursor.show();
-      } else if (lStart !== null && idx === lStart) {
-        moveOsmdCursorToStep(idx);
-      } else {
-        cursor.next();
+      if (cursorStepRef.current !== idx) {
+        if (cursorStepRef.current + 1 === idx && !cursor.Iterator.EndReached) {
+          cursor.next();
+          cursorStepRef.current = idx;
+        } else {
+          moveOsmdCursorToStep(idx);
+        }
       }
     }
 
