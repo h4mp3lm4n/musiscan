@@ -1,5 +1,6 @@
 use std::collections::{BTreeMap, HashMap, HashSet};
 
+use super::tempo::DetectedTempo;
 use super::vocab::{
     gcd, group_into_chords_raw, is_lower_position, lcm, remove_duplicated_symbols, EncodedSymbol,
     Rational, EMPTY, NONOTE,
@@ -514,27 +515,44 @@ fn fix_spurious_tuplets(groups: &mut [SymbolChord]) {
             let mut pos_list: Vec<String> = tuplet_positions.keys().cloned().collect();
             pos_list.sort();
 
-            for pos in pos_list {
-                let mut candidate: Vec<SymbolChord> = slice.to_vec();
-                for g in &mut candidate {
-                    for s in &mut g.symbols {
-                        let sp = if s.position == NONOTE || s.position.is_empty() {
-                            "upper"
-                        } else {
-                            s.position.as_str()
-                        };
-                        if sp == pos && s.is_note_or_rest() && !s.rhythm.contains('G') {
-                            let d = s.get_duration();
-                            if d.actual_notes != d.normal_notes {
-                                *s = s.remove_tuplet();
+            // Run up to 2 passes so fixing the primary voice (e.g. upper note_24 -> note_16)
+            // unlocks cleanup of any secondary voice's orphan tuplet (e.g. lower note_12 -> note_8)!
+            for _pass in 0..2 {
+                let mut improved = false;
+                for pos in &pos_list {
+                    let mut candidate: Vec<SymbolChord> = slice.to_vec();
+                    let mut changed_any = false;
+                    for g in &mut candidate {
+                        for s in &mut g.symbols {
+                            let sp = if s.position == NONOTE || s.position.is_empty() {
+                                "upper"
+                            } else {
+                                s.position.as_str()
+                            };
+                            if sp == pos.as_str()
+                                && s.is_note_or_rest()
+                                && !s.rhythm.contains('G')
+                            {
+                                let d = s.get_duration();
+                                if d.actual_notes != d.normal_notes {
+                                    *s = s.remove_tuplet();
+                                    changed_any = true;
+                                }
                             }
                         }
                     }
+                    if !changed_any {
+                        continue;
+                    }
+                    let cand_err = measure_voice_sync_error(&candidate);
+                    if cand_err < base_err {
+                        slice.clone_from_slice(&candidate);
+                        base_err = cand_err;
+                        improved = true;
+                    }
                 }
-                let cand_err = measure_voice_sync_error(&candidate);
-                if cand_err < base_err {
-                    slice.clone_from_slice(&candidate);
-                    base_err = cand_err;
+                if !improved || base_err.0 == 0 {
+                    break;
                 }
             }
         } else {
@@ -573,15 +591,25 @@ fn fix_spurious_tuplets(groups: &mut [SymbolChord]) {
     }
 }
 
-fn find_division_and_nominators(groups: &[SymbolChord]) -> (i64, Vec<Rational>) {
+fn find_division_and_nominators(
+    groups: &[SymbolChord],
+    system_bar_counts: &[usize],
+) -> (i64, Vec<Rational>) {
     let mut durations: Vec<Rational> = vec![Rational::new(1, 4)];
     let mut clock = GroupClock::new();
     let mut measure_has_notes = false;
     let mut segments: Vec<Vec<Rational>> = vec![Vec::new()];
     let mut has_ts = false;
 
+    // Also track total musical duration per system (delimited by `newline`) so we can cross-check
+    // against visual grand-staff barline counts (`system_bar_counts`) when homr misses barlines!
+    let mut sys_idx = 0usize;
+    let mut cur_sys_dur = Rational::ZERO;
+    let mut visual_meter_votes: Vec<Rational> = Vec::new();
+
     let flush_measure = |clock: &mut GroupClock,
                          measure_has_notes: &mut bool,
+                         cur_sys_dur: &mut Rational,
                          segments: &mut Vec<Vec<Rational>>| {
         if *measure_has_notes {
             let m_len = clock
@@ -592,10 +620,28 @@ fn find_division_and_nominators(groups: &[SymbolChord]) -> (i64, Vec<Rational>) 
                 .unwrap_or(clock.time);
             if m_len.is_positive() {
                 segments.last_mut().unwrap().push(m_len);
+                *cur_sys_dur = cur_sys_dur.add(m_len);
             }
             *clock = GroupClock::new();
             *measure_has_notes = false;
         }
+    };
+
+    let flush_system_visual_vote = |sys_idx: &mut usize,
+                                    cur_sys_dur: &mut Rational,
+                                    visual_meter_votes: &mut Vec<Rational>| {
+        if let Some(&vbars) = system_bar_counts.get(*sys_idx) {
+            if vbars >= 2 && cur_sys_dur.is_positive() {
+                let per_bar = cur_sys_dur.mul(Rational::new(1, vbars as i64));
+                if is_standard_measure_fraction(per_bar) {
+                    for _ in 0..vbars {
+                        visual_meter_votes.push(per_bar);
+                    }
+                }
+            }
+        }
+        *sys_idx += 1;
+        *cur_sys_dur = Rational::ZERO;
     };
 
     for chord in groups {
@@ -603,14 +649,17 @@ fn find_division_and_nominators(groups: &[SymbolChord]) -> (i64, Vec<Rational>) 
             Some(s) => s,
             None => continue,
         };
-        if first.rhythm.starts_with("timeSignature") {
-            flush_measure(&mut clock, &mut measure_has_notes, &mut segments);
+        if first.rhythm == "newline" {
+            flush_measure(&mut clock, &mut measure_has_notes, &mut cur_sys_dur, &mut segments);
+            flush_system_visual_vote(&mut sys_idx, &mut cur_sys_dur, &mut visual_meter_votes);
+        } else if first.rhythm.starts_with("timeSignature") {
+            flush_measure(&mut clock, &mut measure_has_notes, &mut cur_sys_dur, &mut segments);
             if has_ts {
                 segments.push(Vec::new());
             }
             has_ts = true;
         } else if chord.is_barline() {
-            flush_measure(&mut clock, &mut measure_has_notes, &mut segments);
+            flush_measure(&mut clock, &mut measure_has_notes, &mut cur_sys_dur, &mut segments);
         } else if chord.symbols.iter().any(|s| s.is_note_or_rest()) {
             for sym in &chord.symbols {
                 if sym.is_note_or_rest() {
@@ -625,7 +674,14 @@ fn find_division_and_nominators(groups: &[SymbolChord]) -> (i64, Vec<Rational>) 
             measure_has_notes = true;
         }
     }
-    flush_measure(&mut clock, &mut measure_has_notes, &mut segments);
+    flush_measure(&mut clock, &mut measure_has_notes, &mut cur_sys_dur, &mut segments);
+    flush_system_visual_vote(&mut sys_idx, &mut cur_sys_dur, &mut visual_meter_votes);
+
+    if !visual_meter_votes.is_empty() {
+        if let Some(first_seg) = segments.first_mut() {
+            first_seg.extend(visual_meter_votes);
+        }
+    }
 
     let mut common: u64 = 4;
     for d in &durations {
@@ -1027,8 +1083,8 @@ fn finalize_measure(
             .map(|e| e.start + e.dur)
             .max()
             .unwrap_or(0);
-        // Only split if clearly at least ~1.85x a full measure (e.g. 2+ merged 4/4 bars)
-        if max_end < expected_ticks * 2 - (expected_ticks / 8) {
+        // Split whenever a measure clearly exceeds a single bar (> 1.33x expected_ticks, e.g. 2+ merged bars)
+        if max_end <= expected_ticks + (expected_ticks / 3) {
             break;
         }
         let has_before = remaining.iter().any(|e| e.start < expected_ticks);
@@ -1621,6 +1677,17 @@ fn add_or_merge_barline(
 
 /// Converts a sequence of homr EncodedSymbols into a clean, beamed, measure-validated MusicXML 4.0 document.
 pub fn generate_musicxml(raw_symbols: &[EncodedSymbol], title: &str) -> String {
+    generate_musicxml_with_context(raw_symbols, title, None, &[])
+}
+
+/// Extended MusicXML 4.0 generator accepting detected printed tempo/BPM and visual grand-staff
+/// barline counts for combined meter + barline enforcement.
+pub fn generate_musicxml_with_context(
+    raw_symbols: &[EncodedSymbol],
+    title: &str,
+    detected_tempo: Option<&DetectedTempo>,
+    system_bar_counts: &[usize],
+) -> String {
     let mut normalized_raw = raw_symbols.to_vec();
     let has_two_staves = normalized_raw.iter().any(|s| is_lower_position(&s.position));
     // Must run BEFORE remove_duplicated_symbols, which strips repeated clefs on systems 2..N!
@@ -1650,7 +1717,7 @@ pub fn generate_musicxml(raw_symbols: &[EncodedSymbol], title: &str) -> String {
         }
     }
 
-    let (division, nominators) = find_division_and_nominators(&groups);
+    let (division, nominators) = find_division_and_nominators(&groups, system_bar_counts);
     let round_beats = |nom: Rational, denom: i64| -> i64 {
         ((nom.num * denom + nom.den / 2) / nom.den).max(1)
     };
@@ -2119,6 +2186,7 @@ pub fn generate_musicxml(raw_symbols: &[EncodedSymbol], title: &str) -> String {
         let m_num = m_idx + 1;
         xml.push_str(&format!("    <measure number=\"{m_num}\">\n"));
 
+        let mut emitted_tempo = false;
         for item in measure {
             match item {
                 MeasureItem::Attributes(a) => {
@@ -2148,6 +2216,32 @@ pub fn generate_musicxml(raw_symbols: &[EncodedSymbol], title: &str) -> String {
                         ));
                     }
                     xml.push_str("      </attributes>\n");
+
+                    // Emit detected tempo word & metronome BPM right after Measure 1 attributes
+                    if m_idx == 0 && !emitted_tempo {
+                        if let Some(t) = detected_tempo {
+                            emitted_tempo = true;
+                            xml.push_str("      <direction placement=\"above\">\n");
+                            if let Some(ref w) = t.word {
+                                xml.push_str(&format!(
+                                    "        <direction-type><words font-weight=\"bold\">{}</words></direction-type>\n",
+                                    xml_escape(w)
+                                ));
+                            }
+                            if t.explicit_metronome {
+                                xml.push_str("        <direction-type><metronome>");
+                                xml.push_str(&format!("<beat-unit>{}</beat-unit>", t.beat_unit));
+                                if t.dotted {
+                                    xml.push_str("<beat-unit-dot/>");
+                                }
+                                xml.push_str(&format!("<per-minute>{}</per-minute>", t.bpm));
+                                xml.push_str("</metronome></direction-type>\n");
+                            }
+                            xml.push_str("        <staff>1</staff>\n");
+                            xml.push_str(&format!("        <sound tempo=\"{}\"/>\n", t.bpm));
+                            xml.push_str("      </direction>\n");
+                        }
+                    }
                 }
                 MeasureItem::Backup(d) => {
                     xml.push_str(&format!("      <backup><duration>{d}</duration></backup>\n"));

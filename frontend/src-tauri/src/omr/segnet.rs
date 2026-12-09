@@ -5,6 +5,8 @@ use ort::session::{builder::GraphOptimizationLevel, Session};
 use ort::value::Tensor;
 use std::path::Path;
 
+use super::tempo::{detect_tempo_above_first_system, DetectedTempo};
+
 pub const SEGNET_WIN: usize = 320;
 pub const TR_OMR_HEIGHT: u32 = 256;
 pub const TR_OMR_WIDTH: u32 = 1280;
@@ -14,11 +16,13 @@ pub struct DetectedSystem {
     pub canvas_gray: GrayImage, // exact 1280x256 white-padded grayscale ready for encoder
     pub is_grandstaff: bool,
     pub bbox: [f32; 4], // normalized [x0, y0, x1, y1] in 0.0..=1.0 on deskewed page
+    pub visual_bar_count: usize, // tilt-tolerant visual barlines detected across this system
 }
 
 pub struct ExtractedPageSystems {
     pub systems: Vec<DetectedSystem>,
     pub cv_overlay_data_url: Option<String>,
+    pub detected_tempo: Option<DetectedTempo>,
 }
 
 pub struct SegnetMasks {
@@ -609,6 +613,11 @@ pub fn extract_systems_from_segnet(
         let canvas = fit_on_tromr_canvas(&cropped);
         let wf = w.max(1) as f32;
         let hf = h.max(1) as f32;
+        let visual_bar_count = if is_grandstaff {
+            count_visual_grandstaff_barlines(&work_gray, y_top, y_bot, x_min, x_max)
+        } else {
+            0
+        };
         out.push(DetectedSystem {
             canvas_gray: canvas,
             is_grandstaff,
@@ -618,12 +627,18 @@ pub fn extract_systems_from_segnet(
                 cx1 as f32 / wf,
                 cy1 as f32 / hf,
             ],
+            visual_bar_count,
         });
     }
 
     if out.is_empty() {
         return Err("Keine gültigen Notenzeilen extrahiert.".to_string());
     }
+
+    // Detect printed tempo word (e.g. Allegretto / Vivace) & metronome (e.g. ♩ = 140) above System 1
+    let detected_tempo = systems_raw.first().and_then(|&(y_top, _y_bot, x_min, x_max, _)| {
+        detect_tempo_above_first_system(&work_gray, y_top, x_min, x_max, refined_unit)
+    });
 
     let cv_overlay_data_url = render_segnet_overlay_data_url(
         &work_gray,
@@ -636,7 +651,82 @@ pub fn extract_systems_from_segnet(
     Ok(ExtractedPageSystems {
         systems: out,
         cv_overlay_data_url,
+        detected_tempo,
     })
+}
+
+/// Counts continuous full-height barlines spanning both staves of a piano grand staff,
+/// with a tilt/curve-tolerant horizontal search window so even slightly curved book pages
+/// report their true measure count (e.g. 3 measures/system on Allegretto).
+fn count_visual_grandstaff_barlines(
+    gray: &GrayImage,
+    y_top: usize,
+    y_bot: usize,
+    x_min: usize,
+    x_max: usize,
+) -> usize {
+    let (w, h) = gray.dimensions();
+    let wi = w as usize;
+    let hi = h as usize;
+    let y0 = y_top.min(hi.saturating_sub(1));
+    let y1 = y_bot.min(hi.saturating_sub(1));
+    let x0 = x_min.min(wi.saturating_sub(1));
+    let x1 = x_max.min(wi.saturating_sub(1));
+    if y1 <= y0 + 24 || x1 <= x0 + 60 {
+        return 0;
+    }
+
+    let span_w = x1 - x0;
+    // Allow +-6px horizontal drift across full grandstaff height (handles ~1.5° page curve)
+    let win = 6usize;
+    let mut hits: Vec<usize> = Vec::new();
+
+    // Skip left system connector (first 7% of width)
+    let start_dx = (span_w * 7) / 100;
+    for dx in start_dx..span_w {
+        let cx = x0 + dx;
+        let lx = cx.saturating_sub(win).max(x0);
+        let rx = (cx + win).min(x1);
+        let mut covered = 0usize;
+        // Sample every 2nd row for speed
+        let mut total_rows = 0usize;
+        let mut y = y0;
+        while y <= y1 {
+            total_rows += 1;
+            let mut row_dark = false;
+            for x in lx..=rx {
+                if gray.get_pixel(x as u32, y as u32)[0] < 160 {
+                    row_dark = true;
+                    break;
+                }
+            }
+            if row_dark {
+                covered += 1;
+            }
+            y += 2;
+        }
+        if total_rows > 0 && covered * 100 >= total_rows * 86 {
+            hits.push(dx);
+        }
+    }
+
+    // Cluster adjacent hit columns (at least 4% of system width apart) into distinct barlines
+    let min_gap = (span_w / 24).max(24);
+    let mut clusters: usize = 0;
+    let mut last_x: Option<usize> = None;
+    for dx in hits {
+        if last_x.map(|lx| dx > lx + min_gap).unwrap_or(true) {
+            clusters += 1;
+        }
+        last_x = Some(dx);
+    }
+
+    // Sanity cap (a single piano system has between 1 and 12 measures)
+    if (1..=12).contains(&clusters) {
+        clusters
+    } else {
+        0
+    }
 }
 
 /// Encodes a compact 360px-wide JPEG preview of the preprocessed sheet for live CV visualization.

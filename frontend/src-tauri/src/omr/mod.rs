@@ -2,6 +2,8 @@ pub mod models;
 pub mod musicxml;
 pub mod preprocess;
 pub mod segnet;
+pub mod tempo;
+pub mod tempo_templates;
 pub mod transformer;
 pub mod vocab;
 
@@ -280,6 +282,8 @@ where
     });
     let extracted = segnet::extract_systems_from_segnet(&scaled_gray, &masks)?;
     let systems = extracted.systems;
+    let detected_tempo = extracted.detected_tempo;
+    let system_bar_counts: Vec<usize> = systems.iter().map(|s| s.visual_bar_count).collect();
     let cv_boxes: Vec<CvSystemBox> = systems
         .iter()
         .map(|s| CvSystemBox {
@@ -349,7 +353,13 @@ where
 
     on_progress(OmrProgressPayload {
         percent: 96,
-        step: format!("MusicXML-Notensatz wird erstellt ({note_sym_count} Symbole)…"),
+        step: match &detected_tempo {
+            Some(t) => format!(
+                "MusicXML wird erstellt ({note_sym_count} Symbole · {} BPM)…",
+                t.bpm
+            ),
+            None => format!("MusicXML-Notensatz wird erstellt ({note_sym_count} Symbole)…"),
+        },
         stage: Some("musicxml".into()),
         preview_data_url: None,
         systems: None,
@@ -357,7 +367,12 @@ where
         completed_systems: Some(total_systems),
         symbols_found: Some(note_sym_count),
     });
-    let xml = musicxml::generate_musicxml(&all_symbols, "MusiScan");
+    let xml = musicxml::generate_musicxml_with_context(
+        &all_symbols,
+        "MusiScan",
+        detected_tempo.as_ref(),
+        &system_bar_counts,
+    );
     Ok((xml, tele.shadow_normalized))
 }
 
@@ -838,5 +853,50 @@ mod tests {
         assert!(xml.contains("<measure number=\"2\">"));
         assert!(xml.contains("<measure number=\"3\">"));
         assert!(!xml.contains("<measure number=\"4\">"));
+    }
+
+    #[test]
+    fn combines_visual_barlines_with_meter_and_embeds_tempo() {
+        let mk = |rhythm: &str, pitch: &str, pos: &str| EncodedSymbol {
+            rhythm: rhythm.into(),
+            pitch: pitch.into(),
+            lift: "_".into(),
+            articulation: "_".into(),
+            slur: "_".into(),
+            position: pos.into(),
+        };
+        let mut syms = vec![
+            mk("clef_G2", ".", "upper"),
+            EncodedSymbol::control("chord"),
+            mk("clef_F4", ".", "lower"),
+            EncodedSymbol::control("timeSignature/4"),
+        ];
+        // 3 full 4/4 bars with ZERO homr barlines, guided by visual_bar_count = 3
+        for _ in 0..3 {
+            for bass in ["C3", "C4"] {
+                syms.push(mk("note_4", "E5", "upper"));
+                syms.push(EncodedSymbol::control("chord"));
+                syms.push(mk("note_2", bass, "lower"));
+                syms.push(mk("note_4", "G5", "upper"));
+            }
+        }
+        let tempo = super::tempo::DetectedTempo {
+            word: Some("Allegretto".into()),
+            bpm: 140,
+            beat_unit: "quarter",
+            dotted: false,
+            explicit_metronome: true,
+        };
+        let xml = super::musicxml::generate_musicxml_with_context(
+            &syms,
+            "Allegretto",
+            Some(&tempo),
+            &[3],
+        );
+        assert!(xml.contains("<beats>4</beats><beat-type>4</beat-type>"));
+        assert!(xml.contains("<measure number=\"3\">"));
+        assert!(xml.contains("<words font-weight=\"bold\">Allegretto</words>"));
+        assert!(xml.contains("<per-minute>140</per-minute>"));
+        assert!(xml.contains("<sound tempo=\"140\"/>"));
     }
 }

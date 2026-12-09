@@ -559,7 +559,12 @@ export const ScorePreview: React.FC<ScorePreviewProps> = ({
         osmd.zoom = zoom;
         osmd.render();
 
-        const scoreBpm = osmd.Sheet?.DefaultStartTempoInBpm;
+        // Auto-apply tempo from MusicXML `<sound tempo="..."/>`, `<per-minute>`, or OSMD sheet tempo
+        const xmlTempoMatch =
+          xmlText.match(/<sound[^>]*\btempo="(\d+(?:\.\d+)?)"/i) ||
+          xmlText.match(/<per-minute>\s*(\d+(?:\.\d+)?)\s*<\/per-minute>/i);
+        const xmlBpm = xmlTempoMatch ? Math.round(parseFloat(xmlTempoMatch[1])) : null;
+        const scoreBpm = xmlBpm ?? osmd.Sheet?.DefaultStartTempoInBpm;
         if (scoreBpm && scoreBpm >= 40 && scoreBpm <= 220) {
           setBpm(Math.round(scoreBpm));
         }
