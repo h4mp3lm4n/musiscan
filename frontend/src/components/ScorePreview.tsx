@@ -16,6 +16,12 @@ import {
   FileText,
   Music,
   Columns2,
+  Repeat,
+  ChevronLeft,
+  ChevronRight,
+  ChevronDown,
+  SlidersHorizontal,
+  X,
 } from 'lucide-react';
 import { api } from '../api';
 
@@ -94,16 +100,27 @@ interface StepNote {
 }
 
 interface PlaybackStep {
+  index: number;
   beat: number;
+  measureNumber: number; // 1-based measure number
   notes: StepNote[];
+}
+
+export interface OriginalPageAsset {
+  id: string;
+  url: string;
+  filename: string;
 }
 
 interface ScorePreviewProps {
   title: string;
   musicXmlUrl: string | null;
   midiUrl: string | null;
-  originalImageUrl?: string | null;
+  originalPages: OriginalPageAsset[];
   cacheKey: string;
+  canSwitchProject?: boolean;
+  onOpenProjectPicker?: () => void;
+  onOpenDetails?: () => void;
 }
 
 function formatTime(sec: number): string {
@@ -113,24 +130,39 @@ function formatTime(sec: number): string {
   return `${m}:${rem.toString().padStart(2, '0')}`;
 }
 
-/** Remove broken/unmatched OMR repeat tags and hard system breaks on narrow mobile screens. */
-function sanitizeUnbalancedRepeats(xmlText: string): string {
+/**
+ * Keep valid classical repeats (including opening backward :| without forward |:, like Für Elise!),
+ * while removing only genuinely broken/dangling forward repeats and fixed system breaks.
+ */
+function sanitizeScoreXml(xmlText: string): string {
   try {
     const doc = new DOMParser().parseFromString(xmlText, 'application/xml');
     let modified = false;
     const parts = Array.from(doc.getElementsByTagName('part'));
     for (const part of parts) {
       const repeats = Array.from(part.getElementsByTagName('repeat'));
-      const endings = Array.from(part.getElementsByTagName('ending'));
       const fwd = repeats.filter((r) => r.getAttribute('direction') === 'forward').length;
       const bwd = repeats.filter((r) => r.getAttribute('direction') === 'backward').length;
-      if (fwd !== bwd || endings.length > 0) {
+      // Only strip repeats if there are forward repeats with NO matching backward repeats
+      if (fwd > bwd && bwd === 0) {
         repeats.forEach((r) => r.parentNode?.removeChild(r));
-        endings.forEach((e) => e.parentNode?.removeChild(e));
         modified = true;
       }
+      // Strip unbalanced endings (e.g., start without stop)
+      const endings = Array.from(part.getElementsByTagName('ending'));
+      if (endings.length > 0) {
+        const starts = endings.filter((e) => e.getAttribute('type') === 'start').length;
+        const stops = endings.filter((e) => {
+          const t = e.getAttribute('type');
+          return t === 'stop' || t === 'discontinue';
+        }).length;
+        if (starts !== stops) {
+          endings.forEach((e) => e.parentNode?.removeChild(e));
+          modified = true;
+        }
+      }
     }
-    // Strip fixed <print new-system="yes"/> so OSMD wraps measures cleanly on narrow Android screens
+    // Strip fixed <print new-system="yes"/> so OSMD wraps measures cleanly on narrow mobile screens
     const prints = Array.from(doc.getElementsByTagName('print'));
     for (const pr of prints) {
       if (pr.hasAttribute('new-system') || pr.hasAttribute('new-page')) {
@@ -146,19 +178,22 @@ function sanitizeUnbalancedRepeats(xmlText: string): string {
 }
 
 function computeSmartZoom(width: number): number {
-  if (width < 420) return 0.54;
-  if (width < 600) return 0.66;
-  if (width < 840) return 0.8;
-  if (width < 1120) return 0.92;
-  return 1.02;
+  if (width < 420) return 0.56;
+  if (width < 600) return 0.68;
+  if (width < 840) return 0.82;
+  if (width < 1120) return 0.94;
+  return 1.04;
 }
 
 export const ScorePreview: React.FC<ScorePreviewProps> = ({
   title,
   musicXmlUrl,
   midiUrl,
-  originalImageUrl,
+  originalPages,
   cacheKey,
+  canSwitchProject = false,
+  onOpenProjectPicker,
+  onOpenDetails,
 }) => {
   const stageRef = useRef<HTMLDivElement | null>(null);
   const containerRef = useRef<HTMLDivElement | null>(null);
@@ -177,9 +212,15 @@ export const ScorePreview: React.FC<ScorePreviewProps> = ({
   const stepIndexRef = useRef(0);
   const timerRef = useRef<number | null>(null);
   const bpmRef = useRef(100);
+  const loopStartRef = useRef<number | null>(null);
+  const loopEndRef = useRef<number | null>(null);
+  const loopEnabledRef = useRef(false);
 
+  const hasOriginal = originalPages.length > 0;
   const [displayMode, setDisplayMode] = useState<DisplayMode>(musicXmlUrl ? 'score' : 'scan');
+  const [scanPageIdx, setScanPageIdx] = useState(0);
   const [isFullscreen, setIsFullscreen] = useState(false);
+  const [showAudioSettings, setShowAudioSettings] = useState(false);
   const [zoomMode, setZoomMode] = useState<'auto' | 'manual'>('auto');
   const [zoom, setZoom] = useState(() => computeSmartZoom(window.innerWidth));
 
@@ -191,22 +232,41 @@ export const ScorePreview: React.FC<ScorePreviewProps> = ({
   const [audioLoading, setAudioLoading] = useState(false);
   const [bpm, setBpm] = useState(100);
   const [instrument, setInstrument] = useState<InstrumentId>('acoustic_grand_piano');
+  const [currentStepIdx, setCurrentStepIdx] = useState(0);
   const [currentBeat, setCurrentBeat] = useState(0);
+  const [currentMeasure, setCurrentMeasure] = useState(1);
+  const [totalMeasures, setTotalMeasures] = useState(0);
   const [totalBeats, setTotalBeats] = useState(0);
   const [stepCount, setStepCount] = useState(0);
+
+  // A-B Practice Loop state (step indices)
+  const [loopStartIdx, setLoopStartIdx] = useState<number | null>(null);
+  const [loopEndIdx, setLoopEndIdx] = useState<number | null>(null);
+  const [loopEnabled, setLoopEnabled] = useState(false);
 
   useEffect(() => {
     bpmRef.current = bpm;
   }, [bpm]);
 
-  // Auto-switch displayMode if the active piece has only a scan (e.g. handwritten manuscript) or only MusicXML
   useEffect(() => {
-    if (!musicXmlUrl && originalImageUrl) {
+    loopStartRef.current = loopStartIdx;
+    loopEndRef.current = loopEndIdx;
+    loopEnabledRef.current = loopEnabled;
+  }, [loopStartIdx, loopEndIdx, loopEnabled]);
+
+  useEffect(() => {
+    if (scanPageIdx >= originalPages.length) {
+      setScanPageIdx(0);
+    }
+  }, [originalPages.length, scanPageIdx]);
+
+  useEffect(() => {
+    if (!musicXmlUrl && hasOriginal) {
       setDisplayMode('scan');
-    } else if (musicXmlUrl && !originalImageUrl) {
+    } else if (musicXmlUrl && !hasOriginal) {
       setDisplayMode('score');
     }
-  }, [musicXmlUrl, originalImageUrl]);
+  }, [musicXmlUrl, hasOriginal]);
 
   // Smart responsive auto-zoom on resize / mobile rotation
   useEffect(() => {
@@ -221,7 +281,7 @@ export const ScorePreview: React.FC<ScorePreviewProps> = ({
     return () => window.removeEventListener('resize', updateAutoZoom);
   }, [zoomMode, displayMode, isFullscreen]);
 
-  // Sync browser native fullscreen exit (e.g. Escape key)
+  // Sync browser native fullscreen exit
   useEffect(() => {
     const onFsChange = () => {
       if (!document.fullscreenElement && isFullscreen) {
@@ -238,7 +298,6 @@ export const ScorePreview: React.FC<ScorePreviewProps> = ({
     try {
       if (next && stageRef.current?.requestFullscreen) {
         await stageRef.current.requestFullscreen();
-        // Best-effort landscape lock on mobile devices for wide sheet music view
         const orient = screen.orientation as unknown as { lock?: (m: string) => Promise<void> };
         await orient?.lock?.('landscape').catch(() => {});
       } else if (!next && document.fullscreenElement) {
@@ -247,7 +306,7 @@ export const ScorePreview: React.FC<ScorePreviewProps> = ({
         orient?.unlock?.();
       }
     } catch {
-      // CSS fixed fullscreen still works seamlessly on iOS Safari!
+      // CSS fixed fullscreen handles Android WebView / iOS seamlessly
     }
   };
 
@@ -271,23 +330,42 @@ export const ScorePreview: React.FC<ScorePreviewProps> = ({
     }
   };
 
-  const stopPlayback = useCallback((resetCursor = true) => {
-    clearTimer();
-    playingRef.current = false;
-    setIsPlaying(false);
-    setIsPaused(false);
-    stopAllSound();
-    if (resetCursor) {
-      stepIndexRef.current = 0;
-      setCurrentBeat(0);
-      try {
-        osmdRef.current?.cursor?.reset();
-        osmdRef.current?.cursor?.show();
-      } catch {
-        // ignore
+  /** Moves the OSMD visual cursor cleanly to exact step index `targetIdx`. */
+  const moveOsmdCursorToStep = useCallback((targetIdx: number) => {
+    const osmd = osmdRef.current;
+    const cursor = osmd?.cursor;
+    if (!cursor) return;
+    try {
+      cursor.reset();
+      for (let i = 0; i < targetIdx && !cursor.Iterator.EndReached; i++) {
+        cursor.next();
       }
+      cursor.show();
+    } catch {
+      // ignore
     }
   }, []);
+
+  const stopPlayback = useCallback(
+    (resetCursor = true) => {
+      clearTimer();
+      playingRef.current = false;
+      setIsPlaying(false);
+      setIsPaused(false);
+      stopAllSound();
+      if (resetCursor) {
+        const startIdx =
+          loopEnabledRef.current && loopStartRef.current !== null ? loopStartRef.current : 0;
+        stepIndexRef.current = startIdx;
+        setCurrentStepIdx(startIdx);
+        const step = stepsRef.current[startIdx];
+        setCurrentBeat(step?.beat ?? 0);
+        setCurrentMeasure(step?.measureNumber ?? 1);
+        moveOsmdCursorToStep(startIdx);
+      }
+    },
+    [moveOsmdCursorToStep]
+  );
 
   useEffect(() => {
     return () => {
@@ -297,22 +375,37 @@ export const ScorePreview: React.FC<ScorePreviewProps> = ({
     };
   }, [stopPlayback]);
 
+  /** Extract playback steps from OSMD, properly supporting musical repeats! */
   const extractStepsFromOsmd = (osmd: OpenSheetMusicDisplay) => {
     const steps: PlaybackStep[] = [];
     const cursor = osmd.cursor;
-    if (!cursor) return { steps, maxBeats: 0 };
+    if (!cursor) return { steps, maxBeats: 0, maxMeasure: 0 };
 
     cursor.reset();
+    let cumBeat = 0;
+    let prevRawBeat: number | null = null;
+    let lastAdvance = 0.5;
     let maxBeats = 0;
-    let lastBeat = -1;
+    let maxMeasure = 1;
     let guard = 0;
 
     while (!cursor.Iterator.EndReached && guard < 12000) {
       guard++;
-      const beat = cursor.Iterator.currentTimeStamp.RealValue * 4;
-      // Guard against any broken repeat loop jumping backwards
-      if (beat < lastBeat) break;
-      lastBeat = beat;
+      const rawBeat = cursor.Iterator.currentTimeStamp.RealValue * 4;
+      if (prevRawBeat !== null) {
+        const diff = rawBeat - prevRawBeat;
+        if (diff > 0.0001) {
+          cumBeat += diff;
+          lastAdvance = diff;
+        } else {
+          // Valid repeat jumped cursor backwards — advance timeline monotonically!
+          cumBeat += Math.max(0.25, lastAdvance);
+        }
+      }
+      prevRawBeat = rawBeat;
+
+      const measureNumber = (cursor.Iterator.CurrentMeasureIndex ?? 0) + 1;
+      if (measureNumber > maxMeasure) maxMeasure = measureNumber;
 
       const notesUnder = cursor.NotesUnderCursor();
       const stepNotes: StepNote[] = [];
@@ -329,19 +422,26 @@ export const ScorePreview: React.FC<ScorePreviewProps> = ({
           durBeats = n.NoteTie.Notes.reduce((acc, tn) => acc + tn.Length.RealValue * 4, 0);
         }
         durBeats = Math.max(0.15, durBeats);
-        if (beat + durBeats > maxBeats) {
-          maxBeats = beat + durBeats;
+        if (cumBeat + durBeats > maxBeats) {
+          maxBeats = cumBeat + durBeats;
         }
         stepNotes.push({ midi, durationBeats: durBeats, velocity: 90 });
       }
 
-      steps.push({ beat, notes: stepNotes });
+      if (cumBeat > maxBeats) maxBeats = cumBeat + 0.5;
+
+      steps.push({
+        index: steps.length,
+        beat: cumBeat,
+        measureNumber,
+        notes: stepNotes,
+      });
       cursor.next();
     }
 
     cursor.reset();
     cursor.show();
-    return { steps, maxBeats };
+    return { steps, maxBeats, maxMeasure };
   };
 
   useEffect(() => {
@@ -350,6 +450,13 @@ export const ScorePreview: React.FC<ScorePreviewProps> = ({
     totalBeatsRef.current = 0;
     setTotalBeats(0);
     setStepCount(0);
+    setTotalMeasures(0);
+    setCurrentStepIdx(0);
+    setCurrentBeat(0);
+    setCurrentMeasure(1);
+    setLoopStartIdx(null);
+    setLoopEndIdx(null);
+    setLoopEnabled(false);
 
     if (!musicXmlUrl || displayMode === 'scan' || !containerRef.current) return;
 
@@ -363,7 +470,7 @@ export const ScorePreview: React.FC<ScorePreviewProps> = ({
           ? musicXmlUrl
           : `${musicXmlUrl}?v=${encodeURIComponent(cacheKey)}`;
         const rawXml = await api.fetchText(fetchUrl);
-        const xmlText = sanitizeUnbalancedRepeats(rawXml);
+        const xmlText = sanitizeScoreXml(rawXml);
         if (cancelled || !containerRef.current) return;
 
         containerRef.current.innerHTML = '';
@@ -380,26 +487,24 @@ export const ScorePreview: React.FC<ScorePreviewProps> = ({
             {
               type: 0,
               color: '#0284c7',
-              alpha: 0.4,
+              alpha: 0.42,
               follow: true,
             },
           ],
           backend: 'svg',
         });
 
-        // Apply noble classical engraving styling (Henle/Peters-inspired)
         osmd.EngravingRules.DefaultFontFamily = 'Georgia, "Times New Roman", serif';
-        osmd.EngravingRules.PageTopMargin = 3.5;
-        osmd.EngravingRules.PageLeftMargin = 2.5;
-        osmd.EngravingRules.PageRightMargin = 2.5;
+        osmd.EngravingRules.PageTopMargin = 3.0;
+        osmd.EngravingRules.PageLeftMargin = 2.2;
+        osmd.EngravingRules.PageRightMargin = 2.2;
         osmd.EngravingRules.StaffDistance = 7.0;
         osmd.EngravingRules.BetweenStaffDistance = 6.0;
-        osmd.EngravingRules.MinSkyBottomDistBetweenSystems = 4.5;
+        osmd.EngravingRules.MinSkyBottomDistBetweenSystems = 4.2;
 
         osmdRef.current = osmd;
         await osmd.load(xmlText);
         if (cancelled || !containerRef.current) return;
-        // Wait a frame if container has not been laid out yet to prevent OSMD width=0 errors
         if (containerRef.current.clientWidth === 0) {
           await new Promise((r) => requestAnimationFrame(r));
         }
@@ -412,11 +517,12 @@ export const ScorePreview: React.FC<ScorePreviewProps> = ({
           setBpm(Math.round(scoreBpm));
         }
 
-        const { steps, maxBeats } = extractStepsFromOsmd(osmd);
+        const { steps, maxBeats, maxMeasure } = extractStepsFromOsmd(osmd);
         stepsRef.current = steps;
         totalBeatsRef.current = maxBeats;
         setTotalBeats(maxBeats);
         setStepCount(steps.length);
+        setTotalMeasures(maxMeasure);
       } catch (err) {
         if (!cancelled) {
           setError(
@@ -439,12 +545,12 @@ export const ScorePreview: React.FC<ScorePreviewProps> = ({
   useEffect(() => {
     if (osmdRef.current && musicXmlUrl && displayMode !== 'scan' && !loading && !error) {
       try {
+        const curIdx = stepIndexRef.current;
         const wasPlaying = playingRef.current;
-        if (wasPlaying) stopPlayback(true);
+        if (wasPlaying) stopPlayback(false);
         osmdRef.current.zoom = zoom;
         osmdRef.current.render();
-        osmdRef.current.cursor?.reset();
-        osmdRef.current.cursor?.show();
+        moveOsmdCursorToStep(curIdx);
       } catch {
         // ignore
       }
@@ -517,18 +623,36 @@ export const ScorePreview: React.FC<ScorePreviewProps> = ({
     }
   };
 
-  const scheduleNextStep = () => {
+  const scheduleNextStep = useCallback(() => {
     if (!playingRef.current) return;
     const steps = stepsRef.current;
-    const idx = stepIndexRef.current;
+    let idx = stepIndexRef.current;
+
+    const lStart = loopEnabledRef.current && loopStartRef.current !== null ? loopStartRef.current : null;
+    const lEnd = loopEnabledRef.current && loopEndRef.current !== null ? loopEndRef.current : null;
+
+    // Loop wrap-around when reaching end marker B
+    if (lStart !== null && lEnd !== null && idx > lEnd) {
+      idx = lStart;
+      stepIndexRef.current = idx;
+      moveOsmdCursorToStep(idx);
+    }
 
     if (idx >= steps.length) {
-      stopPlayback(true);
-      return;
+      if (lStart !== null) {
+        idx = lStart;
+        stepIndexRef.current = idx;
+        moveOsmdCursorToStep(idx);
+      } else {
+        stopPlayback(true);
+        return;
+      }
     }
 
     const current = steps[idx];
+    setCurrentStepIdx(idx);
     setCurrentBeat(current.beat);
+    setCurrentMeasure(current.measureNumber);
 
     if (current.notes.length > 0) {
       triggerStepNotes(current.notes);
@@ -539,14 +663,17 @@ export const ScorePreview: React.FC<ScorePreviewProps> = ({
       if (idx === 0) {
         cursor.reset();
         cursor.show();
+      } else if (lStart !== null && idx === lStart) {
+        moveOsmdCursorToStep(idx);
       } else {
         cursor.next();
       }
     }
 
-    stepIndexRef.current = idx + 1;
+    const nextIdx = idx + 1;
+    stepIndexRef.current = nextIdx;
 
-    const nextStep = steps[idx + 1];
+    const nextStep = steps[nextIdx];
     const secPerBeat = 60 / bpmRef.current;
     const deltaBeats = nextStep
       ? Math.max(0.05, nextStep.beat - current.beat)
@@ -555,6 +682,127 @@ export const ScorePreview: React.FC<ScorePreviewProps> = ({
     timerRef.current = window.setTimeout(() => {
       scheduleNextStep();
     }, Math.round(deltaBeats * secPerBeat * 1000));
+  }, [moveOsmdCursorToStep, stopPlayback]);
+
+  /** Jump cursor & playback position directly to any step index! */
+  const seekToStep = useCallback(
+    (targetIdx: number) => {
+      const steps = stepsRef.current;
+      if (steps.length === 0) return;
+      const clamped = Math.max(0, Math.min(steps.length - 1, targetIdx));
+      const wasPlaying = playingRef.current;
+      if (wasPlaying) {
+        clearTimer();
+        stopAllSound();
+      }
+      stepIndexRef.current = clamped;
+      setCurrentStepIdx(clamped);
+      setCurrentBeat(steps[clamped].beat);
+      setCurrentMeasure(steps[clamped].measureNumber);
+      moveOsmdCursorToStep(clamped);
+
+      if (wasPlaying) {
+        scheduleNextStep();
+      } else {
+        setIsPaused(clamped > 0);
+      }
+    },
+    [moveOsmdCursorToStep, scheduleNextStep]
+  );
+
+  /** Click/tap directly on the rendered MusicXML score to move the playback cursor! */
+  const handleScoreClick = (e: React.MouseEvent<HTMLDivElement>) => {
+    const osmd = osmdRef.current;
+    const container = containerRef.current;
+    const steps = stepsRef.current;
+    if (!osmd || !container || steps.length === 0) return;
+
+    const svg = container.querySelector('svg');
+    if (!svg) return;
+    const svgRect = svg.getBoundingClientRect();
+    const clickX = e.clientX - svgRect.left;
+    const clickY = e.clientY - svgRect.top;
+
+    // OSMD renders in 10px * zoom units relative to the SVG origin
+    const unitPx = 10 * osmd.zoom;
+    const measureList = osmd.GraphicSheet?.MeasureList;
+    if (!measureList || measureList.length === 0) return;
+
+    let bestMeasureIdx = -1;
+    let bestDist = Infinity;
+    let bestFracX = 0;
+
+    for (let mIdx = 0; mIdx < measureList.length; mIdx++) {
+      const staffMeasures = measureList[mIdx];
+      if (!staffMeasures || staffMeasures.length === 0) continue;
+      // Union vertical span across staves (e.g. treble + bass in piano grand staff)
+      let left = Infinity;
+      let right = -Infinity;
+      let top = Infinity;
+      let bottom = -Infinity;
+      for (const gm of staffMeasures) {
+        const bb = gm?.PositionAndShape;
+        if (!bb?.AbsolutePosition || !bb?.Size) continue;
+        const x0 = (bb.AbsolutePosition.x + (bb.BorderLeft ?? 0)) * unitPx;
+        const x1 = (bb.AbsolutePosition.x + (bb.BorderRight ?? bb.Size.width)) * unitPx;
+        const y0 = (bb.AbsolutePosition.y + (bb.BorderTop ?? 0)) * unitPx;
+        const y1 = (bb.AbsolutePosition.y + (bb.BorderBottom ?? bb.Size.height)) * unitPx;
+        if (x0 < left) left = x0;
+        if (x1 > right) right = x1;
+        if (y0 < top) top = y0;
+        if (y1 > bottom) bottom = y1;
+      }
+      if (!isFinite(left) || right <= left) continue;
+
+      const dx = clickX < left ? left - clickX : clickX > right ? clickX - right : 0;
+      const dy = clickY < top ? top - clickY : clickY > bottom ? clickY - bottom : 0;
+      // Weight vertical distance slightly higher so clicking a system stays on that system
+      const dist = dx + dy * 2.2;
+      if (dist < bestDist) {
+        bestDist = dist;
+        bestMeasureIdx = mIdx;
+        bestFracX = Math.max(0, Math.min(0.99, (clickX - left) / Math.max(1, right - left)));
+      }
+    }
+
+    if (bestMeasureIdx < 0) return;
+    const targetMeasureNum = bestMeasureIdx + 1;
+    const matching = steps.filter((s) => s.measureNumber === targetMeasureNum);
+    if (matching.length === 0) return;
+
+    const pickOffset = Math.min(matching.length - 1, Math.floor(bestFracX * matching.length));
+    seekToStep(matching[pickOffset].index);
+  };
+
+  const handleSetLoopStart = () => {
+    const idx = stepIndexRef.current;
+    if (loopEndIdx !== null && idx > loopEndIdx) {
+      setLoopStartIdx(loopEndIdx);
+      setLoopEndIdx(idx);
+    } else {
+      setLoopStartIdx(idx);
+    }
+    if (loopEndIdx !== null) setLoopEnabled(true);
+  };
+
+  const handleSetLoopEnd = () => {
+    const idx = stepIndexRef.current;
+    if (loopStartIdx !== null && idx < loopStartIdx) {
+      setLoopEndIdx(loopStartIdx);
+      setLoopStartIdx(idx);
+    } else {
+      setLoopEndIdx(idx);
+    }
+    if (loopStartIdx !== null || idx > 0) {
+      if (loopStartIdx === null) setLoopStartIdx(0);
+      setLoopEnabled(true);
+    }
+  };
+
+  const handleClearLoop = () => {
+    setLoopStartIdx(null);
+    setLoopEndIdx(null);
+    setLoopEnabled(false);
   };
 
   const handlePlayPause = async () => {
@@ -580,10 +828,16 @@ export const ScorePreview: React.FC<ScorePreviewProps> = ({
     setError(null);
     await ensureInstrumentLoaded(instrument);
 
-    if (!isPaused) {
+    // If loop A-B is active and cursor is outside [A, B], start cleanly at A
+    if (loopEnabledRef.current && loopStartRef.current !== null) {
+      const lEnd = loopEndRef.current ?? stepsRef.current.length - 1;
+      if (stepIndexRef.current < loopStartRef.current || stepIndexRef.current > lEnd) {
+        stepIndexRef.current = loopStartRef.current;
+        moveOsmdCursorToStep(loopStartRef.current);
+      }
+    } else if (!isPaused && stepIndexRef.current >= stepsRef.current.length) {
       stepIndexRef.current = 0;
-      osmdRef.current?.cursor?.reset();
-      osmdRef.current?.cursor?.show();
+      moveOsmdCursorToStep(0);
     }
 
     playingRef.current = true;
@@ -612,64 +866,100 @@ export const ScorePreview: React.FC<ScorePreviewProps> = ({
 
   const nudgeZoom = (delta: number) => {
     setZoomMode('manual');
-    setZoom((z) => Math.max(0.45, Math.min(1.6, +(z + delta).toFixed(2))));
+    setZoom((z) => Math.max(0.45, Math.min(1.8, +(z + delta).toFixed(2))));
   };
 
   const secPerBeat = 60 / bpm;
   const elapsedSec = currentBeat * secPerBeat;
   const totalSec = totalBeats * secPerBeat;
-  const progressPct = totalBeats > 0 ? Math.min(100, (currentBeat / totalBeats) * 100) : 0;
+  const maxStepIdx = Math.max(1, stepCount - 1);
+  const progressPct = stepCount > 1 ? Math.min(100, (currentStepIdx / maxStepIdx) * 100) : 0;
+  const loopStartPct =
+    loopStartIdx !== null && stepCount > 1 ? (loopStartIdx / maxStepIdx) * 100 : null;
+  const loopEndPct =
+    loopEndIdx !== null && stepCount > 1 ? (loopEndIdx / maxStepIdx) * 100 : null;
+  const loopStartMeasure =
+    loopStartIdx !== null ? stepsRef.current[loopStartIdx]?.measureNumber ?? 1 : null;
+  const loopEndMeasure =
+    loopEndIdx !== null ? stepsRef.current[loopEndIdx]?.measureNumber ?? totalMeasures : null;
+
+  const currentOriginalPage = originalPages[scanPageIdx] ?? null;
 
   return (
     <div ref={stageRef} className={`practice-stage ${isFullscreen ? 'is-fullscreen' : ''}`}>
-      {/* Compact Unified Stage Header & Controls */}
+      {/* Ultra-Compact Pinned Controls */}
       <div className="stage-controls">
+        {/* Row 1: Clickable Piece Switcher + View Mode + Zoom + Fullscreen */}
         <div className="stage-row-top">
-          <div className="stage-title truncate" title={title}>
-            <strong>{title}</strong>
+          <div className="row gap-1" style={{ minWidth: 0, flex: '1 1 auto' }}>
+            {canSwitchProject && onOpenProjectPicker ? (
+              <button
+                type="button"
+                className="piece-picker-btn"
+                onClick={onOpenProjectPicker}
+                title="Anderes Stück wählen"
+              >
+                <span className="truncate">{title}</span>
+                <ChevronDown size={15} style={{ flexShrink: 0 }} />
+              </button>
+            ) : (
+              <div className="stage-title truncate" title={title}>
+                <strong>{title}</strong>
+              </div>
+            )}
+            {onOpenDetails && !isFullscreen && (
+              <button
+                type="button"
+                className="btn-icon"
+                onClick={onOpenDetails}
+                title="Seiten & Projekt-Details öffnen"
+              >
+                <FileText size={15} />
+              </button>
+            )}
           </div>
 
-          <div className="row gap-1 wrap">
-            {/* View Mode Switcher: MusicXML / Scan / Split */}
+          <div className="row gap-1">
+            {/* View Mode Switcher */}
             <div className="segmented">
               <button
                 type="button"
                 className={displayMode === 'score' ? 'active' : ''}
                 onClick={() => setDisplayMode('score')}
                 disabled={!musicXmlUrl}
-                title="Nobler Notensatz (MusicXML)"
+                title="Notensatz (MusicXML)"
               >
-                <Music size={14} /> <span className="hide-xs">Notensatz</span>
+                <Music size={14} /> <span className="hide-xs">Noten</span>
               </button>
-              {originalImageUrl && (
+              {hasOriginal && (
                 <button
                   type="button"
                   className={displayMode === 'scan' ? 'active' : ''}
                   onClick={() => setDisplayMode('scan')}
-                  title="Original-Scan anzeigen"
+                  title="Original-Vorlage (Bild / PDF)"
                 >
-                  <FileText size={14} /> <span className="hide-xs">Original</span>
+                  <FileText size={14} /> <span className="hide-xs">Vorlage</span>
                 </button>
               )}
-              {originalImageUrl && musicXmlUrl && (
+              {hasOriginal && musicXmlUrl && (
                 <button
                   type="button"
                   className={`hide-sm ${displayMode === 'split' ? 'active' : ''}`}
                   onClick={() => setDisplayMode('split')}
-                  title="Original & Notensatz nebeneinander"
+                  title="Vorlage & Notensatz nebeneinander"
                 >
                   <Columns2 size={14} /> Vergleich
                 </button>
               )}
             </div>
 
-            {/* Smart Zoom Controls */}
+            {/* Compact Zoom */}
             <div className="zoom-group">
               <button className="btn-icon" onClick={() => nudgeZoom(-0.1)} title="Verkleinern">
-                <ZoomOut size={15} />
+                <ZoomOut size={14} />
               </button>
               <select
-                className="zoom-select"
+                className="zoom-select hide-xs"
                 value={zoomMode === 'auto' ? 'auto' : String(zoom)}
                 onChange={(e) => handleZoomSelect(e.target.value)}
                 title="Zoomstufe wählen"
@@ -682,30 +972,31 @@ export const ScorePreview: React.FC<ScorePreviewProps> = ({
                 ))}
               </select>
               <button className="btn-icon" onClick={() => nudgeZoom(0.1)} title="Vergrößern">
-                <ZoomIn size={15} />
+                <ZoomIn size={14} />
               </button>
             </div>
 
-            {/* Fullscreen / Landscape Maximize Button */}
+            {/* Fullscreen Button (works for BOTH Notensatz & Original-Vorlage!) */}
             <button
-              className="btn btn-secondary btn-sm"
+              className="btn btn-secondary btn-xs"
               onClick={() => void toggleFullscreen()}
-              title={isFullscreen ? 'Vollbild beenden' : 'Vollbild / Breitbild maximieren'}
+              title={isFullscreen ? 'Vollbild beenden' : 'Vollbild maximieren'}
             >
               {isFullscreen ? <Minimize2 size={15} /> : <Maximize2 size={15} />}
-              <span className="hide-xs">{isFullscreen ? 'Beenden' : 'Vollbild'}</span>
+              <span className="hide-sm">{isFullscreen ? 'Beenden' : 'Vollbild'}</span>
             </button>
           </div>
         </div>
 
-        {/* Playback Transport Bar */}
+        {/* Row 2 (Score mode): Play + Seekable Scrubber + A-B Practice Loop + Settings Toggle */}
         {musicXmlUrl && displayMode !== 'scan' && (
           <div className="audio-bar">
             <div className="row gap-1">
               <button
-                className={`btn ${isPlaying ? 'btn-secondary' : 'btn-primary'} btn-sm`}
+                className={`btn ${isPlaying ? 'btn-secondary' : 'btn-primary'} btn-xs`}
                 onClick={() => void handlePlayPause()}
                 disabled={audioLoading || loading || stepCount === 0}
+                title={isPlaying ? 'Pause' : 'Abspielen'}
               >
                 {audioLoading ? (
                   <Loader2 size={15} className="spin" />
@@ -714,94 +1005,199 @@ export const ScorePreview: React.FC<ScorePreviewProps> = ({
                 ) : (
                   <Play size={15} />
                 )}
-                {isPlaying ? 'Pause' : isPaused ? 'Weiter' : 'Abspielen'}
+                <span className="hide-xs">{isPlaying ? 'Pause' : 'Play'}</span>
               </button>
 
-              {(isPlaying || isPaused) && (
-                <button
-                  className="btn btn-secondary btn-sm"
-                  onClick={() => stopPlayback(true)}
-                  title="An den Anfang"
-                >
-                  <RotateCcw size={14} />
-                </button>
-              )}
+              <button
+                className="btn-icon"
+                onClick={() => stopPlayback(true)}
+                disabled={stepCount === 0}
+                title="Zurück zum Start (bzw. Marker A)"
+              >
+                <RotateCcw size={14} />
+              </button>
             </div>
 
-            <div className="audio-progress-wrap">
-              <div className="audio-progress-track">
-                <div className="audio-progress-fill" style={{ width: `${progressPct}%` }} />
+            {/* Interactive Seekable Progress & A-B Range Scrubber */}
+            <div className="scrubber-wrap">
+              <div className="scrubber-track">
+                {loopStartPct !== null && loopEndPct !== null && (
+                  <div
+                    className={`scrubber-loop-band ${loopEnabled ? 'active' : ''}`}
+                    style={{
+                      left: `${loopStartPct}%`,
+                      width: `${Math.max(1, loopEndPct - loopStartPct)}%`,
+                    }}
+                  />
+                )}
+                <div className="scrubber-fill" style={{ width: `${progressPct}%` }} />
+                {loopStartPct !== null && (
+                  <div className="scrubber-pin pin-a" style={{ left: `${loopStartPct}%` }} />
+                )}
+                {loopEndPct !== null && (
+                  <div className="scrubber-pin pin-b" style={{ left: `${loopEndPct}%` }} />
+                )}
+                <input
+                  type="range"
+                  className="scrubber-input"
+                  min={0}
+                  max={maxStepIdx}
+                  value={currentStepIdx}
+                  disabled={stepCount <= 1}
+                  onChange={(e) => seekToStep(parseInt(e.target.value, 10))}
+                  aria-label="Abspielposition versetzen"
+                />
               </div>
               <span className="tiny muted audio-time">
-                {formatTime(elapsedSec)} / {totalSec > 0 ? formatTime(totalSec) : '--:--'}
+                T.{currentMeasure}
+                {totalMeasures > 0 ? `/${totalMeasures}` : ''} · {formatTime(elapsedSec)}
+                <span className="hide-xs">/{totalSec > 0 ? formatTime(totalSec) : '--:--'}</span>
               </span>
             </div>
 
-            <div className="row gap-2 wrap">
-              <label className="audio-control" title="Tempo live in BPM steuern">
-                <Gauge size={14} className="muted" />
-                <span className="tiny muted audio-bpm-label">{bpm} BPM</span>
-                <input
-                  type="range"
-                  min={40}
-                  max={220}
-                  step={5}
-                  value={bpm}
-                  onChange={(e) => setBpm(parseInt(e.target.value, 10))}
-                />
-              </label>
-
-              <select
-                className="audio-select"
-                value={instrument}
-                onChange={(e) => void handleInstrumentChange(e.target.value as InstrumentId)}
-                title="Instrument wählen"
+            {/* Compact A-B Practice Loop Controls */}
+            <div className="ab-loop-group" title="Übe-Bereich mit Start- (A) und End-Marker (B)">
+              <button
+                type="button"
+                className={`ab-btn ${loopStartIdx !== null ? 'set' : ''}`}
+                onClick={handleSetLoopStart}
+                disabled={stepCount === 0}
+                title="Start-Marker A auf aktuelle Position setzen"
               >
-                {INSTRUMENT_GROUPS.map((grp) => (
-                  <optgroup key={grp.group} label={grp.group}>
-                    {grp.items.map((inst) => (
-                      <option key={inst.id} value={inst.id}>
-                        {inst.label}
-                      </option>
-                    ))}
-                  </optgroup>
-                ))}
-              </select>
-
-              {!isFullscreen && (
-                <div className="row gap-1">
-                  <a
-                    className="btn btn-secondary btn-xs"
-                    href={musicXmlUrl}
-                    download={`${title}.musicxml`}
-                    title="MusicXML herunterladen"
+                A{loopStartMeasure ? `:${loopStartMeasure}` : ''}
+              </button>
+              <button
+                type="button"
+                className={`ab-btn ${loopEndIdx !== null ? 'set' : ''}`}
+                onClick={handleSetLoopEnd}
+                disabled={stepCount === 0}
+                title="End-Marker B auf aktuelle Position setzen"
+              >
+                B{loopEndMeasure ? `:${loopEndMeasure}` : ''}
+              </button>
+              {(loopStartIdx !== null || loopEndIdx !== null) && (
+                <>
+                  <button
+                    type="button"
+                    className={`ab-btn ${loopEnabled ? 'loop-on' : ''}`}
+                    onClick={() => setLoopEnabled((v) => !v)}
+                    title={loopEnabled ? 'Schleife deaktivieren' : 'A–B Schleife aktivieren'}
                   >
-                    <Download size={13} /> XML
-                  </a>
-                  {midiUrl && (
-                    <a
-                      className="btn btn-secondary btn-xs"
-                      href={midiUrl}
-                      download={`${title}.mid`}
-                      title="MIDI herunterladen"
-                    >
-                      <Download size={13} /> MIDI
-                    </a>
-                  )}
-                </div>
+                    <Repeat size={12} />
+                  </button>
+                  <button
+                    type="button"
+                    className="ab-btn"
+                    onClick={handleClearLoop}
+                    title="Marker A/B löschen"
+                  >
+                    <X size={12} />
+                  </button>
+                </>
+              )}
+            </div>
+
+            {/* Toggle BPM / Instrument / Export drawer on mobile, inline on wide desktop */}
+            <button
+              type="button"
+              className={`btn btn-secondary btn-xs ${showAudioSettings ? 'active-chip' : ''}`}
+              onClick={() => setShowAudioSettings((v) => !v)}
+              title="Tempo (BPM), Instrument & Export"
+            >
+              <SlidersHorizontal size={13} />
+              <span className="tiny">{bpm}</span>
+            </button>
+          </div>
+        )}
+
+        {/* Collapsible Row 3: BPM Slider, 17 Instruments & MusicXML/MIDI Downloads */}
+        {musicXmlUrl && displayMode !== 'scan' && showAudioSettings && (
+          <div className="audio-settings-drawer">
+            <label className="audio-control" title="Tempo live in BPM steuern">
+              <Gauge size={14} className="muted" />
+              <span className="tiny muted audio-bpm-label">{bpm} BPM</span>
+              <input
+                type="range"
+                min={40}
+                max={220}
+                step={5}
+                value={bpm}
+                onChange={(e) => setBpm(parseInt(e.target.value, 10))}
+              />
+            </label>
+
+            <select
+              className="audio-select"
+              value={instrument}
+              onChange={(e) => void handleInstrumentChange(e.target.value as InstrumentId)}
+              title="Instrument wählen"
+            >
+              {INSTRUMENT_GROUPS.map((grp) => (
+                <optgroup key={grp.group} label={grp.group}>
+                  {grp.items.map((inst) => (
+                    <option key={inst.id} value={inst.id}>
+                      {inst.label}
+                    </option>
+                  ))}
+                </optgroup>
+              ))}
+            </select>
+
+            <div className="row gap-1">
+              <a
+                className="btn btn-secondary btn-xs"
+                href={musicXmlUrl}
+                download={`${title}.musicxml`}
+                title="MusicXML herunterladen"
+              >
+                <Download size={13} /> XML
+              </a>
+              {midiUrl && (
+                <a
+                  className="btn btn-secondary btn-xs"
+                  href={midiUrl}
+                  download={`${title}.mid`}
+                  title="MIDI herunterladen"
+                >
+                  <Download size={13} /> MIDI
+                </a>
               )}
             </div>
           </div>
         )}
+
+        {/* Row 2 (Original Scan / PDF mode): Multi-page Pager */}
+        {displayMode === 'scan' && originalPages.length > 1 && (
+          <div className="audio-bar" style={{ justifyContent: 'center' }}>
+            <button
+              className="btn btn-secondary btn-xs"
+              disabled={scanPageIdx === 0}
+              onClick={() => setScanPageIdx((i) => Math.max(0, i - 1))}
+            >
+              <ChevronLeft size={14} /> Zurück
+            </button>
+            <span className="tiny muted">
+              Seite {scanPageIdx + 1} / {originalPages.length}
+              {currentOriginalPage ? ` · ${currentOriginalPage.filename}` : ''}
+            </span>
+            <button
+              className="btn btn-secondary btn-xs"
+              disabled={scanPageIdx >= originalPages.length - 1}
+              onClick={() => setScanPageIdx((i) => Math.min(originalPages.length - 1, i + 1))}
+            >
+              Weiter <ChevronRight size={14} />
+            </button>
+          </div>
+        )}
       </div>
 
-      {/* Main Sheet / Scan Canvas */}
+      {/* Main Sheet / Original Canvas (internally scrollable, chrome stays locked!) */}
       <div className={`stage-body ${displayMode === 'split' ? 'is-split' : ''}`}>
-        {(displayMode === 'scan' || displayMode === 'split') && originalImageUrl && (
+        {(displayMode === 'scan' || displayMode === 'split') && currentOriginalPage && (
           <div className="scan-canvas-wrap">
             <img
-              src={originalImageUrl}
-              alt="Original-Scan"
+              src={currentOriginalPage.url}
+              alt={currentOriginalPage.filename}
               className="scan-zoom-img"
               style={{ width: `${Math.round(zoom * 100)}%` }}
             />
@@ -817,7 +1213,12 @@ export const ScorePreview: React.FC<ScorePreviewProps> = ({
               </div>
             )}
             {error && <div className="alert-error">{error}</div>}
-            <div ref={containerRef} className="osmd-container" />
+            <div
+              ref={containerRef}
+              className="osmd-container clickable-score"
+              onClick={handleScoreClick}
+              title="Auf einen Takt tippen, um den Abspielbalken dorthin zu setzen"
+            />
           </div>
         )}
       </div>

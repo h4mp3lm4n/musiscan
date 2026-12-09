@@ -371,4 +371,29 @@ mod tests {
         assert!(xml.contains("<step>G</step>"));
         assert!(xml.contains("<beats>4</beats>"));
     }
+
+    #[test]
+    fn preserves_opening_backward_repeat_like_fur_elise() {
+        let syms = vec![
+            EncodedSymbol {
+                rhythm: "clef_G2".into(),
+                pitch: ".".into(),
+                lift: ".".into(),
+                articulation: ".".into(),
+                slur: ".".into(),
+                position: "upper".into(),
+            },
+            EncodedSymbol {
+                rhythm: "note_4".into(),
+                pitch: "E5".into(),
+                lift: "_".into(),
+                articulation: "_".into(),
+                slur: "_".into(),
+                position: "upper".into(),
+            },
+            EncodedSymbol::control("repeatEnd"),
+        ];
+        let xml = generate_musicxml(&syms, "Fuer Elise");
+        assert!(xml.contains("<repeat direction=\"backward\"/>"));
+    }
 }

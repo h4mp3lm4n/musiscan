@@ -31,13 +31,19 @@ impl SymbolChord {
         let mut order: Vec<String> = Vec::new();
         let mut buckets: HashMap<String, Vec<EncodedSymbol>> = HashMap::new();
         for sym in &self.symbols {
-            if !buckets.contains_key(&sym.position) {
-                order.push(sym.position.clone());
+            // Normalize missing position (".") on notes/rests to "upper" so notes in the
+            // same chord are never split into colliding voices on staff 1.
+            let norm_pos = if sym.position == NONOTE || sym.position.is_empty() {
+                "upper".to_string()
+            } else {
+                sym.position.clone()
+            };
+            if !buckets.contains_key(&norm_pos) {
+                order.push(norm_pos.clone());
             }
-            buckets
-                .entry(sym.position.clone())
-                .or_default()
-                .push(sym.clone());
+            let mut cloned = sym.clone();
+            cloned.position = norm_pos.clone();
+            buckets.entry(norm_pos).or_default().push(cloned);
         }
         let mut chords: Vec<SymbolChord> = order
             .into_iter()
@@ -355,11 +361,24 @@ fn find_division_and_nominators(groups: &[SymbolChord]) -> (i64, Vec<Rational>) 
     let mut common: u64 = 4;
     for d in &durations {
         if d.is_positive() {
-            common = lcm(common, d.den as u64);
+            let den = d.den as u64;
+            // Only factor denominators with standard musical prime factors (2, 3, 5, 7)
+            // so a noisy irregular tuplet never forces an inexact division truncation!
+            let mut rem = den;
+            for p in [2u64, 3, 5, 7] {
+                while rem % p == 0 {
+                    rem /= p;
+                }
+            }
+            if rem == 1 && den <= 256 {
+                let candidate = lcm(common, den);
+                if candidate <= 13440 {
+                    common = candidate;
+                }
+            }
         }
     }
-    // Cap absurd divisions if noisy tuplets happen
-    let division = (common.min(4096) as i64).max(4);
+    let division = (common as i64).max(4);
 
     let mut all_measures: Vec<Rational> = segments
         .iter()
@@ -557,6 +576,11 @@ fn build_note_chord(
         if back > 0 {
             items.push(MeasureItem::Backup(back));
         }
+    } else if chord_duration > largest_key {
+        let fwd = chord_duration.sub(largest_key).mul_int(division);
+        if fwd > 0 {
+            items.push(MeasureItem::Forward(fwd));
+        }
     }
 
     items
@@ -753,23 +777,18 @@ pub fn generate_musicxml(raw_symbols: &[EncodedSymbol], title: &str) -> String {
         .collect();
     let groups = split_mixed_chords(sorted_groups);
 
-    // Only emit repeat barlines if balanced across the piece (prevents playback glitches!)
-    let mut rep_starts = 0usize;
-    let mut rep_ends = 0usize;
-    for g in &groups {
+    // Preserve valid classical repeats (including a backward :| without an opening |: at bar 1,
+    // such as Für Elise!). Only skip an unclosed forward |: if there is no backward :| after it.
+    let mut has_any_repeat_end = false;
+    let mut last_repeat_end_idx: Option<usize> = None;
+    for (gi, g) in groups.iter().enumerate() {
         if let Some(first) = g.symbols.first() {
-            match first.rhythm.as_str() {
-                "repeatStart" => rep_starts += 1,
-                "repeatEnd" => rep_ends += 1,
-                "repeatEndStart" => {
-                    rep_ends += 1;
-                    rep_starts += 1;
-                }
-                _ => {}
+            if first.rhythm == "repeatEnd" || first.rhythm == "repeatEndStart" {
+                has_any_repeat_end = true;
+                last_repeat_end_idx = Some(gi);
             }
         }
     }
-    let keep_repeats = rep_starts > 0 && rep_starts == rep_ends;
 
     let (division, nominators) = find_division_and_nominators(&groups);
     let mut nominator = nominators.first().copied().unwrap_or(Rational::ONE);
@@ -819,7 +838,7 @@ pub fn generate_musicxml(raw_symbols: &[EncodedSymbol], title: &str) -> String {
         *rest_measures = 0;
     };
 
-    for group in &groups {
+    for (group_idx, group) in groups.iter().enumerate() {
         let Some(first) = group.symbols.first() else {
             continue;
         };
@@ -964,7 +983,9 @@ pub fn generate_musicxml(raw_symbols: &[EncodedSymbol], title: &str) -> String {
             if !cur.is_empty() {
                 close_measure(&mut measures, &mut cur, &mut clock, &mut rest_measures, nominator);
             }
-            if keep_repeats {
+            let can_open = has_any_repeat_end
+                && last_repeat_end_idx.map(|end_i| group_idx < end_i).unwrap_or(false);
+            if can_open {
                 cur.push(MeasureItem::Barline {
                     location: "left".into(),
                     style: Some("heavy-light".into()),
@@ -973,25 +994,22 @@ pub fn generate_musicxml(raw_symbols: &[EncodedSymbol], title: &str) -> String {
             }
             last_attr_idx = None;
         } else if rhythm == "repeatEnd" {
-            if keep_repeats {
-                cur.push(MeasureItem::Barline {
-                    location: "right".into(),
-                    style: Some("light-heavy".into()),
-                    repeat: Some("backward".into()),
-                });
-            }
+            cur.push(MeasureItem::Barline {
+                location: "right".into(),
+                style: Some("light-heavy".into()),
+                repeat: Some("backward".into()),
+            });
             close_measure(&mut measures, &mut cur, &mut clock, &mut rest_measures, nominator);
             last_attr_idx = None;
         } else if rhythm == "repeatEndStart" {
-            if keep_repeats {
-                cur.push(MeasureItem::Barline {
-                    location: "right".into(),
-                    style: Some("light-heavy".into()),
-                    repeat: Some("backward".into()),
-                });
-            }
+            cur.push(MeasureItem::Barline {
+                location: "right".into(),
+                style: Some("light-heavy".into()),
+                repeat: Some("backward".into()),
+            });
             close_measure(&mut measures, &mut cur, &mut clock, &mut rest_measures, nominator);
-            if keep_repeats {
+            let can_open = last_repeat_end_idx.map(|end_i| group_idx < end_i).unwrap_or(false);
+            if can_open {
                 cur.push(MeasureItem::Barline {
                     location: "left".into(),
                     style: Some("heavy-light".into()),
