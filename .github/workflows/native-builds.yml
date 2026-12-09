@@ -8,6 +8,7 @@ on:
       - "frontend/src-tauri/**"
       - "frontend/src/**"
       - "frontend/package.json"
+      - ".github/workflows/native-builds.yml"
 
 jobs:
   build-windows:
@@ -66,23 +67,28 @@ jobs:
         with:
           targets: aarch64-linux-android
 
-      - name: Setup Android SDK & NDK
-        uses: android-actions/setup-android@v3
-
-      - name: Install NDK
+      - name: Configure preinstalled Android SDK & NDK
         run: |
-          sdkmanager "ndk;26.3.11579264" "platforms;android-34" "build-tools;34.0.0"
-          echo "NDK_HOME=$ANDROID_HOME/ndk/26.3.11579264" >> $GITHUB_ENV
+          echo "ANDROID_HOME=${ANDROID_HOME:-/usr/local/lib/android/sdk}" >> $GITHUB_ENV
+          SDK_DIR="${ANDROID_HOME:-/usr/local/lib/android/sdk}"
+          NDK_DIR=$(ls -d "$SDK_DIR"/ndk/* 2>/dev/null | sort -V | tail -n 1)
+          if [ -z "$NDK_DIR" ]; then
+            yes | "$SDK_DIR/cmdline-tools/latest/bin/sdkmanager" "ndk;26.3.11579264"
+            NDK_DIR="$SDK_DIR/ndk/26.3.11579264"
+          fi
+          echo "NDK_HOME=$NDK_DIR" >> $GITHUB_ENV
+          echo "ANDROID_NDK_HOME=$NDK_DIR" >> $GITHUB_ENV
+          echo "Using SDK=$SDK_DIR NDK=$NDK_DIR"
 
       - name: Install frontend dependencies
         working-directory: frontend
         run: npm ci
 
-      - name: Initialize & Build Android APK (ARM64)
+      - name: Initialize & Build Installable Android APK (ARM64)
         working-directory: frontend
         run: |
           npx tauri android init --ci
-          npx tauri android build --apk --target aarch64
+          npx tauri android build --apk --debug --target aarch64
 
       - name: Upload Android APK Artifact
         uses: actions/upload-artifact@v4
