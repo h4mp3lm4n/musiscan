@@ -408,15 +408,35 @@ fn find_division_and_nominators(groups: &[SymbolChord]) -> (i64, Vec<Rational>) 
     if all_measures.is_empty() {
         return (division, vec![Rational::ONE; segments.len()]);
     }
-    all_measures.sort();
-    let mut following = all_measures[all_measures.len() / 2];
+    let pick_typical_measure = |vals: &[Rational]| -> Rational {
+        let mut counts: HashMap<Rational, usize> = HashMap::new();
+        for &v in vals {
+            *counts.entry(v).or_insert(0) += 1;
+        }
+        // Standard musical measure lengths (whole=4/4, 3/4=6/8, 1/2=2/4, 3/8, 9/8, 3/2=6/4)
+        let is_standard = |r: Rational| -> bool {
+            matches!(
+                (r.num, r.den),
+                (1, 1) | (3, 4) | (1, 2) | (3, 8) | (9, 8) | (3, 2) | (1, 4)
+            )
+        };
+        counts
+            .into_iter()
+            .max_by(|&(r1, c1), &(r2, c2)| {
+                c1.cmp(&c2)
+                    .then_with(|| is_standard(r1).cmp(&is_standard(r2)))
+                    .then_with(|| r2.cmp(&r1)) // on tie, prefer smaller (non-overfull) measure!
+            })
+            .map(|(r, _)| r)
+            .unwrap_or(Rational::ONE)
+    };
+
+    let mut following = pick_typical_measure(&all_measures);
 
     let mut nominators: Vec<Rational> = Vec::with_capacity(segments.len());
     for seg in segments.into_iter().rev() {
         if !seg.is_empty() {
-            let mut sorted = seg;
-            sorted.sort();
-            following = sorted[sorted.len() / 2];
+            following = pick_typical_measure(&seg);
         }
         nominators.push(following);
     }
