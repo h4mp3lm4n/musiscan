@@ -112,6 +112,15 @@ export interface OriginalPageAsset {
   filename: string;
 }
 
+export interface SetlistNavProps {
+  name: string;
+  index: number;
+  total: number;
+  onPrev: () => void;
+  onNext: () => void;
+  onExit: () => void;
+}
+
 interface ScorePreviewProps {
   title: string;
   musicXmlUrl: string | null;
@@ -121,6 +130,7 @@ interface ScorePreviewProps {
   canSwitchProject?: boolean;
   onOpenProjectPicker?: () => void;
   onOpenDetails?: () => void;
+  setlistNav?: SetlistNavProps | null;
 }
 
 function formatTime(sec: number): string {
@@ -206,6 +216,7 @@ export const ScorePreview: React.FC<ScorePreviewProps> = ({
   canSwitchProject = false,
   onOpenProjectPicker,
   onOpenDetails,
+  setlistNav = null,
 }) => {
   const stageRef = useRef<HTMLDivElement | null>(null);
   const containerRef = useRef<HTMLDivElement | null>(null);
@@ -901,6 +912,43 @@ export const ScorePreview: React.FC<ScorePreviewProps> = ({
     <div ref={stageRef} className={`practice-stage ${isFullscreen ? 'is-fullscreen' : ''}`}>
       {/* Ultra-Compact Pinned Controls */}
       <div className="stage-controls">
+        {/* Optional forScore-style Setlist Bar */}
+        {setlistNav && (
+          <div className="setlist-practice-bar">
+            <button
+              type="button"
+              className="btn-icon"
+              disabled={setlistNav.index <= 0}
+              onClick={setlistNav.onPrev}
+              title="Vorheriges Stück in Setlist"
+            >
+              <ChevronLeft size={15} />
+            </button>
+            <span className="tiny truncate">
+              Setlist: <strong>{setlistNav.name}</strong> ({setlistNav.index + 1}/{setlistNav.total})
+            </span>
+            <div className="row gap-1">
+              <button
+                type="button"
+                className="btn-icon"
+                disabled={setlistNav.index >= setlistNav.total - 1}
+                onClick={setlistNav.onNext}
+                title="Nächstes Stück in Setlist"
+              >
+                <ChevronRight size={15} />
+              </button>
+              <button
+                type="button"
+                className="btn-icon"
+                onClick={setlistNav.onExit}
+                title="Setlist-Modus verlassen"
+              >
+                <X size={13} />
+              </button>
+            </div>
+          </div>
+        )}
+
         {/* Row 1: Clickable Piece Switcher + View Mode + Zoom + Fullscreen */}
         <div className="stage-row-top">
           <div className="row gap-1" style={{ minWidth: 0, flex: '1 1 auto' }}>

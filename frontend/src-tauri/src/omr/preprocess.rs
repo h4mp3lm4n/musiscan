@@ -51,7 +51,7 @@ pub fn preprocess_sheet_to_gray(
             }
         }
     }
-    let uneven = (max_bg.saturating_sub(min_bg)) > 28 || max_bg < 225;
+    let uneven = (max_bg.saturating_sub(min_bg)) > 20 || max_bg < 238;
 
     let final_gray: GrayImage = if uneven {
         let mut out = GrayImage::new(gw, gh);
@@ -59,9 +59,9 @@ pub fn preprocess_sheet_to_gray(
             for x in 0..gw {
                 let fg = gray.get_pixel(x, y)[0] as f32;
                 let b = (bg.get_pixel(x, y)[0] as f32).max(16.0);
-                // Divide out uneven lighting gently without clipping thin barlines or dots
+                // Match 7e7443e's crisp ink-vs-paper contrast for smartphone photos
                 let norm = ((fg / b) * 255.0).clamp(0.0, 255.0);
-                let stretched = ((norm - 8.0) * (255.0 / 242.0)).clamp(0.0, 255.0) as u8;
+                let stretched = ((norm - 16.0) * (255.0 / 228.0)).clamp(0.0, 255.0) as u8;
                 out.put_pixel(x, y, Luma([stretched]));
             }
         }

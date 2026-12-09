@@ -888,43 +888,16 @@ fn repair_overfull_voice(
         }
     }
 
-    // Re-pack start times cleanly after any Pass 1/2 edits
-    let mut cur_t: i64 = 0;
-    for ev in events.iter_mut() {
-        if ev.start > cur_t && excess > 0 {
-            // Pull back unnecessary gaps if measure is still overfull
-            let shift = (ev.start - cur_t).min(excess);
-            ev.start -= shift;
-            excess -= shift;
-        }
-        if ev.start < cur_t {
-            ev.start = cur_t;
-        }
-        cur_t = ev.start + ev.dur;
-    }
-
-    // Pass 3: Hard barline clamp so NO note ever overflows past `expected_ticks`
-    for ev in events.iter_mut() {
-        if ev.dur > 0 && ev.start + ev.dur > expected_ticks {
-            let remaining = (expected_ticks - ev.start).max(1);
-            if remaining < ev.dur {
-                // Step down note_type visually when clamped to <= half
-                if remaining * 2 <= ev.dur {
-                    for n in &mut ev.notes {
-                        if let Some(nt) = n.note_type {
-                            n.note_type = Some(halve_note_type(nt));
-                        }
-                        n.dots = 0;
-                    }
-                }
-                ev.dur = remaining;
-                for n in &mut ev.notes {
-                    n.duration = Some(remaining);
-                }
+    // Re-pack start times cleanly after any Pass 1/2 edits (NEVER delete recognized notes!)
+    if excess == 0 {
+        let mut cur_t: i64 = 0;
+        for ev in events.iter_mut() {
+            if ev.start < cur_t {
+                ev.start = cur_t;
             }
+            cur_t = ev.start + ev.dur;
         }
     }
-    events.retain(|ev| ev.dur == 0 || ev.start < expected_ticks);
 }
 
 /// Applies standard MusicXML `<beam>` tags to consecutive 8th / 16th / 32nd notes within each beat group.

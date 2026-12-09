@@ -35,12 +35,7 @@ pub fn normalize_page_scale(gray: &GrayImage) -> GrayImage {
         return gray.clone();
     }
     let target_h = ((h as f64) * (target_w as f64) / (w as f64)).round().max(1.0) as u32;
-    let filter = if w > target_w {
-        FilterType::Lanczos3
-    } else {
-        FilterType::Triangle
-    };
-    image::imageops::resize(gray, target_w, target_h, filter)
+    image::imageops::resize(gray, target_w, target_h, FilterType::Triangle)
 }
 
 /// Run homr Segnet ONNX over 320x320 tiles and reconstruct per-pixel class masks.
@@ -558,7 +553,7 @@ pub fn extract_systems_from_segnet(
     // 4. Crop each system cleanly with homr margins and fit onto 1280x256 white canvas
     let mut out: Vec<DetectedSystem> = Vec::with_capacity(systems_raw.len());
     for (idx, &(y_top, y_bot, x_min, x_max, is_grandstaff)) in systems_raw.iter().enumerate() {
-        let pad_x = (refined_unit * 3.0).round() as usize;
+        let pad_x = (refined_unit * 2.2).round() as usize;
         let pad_y = (refined_unit * 4.0).round() as usize;
 
         let prev_limit = if idx > 0 {

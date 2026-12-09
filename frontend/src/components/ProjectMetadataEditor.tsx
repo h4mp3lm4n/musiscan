@@ -1,11 +1,24 @@
 import React, { useEffect, useMemo, useState } from 'react';
-import { Tag, User, Music, Plus, X, Check } from 'lucide-react';
+import { Tag, User, Music, Plus, X, Check, Star, KeyRound, StickyNote } from 'lucide-react';
 import type { LibraryTaxonomy, ProjectInfo } from '../types';
+
+const COMMON_KEYS = [
+  'C-Dur', 'G-Dur', 'D-Dur', 'A-Dur', 'E-Dur', 'H-Dur', 'F-Dur', 'B-Dur', 'Es-Dur', 'As-Dur',
+  'a-Moll', 'e-Moll', 'h-Moll', 'fis-Moll', 'cis-Moll', 'd-Moll', 'g-Moll', 'c-Moll', 'f-Moll',
+];
 
 interface ProjectMetadataEditorProps {
   project: ProjectInfo;
   taxonomy: LibraryTaxonomy;
-  onSave: (patch: { name?: string; artist?: string; genre?: string; tags?: string[] }) => Promise<void>;
+  onSave: (patch: {
+    name?: string;
+    artist?: string;
+    genre?: string;
+    tags?: string[];
+    musical_key?: string;
+    difficulty?: number;
+    notes?: string;
+  }) => Promise<void>;
 }
 
 export const ProjectMetadataEditor: React.FC<ProjectMetadataEditorProps> = ({
@@ -16,6 +29,9 @@ export const ProjectMetadataEditor: React.FC<ProjectMetadataEditorProps> = ({
   const [name, setName] = useState(project.name);
   const [artist, setArtist] = useState(project.artist);
   const [genre, setGenre] = useState(project.genre);
+  const [musicalKey, setMusicalKey] = useState(project.musical_key ?? '');
+  const [difficulty, setDifficulty] = useState(project.difficulty ?? 0);
+  const [notes, setNotes] = useState(project.notes ?? '');
   const [tags, setTags] = useState<string[]>(project.tags);
   const [tagInput, setTagInput] = useState('');
   const [saving, setSaving] = useState(false);
@@ -24,19 +40,33 @@ export const ProjectMetadataEditor: React.FC<ProjectMetadataEditorProps> = ({
     setName(project.name);
     setArtist(project.artist);
     setGenre(project.genre);
+    setMusicalKey(project.musical_key ?? '');
+    setDifficulty(project.difficulty ?? 0);
+    setNotes(project.notes ?? '');
     setTags(project.tags);
     setTagInput('');
-  }, [project.id, project.name, project.artist, project.genre, project.tags]);
+  }, [
+    project.id,
+    project.name,
+    project.artist,
+    project.genre,
+    project.musical_key,
+    project.difficulty,
+    project.notes,
+    project.tags,
+  ]);
 
   const dirty =
     name.trim() !== project.name ||
     artist.trim() !== project.artist ||
     genre.trim() !== project.genre ||
+    musicalKey.trim() !== (project.musical_key ?? '') ||
+    difficulty !== (project.difficulty ?? 0) ||
+    notes.trim() !== (project.notes ?? '') ||
     JSON.stringify(tags) !== JSON.stringify(project.tags);
 
   const normalizedSelected = useMemo(() => new Set(tags.map((t) => t.toLowerCase())), [tags]);
 
-  // Existing tags from library not yet selected, filtered by current input
   const suggestedTags = useMemo(() => {
     const q = tagInput.trim().toLowerCase();
     return taxonomy.tags.filter((t) => {
@@ -46,7 +76,6 @@ export const ProjectMetadataEditor: React.FC<ProjectMetadataEditorProps> = ({
     });
   }, [taxonomy.tags, normalizedSelected, tagInput]);
 
-  // Check if user typed something very close to an existing tag (prevents duplicates!)
   const similarExistingTag = useMemo(() => {
     const q = tagInput.trim().toLowerCase();
     if (q.length < 2) return null;
@@ -63,7 +92,6 @@ export const ProjectMetadataEditor: React.FC<ProjectMetadataEditorProps> = ({
   const addTag = (raw: string) => {
     const clean = raw.trim();
     if (!clean) return;
-    // Prefer canonical casing from taxonomy if an exact case-insensitive match exists
     const canonical =
       taxonomy.tags.find((t) => t.toLowerCase() === clean.toLowerCase()) ?? clean;
     if (!normalizedSelected.has(canonical.toLowerCase())) {
@@ -84,6 +112,9 @@ export const ProjectMetadataEditor: React.FC<ProjectMetadataEditorProps> = ({
         name: name.trim() || project.name,
         artist: artist.trim(),
         genre: genre.trim(),
+        musical_key: musicalKey.trim(),
+        difficulty,
+        notes: notes.trim(),
         tags,
       });
     } finally {
@@ -106,7 +137,7 @@ export const ProjectMetadataEditor: React.FC<ProjectMetadataEditorProps> = ({
 
         <label className="meta-field">
           <span className="tiny muted row gap-1">
-            <User size={12} /> Interpret / Komponist
+            <User size={12} /> Komponist / Interpret
           </span>
           <input
             type="text"
@@ -124,7 +155,7 @@ export const ProjectMetadataEditor: React.FC<ProjectMetadataEditorProps> = ({
 
         <label className="meta-field">
           <span className="tiny muted row gap-1">
-            <Music size={12} /> Art des Liedes
+            <Music size={12} /> Genre / Art
           </span>
           <input
             type="text"
@@ -139,7 +170,56 @@ export const ProjectMetadataEditor: React.FC<ProjectMetadataEditorProps> = ({
             ))}
           </datalist>
         </label>
+
+        <label className="meta-field">
+          <span className="tiny muted row gap-1">
+            <KeyRound size={12} /> Tonart
+          </span>
+          <input
+            type="text"
+            list="musiscan-keys"
+            value={musicalKey}
+            onChange={(e) => setMusicalKey(e.target.value)}
+            placeholder="z. B. e-Moll, C-Dur…"
+          />
+          <datalist id="musiscan-keys">
+            {COMMON_KEYS.map((k) => (
+              <option key={k} value={k} />
+            ))}
+          </datalist>
+        </label>
+
+        <div className="meta-field">
+          <span className="tiny muted">Schwierigkeit</span>
+          <div className="star-rating">
+            {[1, 2, 3, 4, 5].map((n) => (
+              <button
+                key={n}
+                type="button"
+                className={`star-btn ${n <= difficulty ? 'filled' : ''}`}
+                onClick={() => setDifficulty(n === difficulty ? 0 : n)}
+                title={`Schwierigkeit ${n}/5`}
+              >
+                <Star size={16} fill={n <= difficulty ? 'currentColor' : 'none'} />
+              </button>
+            ))}
+            {difficulty > 0 && <span className="tiny muted">{difficulty}/5</span>}
+          </div>
+        </div>
       </div>
+
+      <label className="meta-field">
+        <span className="tiny muted row gap-1">
+          <StickyNote size={12} /> Übe-Notizen &amp; Hinweise
+        </span>
+        <textarea
+          rows={2}
+          className="meta-textarea"
+          value={notes}
+          onChange={(e) => setNotes(e.target.value)}
+          placeholder="z. B. Takt 12–16 langsam üben, Pedal bei Akkordwechsel…"
+        />
+      </label>
 
       <div className="meta-tags-row">
         <div className="row gap-1 wrap">

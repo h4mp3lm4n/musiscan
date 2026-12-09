@@ -1,7 +1,7 @@
 export type EngineMode = 'hybrid' | 'audiveris' | 'standard' | 'pro';
 export type PageStatus = 'pending' | 'processing' | 'done' | 'error';
 export type SourceType = 'scan' | 'import';
-export type GroupByMode = 'none' | 'artist' | 'genre' | 'tag';
+export type GroupByMode = 'none' | 'setlist' | 'favorites' | 'artist' | 'genre' | 'tag';
 
 export interface EngineInfo {
   id: EngineMode;
@@ -25,6 +25,14 @@ export interface LibraryTaxonomy {
   artists: string[];
   genres: string[];
   tags: string[];
+}
+
+export interface SetlistInfo {
+  id: string;
+  name: string;
+  project_ids: string[];
+  created_at: string;
+  updated_at: string;
 }
 
 export interface PageInfo {
@@ -58,4 +66,9 @@ export interface ProjectInfo {
   has_merged_midi: boolean;
   total_measures: number;
   total_notes: number;
+  // forScore-inspired optional musical metadata
+  favorite?: boolean;
+  musical_key?: string;
+  difficulty?: number; // 0 = unset, 1..5
+  notes?: string;
 }

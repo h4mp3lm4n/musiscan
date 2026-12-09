@@ -6,7 +6,6 @@ import {
   FolderPlus,
   ImagePlus,
   Loader2,
-  Music2,
   Play,
   RefreshCw,
   Sparkles,
@@ -34,9 +33,14 @@ import {
   ChevronRight,
   X,
   Plus,
+  Star,
+  ListMusic,
+  LayoutGrid,
+  List,
 } from 'lucide-react';
 import { api, getBackendOrigin, setBackendOrigin } from './api';
 import { localStore } from './browser/localStore';
+import { forscoreStore } from './browser/forscoreStore';
 import { isTauriNative } from './native/tauriBridge';
 import { CameraModal } from './components/CameraModal';
 import { ProjectMetadataEditor } from './components/ProjectMetadataEditor';
@@ -47,6 +51,7 @@ import type {
   LibraryTaxonomy,
   PageInfo,
   ProjectInfo,
+  SetlistInfo,
   SystemCapabilities,
 } from './types';
 
@@ -93,10 +98,15 @@ export const App: React.FC = () => {
     pageMidi: string | null;
   }>({ mergedXml: null, mergedMidi: null, pageXml: null, pageMidi: null });
 
-  // Library filtering & grouping
+  // Library filtering, forScore Setlists & view mode
   const [groupBy, setGroupBy] = useState<GroupByMode>('none');
+  const [libraryLayout, setLibraryLayout] = useState<'list' | 'grid'>('list');
   const [searchQuery, setSearchQuery] = useState('');
   const [newProjectName, setNewProjectName] = useState('');
+  const [setlists, setSetlists] = useState<SetlistInfo[]>(() => forscoreStore.listSetlists());
+  const [newSetlistName, setNewSetlistName] = useState('');
+  const [activeSetlistId, setActiveSetlistId] = useState<string | null>(null);
+  const [setlistModalProjectId, setSetlistModalProjectId] = useState<string | null>(null);
 
   // Dedicated New-Scan multi-page staging queue (never mutates existing project or blocks between pages!)
   const [newScanTitle, setNewScanTitle] = useState('');
@@ -172,13 +182,14 @@ export const App: React.FC = () => {
           api.listProjects(),
           api.getTaxonomy(),
         ]);
+        const enriched = forscoreStore.enrichProjects(list);
         setBackendConnected(true);
         setCapabilities(caps);
         setSelectedEngine(caps.recommended_engine);
-        setProjects(list);
+        setProjects(enriched);
         setTaxonomy(tax);
-        setActiveProject(list[0] ?? null);
-        setSelectedPageId(list[0]?.pages[0]?.id ?? null);
+        setActiveProject(enriched[0] ?? null);
+        setSelectedPageId(enriched[0]?.pages[0]?.id ?? null);
         return;
       } catch {
         // Fallback to native / standalone mode
@@ -191,12 +202,13 @@ export const App: React.FC = () => {
       localStore.listProjects(),
       localStore.getTaxonomy(),
     ]);
+    const enriched = forscoreStore.enrichProjects(list);
     setCapabilities(localCaps);
     setSelectedEngine(localCaps.recommended_engine);
-    setProjects(list);
+    setProjects(enriched);
     setTaxonomy(tax);
-    setActiveProject(list[0] ?? null);
-    setSelectedPageId(list[0]?.pages[0]?.id ?? null);
+    setActiveProject(enriched[0] ?? null);
+    setSelectedPageId(enriched[0]?.pages[0]?.id ?? null);
   }, []);
 
   useEffect(() => {
@@ -272,13 +284,40 @@ export const App: React.FC = () => {
     void loadInitial();
   };
 
-  const syncProject = (updated: ProjectInfo) => {
+  const syncProject = (raw: ProjectInfo) => {
+    const updated = forscoreStore.enrichProjects([raw])[0];
     setActiveProject(updated);
     setProjects((prev) => {
       const exists = prev.some((p) => p.id === updated.id);
       if (!exists) return [updated, ...prev];
       return prev.map((p) => (p.id === updated.id ? updated : p));
     });
+  };
+
+  const toggleFavorite = (proj: ProjectInfo) => {
+    const nextFav = !proj.favorite;
+    forscoreStore.saveProjectMeta(proj.id, { favorite: nextFav });
+    setProjects((prev) => prev.map((p) => (p.id === proj.id ? { ...p, favorite: nextFav } : p)));
+    if (activeProject?.id === proj.id) {
+      setActiveProject((prev) => (prev ? { ...prev, favorite: nextFav } : null));
+    }
+  };
+
+  const handleCreateSetlist = (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!newSetlistName.trim()) return;
+    setSetlists(forscoreStore.createSetlist(newSetlistName));
+    setNewSetlistName('');
+  };
+
+  const startSetlistPractice = (sl: SetlistInfo, startProjectId?: string) => {
+    const validIds = sl.project_ids.filter((id) => projects.some((p) => p.id === id));
+    if (validIds.length === 0) return;
+    const firstId = startProjectId && validIds.includes(startProjectId) ? startProjectId : validIds[0];
+    const target = projects.find((p) => p.id === firstId);
+    if (!target) return;
+    setActiveSetlistId(sl.id);
+    openProjectIn(target, 'practice');
   };
 
   const handleInstallPwa = async () => {
@@ -567,17 +606,23 @@ export const App: React.FC = () => {
   const groupedProjects = useMemo(() => {
     const q = searchQuery.trim().toLowerCase();
     const filtered = projects.filter((p) => {
+      if (groupBy === 'favorites' && !p.favorite) return false;
       if (!q) return true;
       return (
         p.name.toLowerCase().includes(q) ||
         p.artist.toLowerCase().includes(q) ||
         p.genre.toLowerCase().includes(q) ||
+        (p.musical_key || '').toLowerCase().includes(q) ||
+        (p.notes || '').toLowerCase().includes(q) ||
         p.tags.some((t) => t.toLowerCase().includes(q))
       );
     });
 
     if (groupBy === 'none') {
       return [{ label: `Alle Stücke (${filtered.length})`, items: filtered }];
+    }
+    if (groupBy === 'favorites') {
+      return [{ label: `Favoriten (${filtered.length})`, items: filtered }];
     }
 
     const map = new Map<string, ProjectInfo[]>();
@@ -588,7 +633,7 @@ export const App: React.FC = () => {
     };
 
     for (const p of filtered) {
-      if (groupBy === 'artist') pushTo(p.artist.trim() || 'Ohne Interpret', p);
+      if (groupBy === 'artist') pushTo(p.artist.trim() || 'Ohne Komponist', p);
       else if (groupBy === 'genre') pushTo(p.genre.trim() || 'Ohne Kategorie', p);
       else if (groupBy === 'tag') {
         if (p.tags.length === 0) pushTo('Ohne Tag', p);
@@ -600,6 +645,23 @@ export const App: React.FC = () => {
       .sort(([a], [b]) => a.localeCompare(b, 'de'))
       .map(([label, items]) => ({ label, items }));
   }, [projects, searchQuery, groupBy]);
+
+  const activeSetlist = useMemo(
+    () => (activeSetlistId ? setlists.find((s) => s.id === activeSetlistId) ?? null : null),
+    [activeSetlistId, setlists]
+  );
+
+  const activeSetlistProjects = useMemo(() => {
+    if (!activeSetlist) return [];
+    return activeSetlist.project_ids
+      .map((id) => projects.find((p) => p.id === id))
+      .filter((p): p is ProjectInfo => !!p);
+  }, [activeSetlist, projects]);
+
+  const activeSetlistIndex = useMemo(() => {
+    if (!activeProject || activeSetlistProjects.length === 0) return -1;
+    return activeSetlistProjects.findIndex((p) => p.id === activeProject.id);
+  }, [activeProject, activeSetlistProjects]);
 
   const activeEngineInfo = capabilities?.engines.find((e) => e.id === selectedEngine);
 
@@ -630,9 +692,7 @@ export const App: React.FC = () => {
       {/* Compact Fixed Top Bar */}
       <header className="topbar">
         <div className="brand" onClick={() => setActiveTab('library')} style={{ cursor: 'pointer' }}>
-          <div className="brand-icon">
-            <Music2 size={18} />
-          </div>
+          <img src="./icon.png" alt="MusiScan Logo" className="brand-logo-img" />
           <div>
             <h1>MusiScan</h1>
             <span className="subtitle hide-xs">Noten-OCR &amp; Übe-Studio</span>
@@ -847,7 +907,9 @@ export const App: React.FC = () => {
                   {(
                     [
                       ['none', 'Alle'],
-                      ['artist', 'Interpret'],
+                      ['setlist', 'Setlists'],
+                      ['favorites', '★ Favoriten'],
+                      ['artist', 'Komponist'],
                       ['genre', 'Art'],
                       ['tag', 'Tags'],
                     ] as [GroupByMode, string][]
@@ -863,6 +925,27 @@ export const App: React.FC = () => {
                   ))}
                 </div>
 
+                {groupBy !== 'setlist' && (
+                  <div className="segmented" title="Ansicht wechseln">
+                    <button
+                      type="button"
+                      className={libraryLayout === 'list' ? 'active' : ''}
+                      onClick={() => setLibraryLayout('list')}
+                      title="forScore-Listenansicht"
+                    >
+                      <List size={14} />
+                    </button>
+                    <button
+                      type="button"
+                      className={libraryLayout === 'grid' ? 'active' : ''}
+                      onClick={() => setLibraryLayout('grid')}
+                      title="Kartenansicht"
+                    >
+                      <LayoutGrid size={14} />
+                    </button>
+                  </div>
+                )}
+
                 <form onSubmit={handleCreateProject} className="new-project-form">
                   <input
                     type="text"
@@ -877,7 +960,145 @@ export const App: React.FC = () => {
               </div>
             </section>
 
-            {projects.length === 0 ? (
+            {groupBy === 'setlist' ? (
+              <section className="card">
+                <div className="row between wrap gap-2">
+                  <div>
+                    <h3>Setlists &amp; Konzertprogramme</h3>
+                    <p className="muted tiny">
+                      Wie in forScore: Stücke zu Programmen bündeln und nahtlos nacheinander üben.
+                    </p>
+                  </div>
+                  <form onSubmit={handleCreateSetlist} className="new-project-form">
+                    <input
+                      type="text"
+                      placeholder="Neue Setlist (z. B. Konzert)…"
+                      value={newSetlistName}
+                      onChange={(e) => setNewSetlistName(e.target.value)}
+                    />
+                    <button type="submit" className="btn btn-primary btn-sm">
+                      <Plus size={14} /> Anlegen
+                    </button>
+                  </form>
+                </div>
+
+                <div className="setlist-stack">
+                  {setlists.map((sl) => {
+                    const slProjs = sl.project_ids
+                      .map((id) => projects.find((p) => p.id === id))
+                      .filter((p): p is ProjectInfo => !!p);
+                    return (
+                      <div key={sl.id} className="setlist-card">
+                        <div className="row between wrap gap-2">
+                          <div className="row gap-2">
+                            <ListMusic size={17} className="text-sky" />
+                            <strong>{sl.name}</strong>
+                            <span className="badge badge-pending">{slProjs.length} Stücke</span>
+                          </div>
+                          <div className="row gap-1">
+                            <button
+                              className="btn btn-primary btn-xs"
+                              disabled={slProjs.length === 0}
+                              onClick={() => startSetlistPractice(sl)}
+                            >
+                              <Play size={13} /> Programm starten
+                            </button>
+                            <button
+                              className="btn-icon danger-hover"
+                              onClick={() => setSetlists(forscoreStore.deleteSetlist(sl.id))}
+                              title="Setlist löschen"
+                            >
+                              <Trash2 size={14} />
+                            </button>
+                          </div>
+                        </div>
+
+                        {slProjs.length === 0 ? (
+                          <p className="muted tiny">
+                            Noch leer – wähle unten Stücke aus oder nutze das Setlist-Symbol in der
+                            Bibliothek.
+                          </p>
+                        ) : (
+                          <div className="forscore-list">
+                            {slProjs.map((sp, sIdx) => (
+                              <div key={sp.id} className="forscore-row">
+                                <span className="tiny muted" style={{ width: 20 }}>
+                                  {sIdx + 1}.
+                                </span>
+                                <div
+                                  className="forscore-row-main"
+                                  onClick={() => startSetlistPractice(sl, sp.id)}
+                                >
+                                  <strong className="truncate">{sp.name}</strong>
+                                  <span className="tiny muted truncate">
+                                    {sp.artist || 'Unbekannt'}
+                                    {sp.musical_key ? ` · ${sp.musical_key}` : ''}
+                                  </span>
+                                </div>
+                                <div className="row gap-1">
+                                  <button
+                                    className="btn-icon"
+                                    disabled={sIdx === 0}
+                                    onClick={() =>
+                                      setSetlists(forscoreStore.moveProjectInSetlist(sl.id, sIdx, -1))
+                                    }
+                                  >
+                                    <ArrowUp size={13} />
+                                  </button>
+                                  <button
+                                    className="btn-icon"
+                                    disabled={sIdx === slProjs.length - 1}
+                                    onClick={() =>
+                                      setSetlists(forscoreStore.moveProjectInSetlist(sl.id, sIdx, 1))
+                                    }
+                                  >
+                                    <ArrowDown size={13} />
+                                  </button>
+                                  <button
+                                    className="btn-icon danger-hover"
+                                    onClick={() =>
+                                      setSetlists(forscoreStore.toggleProjectInSetlist(sl.id, sp.id))
+                                    }
+                                    title="Aus Setlist entfernen"
+                                  >
+                                    <X size={13} />
+                                  </button>
+                                </div>
+                              </div>
+                            ))}
+                          </div>
+                        )}
+
+                        {/* Quick-add pieces dropdown */}
+                        <div className="row gap-1 wrap">
+                          <select
+                            className="audio-select"
+                            value=""
+                            onChange={(e) => {
+                              if (e.target.value) {
+                                setSetlists(
+                                  forscoreStore.toggleProjectInSetlist(sl.id, e.target.value)
+                                );
+                              }
+                            }}
+                          >
+                            <option value="">+ Stück zu „{sl.name}“ hinzufügen…</option>
+                            {projects
+                              .filter((p) => !sl.project_ids.includes(p.id))
+                              .map((p) => (
+                                <option key={p.id} value={p.id}>
+                                  {p.name}
+                                  {p.artist ? ` – ${p.artist}` : ''}
+                                </option>
+                              ))}
+                          </select>
+                        </div>
+                      </div>
+                    );
+                  })}
+                </div>
+              </section>
+            ) : projects.length === 0 ? (
               <section className="card empty-state">
                 <FileMusic size={38} className="muted" />
                 <h3>Noch keine Noten gespeichert</h3>
@@ -900,80 +1121,190 @@ export const App: React.FC = () => {
               groupedProjects.map((group) => (
                 <section key={group.label} className="library-section">
                   {groupBy !== 'none' && <h3 className="group-heading-lg">{group.label}</h3>}
-                  <div className="library-grid">
-                    {group.items.map((proj) => {
-                      const isSelected = activeProject?.id === proj.id;
-                      return (
-                        <div
-                          key={`${group.label}-${proj.id}`}
-                          className={`library-card ${isSelected ? 'selected' : ''}`}
-                        >
-                          <div className="row between" style={{ alignItems: 'flex-start' }}>
-                            <div style={{ minWidth: 0 }}>
-                              <strong className="library-card-title truncate">{proj.name}</strong>
-                              <div className="muted small truncate">
-                                {proj.artist || 'Unbekannter Interpret'}
-                                {proj.genre ? ` · ${proj.genre}` : ''}
+                  {group.items.length === 0 ? (
+                    <p className="muted small" style={{ padding: '0.5rem' }}>
+                      Keine Stücke in dieser Ansicht gefunden.
+                    </p>
+                  ) : libraryLayout === 'list' ? (
+                    <div className="forscore-list-card">
+                      {group.items.map((proj) => {
+                        const isSelected = activeProject?.id === proj.id;
+                        return (
+                          <div
+                            key={`${group.label}-${proj.id}`}
+                            className={`forscore-row ${isSelected ? 'selected' : ''}`}
+                          >
+                            <button
+                              type="button"
+                              className={`star-btn ${proj.favorite ? 'filled' : ''}`}
+                              onClick={() => toggleFavorite(proj)}
+                              title={proj.favorite ? 'Aus Favoriten entfernen' : 'Als Favorit markieren'}
+                            >
+                              <Star size={16} fill={proj.favorite ? 'currentColor' : 'none'} />
+                            </button>
+
+                            <div
+                              className="forscore-row-main"
+                              onClick={() => {
+                                setActiveSetlistId(null);
+                                openProjectIn(proj, 'practice');
+                              }}
+                            >
+                              <div className="row gap-1" style={{ minWidth: 0 }}>
+                                <strong className="truncate">{proj.name}</strong>
+                                {proj.musical_key && (
+                                  <span className="mini-key">{proj.musical_key}</span>
+                                )}
+                              </div>
+                              <div className="row gap-1 wrap tiny muted">
+                                <span className="truncate">
+                                  {proj.artist || 'Unbekannt'}
+                                  {proj.genre ? ` · ${proj.genre}` : ''}
+                                </span>
+                                {proj.has_merged_musicxml ? (
+                                  <span className="text-green">· {proj.total_measures} T.</span>
+                                ) : (
+                                  <span className="text-amber">· Vorlage</span>
+                                )}
+                                {proj.difficulty && proj.difficulty > 0 ? (
+                                  <span className="text-amber">
+                                    · {'★'.repeat(proj.difficulty)}
+                                  </span>
+                                ) : null}
                               </div>
                             </div>
-                            <button
-                              className="btn-icon danger-hover"
-                              title="Löschen"
-                              onClick={() => void handleDeleteProject(proj.id)}
-                            >
-                              <Trash2 size={15} />
-                            </button>
-                          </div>
 
-                          <div className="row gap-1 wrap">
-                            {proj.pages.length > 0 ? (
-                              <span className="badge badge-pending">
-                                Vorlage ({proj.pages.length} S.)
-                              </span>
-                            ) : (
-                              <span className="badge badge-pending">Ohne Vorlage</span>
-                            )}
-                            {proj.has_merged_musicxml ? (
-                              <span className="badge badge-done">
-                                <CheckCircle2 size={11} /> MusicXML ({proj.total_measures} T.)
-                              </span>
-                            ) : (
-                              <span className="badge badge-warn">
-                                <Clock size={11} /> Noch nicht erkannt
-                              </span>
-                            )}
-                            {proj.has_merged_midi && <span className="badge badge-done">MIDI</span>}
-                          </div>
-
-                          {proj.tags.length > 0 && (
-                            <div className="row gap-1 wrap">
-                              {proj.tags.map((t) => (
-                                <span key={t} className="mini-tag">
-                                  {t}
-                                </span>
-                              ))}
+                            <div className="row gap-1">
+                              <button
+                                className="btn-icon"
+                                onClick={() => setSetlistModalProjectId(proj.id)}
+                                title="Zu Setlist hinzufügen"
+                              >
+                                <ListMusic size={15} />
+                              </button>
+                              <button
+                                className="btn-icon"
+                                onClick={() => openProjectIn(proj, 'detail')}
+                                title="Details, Seiten & Metadaten"
+                              >
+                                <Edit3 size={15} />
+                              </button>
+                              <button
+                                className="btn btn-primary btn-xs"
+                                disabled={!proj.has_merged_musicxml && proj.pages.length === 0}
+                                onClick={() => {
+                                  setActiveSetlistId(null);
+                                  openProjectIn(proj, 'practice');
+                                }}
+                                title="Üben"
+                              >
+                                <Play size={13} />
+                              </button>
                             </div>
-                          )}
-
-                          <div className="library-card-actions">
-                            <button
-                              className="btn btn-primary btn-sm"
-                              disabled={!proj.has_merged_musicxml && proj.pages.length === 0}
-                              onClick={() => openProjectIn(proj, 'practice')}
-                            >
-                              <Play size={14} /> Üben
-                            </button>
-                            <button
-                              className="btn btn-secondary btn-sm"
-                              onClick={() => openProjectIn(proj, 'detail')}
-                            >
-                              <Edit3 size={14} /> Details
-                            </button>
                           </div>
-                        </div>
-                      );
-                    })}
-                  </div>
+                        );
+                      })}
+                    </div>
+                  ) : (
+                    <div className="library-grid">
+                      {group.items.map((proj) => {
+                        const isSelected = activeProject?.id === proj.id;
+                        return (
+                          <div
+                            key={`${group.label}-${proj.id}`}
+                            className={`library-card ${isSelected ? 'selected' : ''}`}
+                          >
+                            <div className="row between" style={{ alignItems: 'flex-start' }}>
+                              <div style={{ minWidth: 0 }}>
+                                <div className="row gap-1">
+                                  <button
+                                    type="button"
+                                    className={`star-btn ${proj.favorite ? 'filled' : ''}`}
+                                    onClick={() => toggleFavorite(proj)}
+                                  >
+                                    <Star size={14} fill={proj.favorite ? 'currentColor' : 'none'} />
+                                  </button>
+                                  <strong className="library-card-title truncate">
+                                    {proj.name}
+                                  </strong>
+                                </div>
+                                <div className="muted small truncate">
+                                  {proj.artist || 'Unbekannter Interpret'}
+                                  {proj.genre ? ` · ${proj.genre}` : ''}
+                                  {proj.musical_key ? ` · ${proj.musical_key}` : ''}
+                                </div>
+                              </div>
+                              <div className="row gap-1">
+                                <button
+                                  className="btn-icon"
+                                  onClick={() => setSetlistModalProjectId(proj.id)}
+                                  title="Zu Setlist hinzufügen"
+                                >
+                                  <ListMusic size={15} />
+                                </button>
+                                <button
+                                  className="btn-icon danger-hover"
+                                  title="Löschen"
+                                  onClick={() => void handleDeleteProject(proj.id)}
+                                >
+                                  <Trash2 size={15} />
+                                </button>
+                              </div>
+                            </div>
+
+                            <div className="row gap-1 wrap">
+                              {proj.pages.length > 0 ? (
+                                <span className="badge badge-pending">
+                                  Vorlage ({proj.pages.length} S.)
+                                </span>
+                              ) : (
+                                <span className="badge badge-pending">Ohne Vorlage</span>
+                              )}
+                              {proj.has_merged_musicxml ? (
+                                <span className="badge badge-done">
+                                  <CheckCircle2 size={11} /> MusicXML ({proj.total_measures} T.)
+                                </span>
+                              ) : (
+                                <span className="badge badge-warn">
+                                  <Clock size={11} /> Noch nicht erkannt
+                                </span>
+                              )}
+                              {proj.has_merged_midi && <span className="badge badge-done">MIDI</span>}
+                            </div>
+
+                            {proj.tags.length > 0 && (
+                              <div className="row gap-1 wrap">
+                                {proj.tags.map((t) => (
+                                  <span key={t} className="mini-tag">
+                                    {t}
+                                  </span>
+                                ))}
+                              </div>
+                            )}
+
+                            <div className="library-card-actions">
+                              <button
+                                className="btn btn-primary btn-sm"
+                                disabled={!proj.has_merged_musicxml && proj.pages.length === 0}
+                                onClick={() => {
+                                  setActiveSetlistId(null);
+                                  openProjectIn(proj, 'practice');
+                                }}
+                              >
+                                <Play size={14} /> Üben
+                              </button>
+                              <button
+                                className="btn btn-secondary btn-sm"
+                                onClick={() => openProjectIn(proj, 'detail')}
+                              >
+                                <Edit3 size={14} /> Details
+                              </button>
+                            </div>
+                          </div>
+                        );
+                      })}
+                    </div>
+                  )}
                 </section>
               ))
             )}
@@ -1377,9 +1708,15 @@ export const App: React.FC = () => {
                 project={activeProject}
                 taxonomy={taxonomy}
                 onSave={async (patch) => {
+                  const { musical_key, difficulty, notes, ...basePatch } = patch;
+                  forscoreStore.saveProjectMeta(activeProject.id, {
+                    musical_key,
+                    difficulty,
+                    notes,
+                  });
                   const updated = backendConnected
-                    ? await api.updateProject(activeProject.id, patch)
-                    : await localStore.updateProject(activeProject.id, patch);
+                    ? await api.updateProject(activeProject.id, basePatch)
+                    : await localStore.updateProject(activeProject.id, basePatch);
                   syncProject(updated);
                   void refreshTaxonomy(backendConnected);
                 }}
@@ -1406,6 +1743,24 @@ export const App: React.FC = () => {
               canSwitchProject={projects.length > 1}
               onOpenProjectPicker={() => setShowProjectPicker(true)}
               onOpenDetails={() => setActiveTab('detail')}
+              setlistNav={
+                activeSetlist && activeSetlistIndex >= 0
+                  ? {
+                      name: activeSetlist.name,
+                      index: activeSetlistIndex,
+                      total: activeSetlistProjects.length,
+                      onPrev: () => {
+                        const prev = activeSetlistProjects[activeSetlistIndex - 1];
+                        if (prev) openProjectIn(prev, 'practice');
+                      },
+                      onNext: () => {
+                        const next = activeSetlistProjects[activeSetlistIndex + 1];
+                        if (next) openProjectIn(next, 'practice');
+                      },
+                      onExit: () => setActiveSetlistId(null),
+                    }
+                  : null
+              }
             />
           ) : (
             <div className="view-scroll">
@@ -1561,6 +1916,44 @@ export const App: React.FC = () => {
               alt={originalPages[lightboxPageIdx].filename}
               style={{ width: `${Math.round(lightboxZoom * 100)}%`, maxWidth: 'none' }}
             />
+          </div>
+        </div>
+      )}
+
+      {/* Setlist Quick-Assign Modal (forScore style) */}
+      {setlistModalProjectId && (
+        <div className="modal-backdrop" onClick={() => setSetlistModalProjectId(null)}>
+          <div className="modal-card picker-modal" onClick={(e) => e.stopPropagation()}>
+            <div className="modal-header">
+              <strong>Zu Setlist hinzufügen</strong>
+              <button className="btn-icon" onClick={() => setSetlistModalProjectId(null)}>
+                <X size={18} />
+              </button>
+            </div>
+            <div className="picker-list">
+              {setlists.map((sl) => {
+                const included = sl.project_ids.includes(setlistModalProjectId);
+                return (
+                  <button
+                    key={sl.id}
+                    type="button"
+                    className={`picker-item ${included ? 'active' : ''}`}
+                    onClick={() =>
+                      setSetlists(
+                        forscoreStore.toggleProjectInSetlist(sl.id, setlistModalProjectId)
+                      )
+                    }
+                  >
+                    <div className="row gap-2">
+                      <ListMusic size={16} className="text-sky" />
+                      <strong>{sl.name}</strong>
+                      <span className="tiny muted">({sl.project_ids.length})</span>
+                    </div>
+                    {included && <CheckCircle2 size={16} className="text-green" />}
+                  </button>
+                );
+              })}
+            </div>
           </div>
         </div>
       )}

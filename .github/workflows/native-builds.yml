@@ -92,33 +92,37 @@ jobs:
         working-directory: frontend
         run: |
           npx tauri android init --ci
+          npx tauri icon src-tauri/icons/icon.png
+
+          # Auto-increment Android versionCode per CI build so in-place APK updates always succeed
+          GRADLE_FILE="src-tauri/gen/android/app/build.gradle.kts"
+          RUN_NUM="${{ github.run_number }}"
+          sed -i "s|versionCode = .*|versionCode = ${RUN_NUM}|" "$GRADLE_FILE"
+          sed -i "s|versionName = .*|versionName = \"0.3.${RUN_NUM}\"|" "$GRADLE_FILE"
 
           # Add official Microsoft ONNX Runtime 1.22.0 Android AAR via Gradle (avoids curl 429 rate-limits)
-          GRADLE_FILE="src-tauri/gen/android/app/build.gradle.kts"
           if ! grep -q "onnxruntime-android" "$GRADLE_FILE"; then
             sed -i 's|dependencies {|dependencies {\n    implementation("com.microsoft.onnxruntime:onnxruntime-android:1.22.0")|' "$GRADLE_FILE"
           fi
-          grep -A 5 "dependencies {" "$GRADLE_FILE"
+          grep -E "versionCode|versionName|onnxruntime-android" "$GRADLE_FILE"
 
           # Ensure Android CAMERA permission is declared in AndroidManifest.xml
           MANIFEST="src-tauri/gen/android/app/src/main/AndroidManifest.xml"
           if ! grep -q "android.permission.CAMERA" "$MANIFEST"; then
             sed -i 's|<uses-permission android:name="android.permission.INTERNET" />|<uses-permission android:name="android.permission.INTERNET" />\n    <uses-permission android:name="android.permission.CAMERA" />\n    <uses-feature android:name="android.hardware.camera" android:required="false" />|' "$MANIFEST"
           fi
-          cat "$MANIFEST"
 
           npx tauri android build --apk --target aarch64
 
-          # Align & sign the optimized Release APK with a test keystore so Android installs it directly
+          # Align & sign with PERSISTENT repository keystore so future APKs update in-place without uninstall!
           BUILD_TOOLS=$(ls -d "$ANDROID_HOME"/build-tools/* | sort -V | tail -n 1)
           UNSIGNED_APK=$(find src-tauri/gen/android/app/build/outputs/apk -name "*release*.apk" | head -n 1)
           echo "Unsigned Release APK: $UNSIGNED_APK"
-          keytool -genkeypair -v -keystore /tmp/musiscan-release.keystore -storepass musiscan -keypass musiscan -alias musiscan -keyalg RSA -keysize 2048 -validity 10000 -dname "CN=MusiScan,O=MusiScan,C=DE"
           mkdir -p src-tauri/gen/android/app/build/outputs/apk/signed
           ALIGNED_APK="src-tauri/gen/android/app/build/outputs/apk/signed/MusiScan-arm64-aligned.apk"
           SIGNED_APK="src-tauri/gen/android/app/build/outputs/apk/signed/MusiScan-Android-arm64.apk"
           "$BUILD_TOOLS/zipalign" -f -p 4 "$UNSIGNED_APK" "$ALIGNED_APK"
-          "$BUILD_TOOLS/apksigner" sign --ks /tmp/musiscan-release.keystore --ks-pass pass:musiscan --key-pass pass:musiscan --ks-key-alias musiscan --out "$SIGNED_APK" "$ALIGNED_APK"
+          "$BUILD_TOOLS/apksigner" sign --ks src-tauri/android-signing/musiscan.keystore --ks-pass pass:musiscan2026 --key-pass pass:musiscan2026 --ks-key-alias musiscan --out "$SIGNED_APK" "$ALIGNED_APK"
           "$BUILD_TOOLS/apksigner" verify --verbose "$SIGNED_APK"
           rm -f "$ALIGNED_APK"
           ls -lh "$SIGNED_APK"
