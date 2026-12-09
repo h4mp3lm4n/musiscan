@@ -1530,9 +1530,11 @@ fn add_or_merge_barline(
 
 /// Converts a sequence of homr EncodedSymbols into a clean, beamed, measure-validated MusicXML 4.0 document.
 pub fn generate_musicxml(raw_symbols: &[EncodedSymbol], title: &str) -> String {
-    let mut cleaned = remove_duplicated_symbols(raw_symbols, true);
-    let has_two_staves = cleaned.iter().any(|s| is_lower_position(&s.position));
-    normalize_grandstaff_clefs(&mut cleaned, has_two_staves);
+    let mut normalized_raw = raw_symbols.to_vec();
+    let has_two_staves = normalized_raw.iter().any(|s| is_lower_position(&s.position));
+    // Must run BEFORE remove_duplicated_symbols, which strips repeated clefs on systems 2..N!
+    normalize_grandstaff_clefs(&mut normalized_raw, has_two_staves);
+    let cleaned = remove_duplicated_symbols(&normalized_raw, true);
 
     let raw_groups = group_into_chords_raw(&cleaned);
     let sorted_groups: Vec<SymbolChord> = raw_groups
