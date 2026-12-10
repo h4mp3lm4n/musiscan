@@ -21,6 +21,11 @@ import {
   ChevronRight,
   ChevronDown,
   SlidersHorizontal,
+  Layers,
+  Eye,
+  EyeOff,
+  Volume2,
+  VolumeX,
   X,
 } from 'lucide-react';
 import { api } from '../api';
@@ -97,6 +102,16 @@ interface StepNote {
   midi: number;
   durationBeats: number;
   velocity: number;
+  staffKey: number;
+}
+
+interface StaffTrackInfo {
+  staffKey: number;
+  instrumentIdx: number;
+  staffIdx: number;
+  label: string;
+  visible: boolean;
+  muted: boolean;
 }
 
 interface PlaybackStep {
@@ -260,6 +275,9 @@ export const ScorePreview: React.FC<ScorePreviewProps> = ({
   const [scanPageIdx, setScanPageIdx] = useState(0);
   const [isFullscreen, setIsFullscreen] = useState(false);
   const [showAudioSettings, setShowAudioSettings] = useState(false);
+  const [showVoiceMixer, setShowVoiceMixer] = useState(false);
+  const [staffTracks, setStaffTracks] = useState<StaffTrackInfo[]>([]);
+  const audibleStaffKeysRef = useRef<Set<number>>(new Set());
   const [zoomMode, setZoomMode] = useState<'auto' | 'manual'>('auto');
   const [zoom, setZoom] = useState(() => computeSmartZoom(window.innerWidth));
 
@@ -286,6 +304,16 @@ export const ScorePreview: React.FC<ScorePreviewProps> = ({
   useEffect(() => {
     bpmRef.current = bpm;
   }, [bpm]);
+
+  useEffect(() => {
+    const audible = new Set<number>();
+    for (const tr of staffTracks) {
+      if (tr.visible && !tr.muted) {
+        audible.add(tr.staffKey);
+      }
+    }
+    audibleStaffKeysRef.current = audible;
+  }, [staffTracks]);
 
   useEffect(() => {
     loopStartRef.current = loopStartIdx;
@@ -471,7 +499,12 @@ export const ScorePreview: React.FC<ScorePreviewProps> = ({
         if (cumBeat + durBeats > maxBeats) {
           maxBeats = cumBeat + durBeats;
         }
-        stepNotes.push({ midi, durationBeats: durBeats, velocity: 90 });
+        stepNotes.push({
+          midi,
+          durationBeats: durBeats,
+          velocity: 90,
+          staffKey: n.ParentStaff?.idInMusicSheet ?? 0,
+        });
       }
 
       if (cumBeat > maxBeats) maxBeats = cumBeat + 0.5;
@@ -504,6 +537,8 @@ export const ScorePreview: React.FC<ScorePreviewProps> = ({
     setLoopStartIdx(null);
     setLoopEndIdx(null);
     setLoopEnabled(false);
+    setStaffTracks([]);
+    setShowVoiceMixer(false);
 
     if (!musicXmlUrl || displayMode === 'scan' || !containerRef.current) return;
 
@@ -583,6 +618,41 @@ export const ScorePreview: React.FC<ScorePreviewProps> = ({
         if (scoreBpm && scoreBpm >= 40 && scoreBpm <= 220) {
           setBpm(Math.round(scoreBpm));
         }
+
+        // Discover individual staves / voices for one-hand piano & choir practice (hide / mute / solo)
+        const instruments = osmd.Sheet?.Instruments ?? [];
+        const discoveredTracks: StaffTrackInfo[] = [];
+        instruments.forEach((inst, instIdx) => {
+          const rawName = (inst.Name || '').trim();
+          const cleanName =
+            rawName && rawName.toLowerCase() !== 'part 1'
+              ? rawName
+              : instruments.length === 1 && inst.Staves.length === 2
+                ? 'Klavier'
+                : `Stimme ${instIdx + 1}`;
+          inst.Staves.forEach((st, stIdx) => {
+            let label = cleanName;
+            if (inst.Staves.length === 2) {
+              if (instruments.length === 1) {
+                label = stIdx === 0 ? 'Rechte Hand' : 'Linke Hand';
+              } else {
+                label = `${cleanName} (${stIdx === 0 ? 'RH' : 'LH'})`;
+              }
+            } else if (inst.Staves.length > 2) {
+              label = `${cleanName} ${stIdx + 1}`;
+            }
+            discoveredTracks.push({
+              staffKey: st.idInMusicSheet,
+              instrumentIdx: instIdx,
+              staffIdx: stIdx,
+              label,
+              visible: st.Visible !== false,
+              muted: false,
+            });
+          });
+        });
+        setStaffTracks(discoveredTracks);
+        audibleStaffKeysRef.current = new Set(discoveredTracks.map((t) => t.staffKey));
 
         const { steps, maxBeats, maxMeasure } = extractStepsFromOsmd(osmd);
         stepsRef.current = steps;
@@ -666,12 +736,18 @@ export const ScorePreview: React.FC<ScorePreviewProps> = ({
   };
 
   const triggerStepNotes = (notes: StepNote[]) => {
+    const audible = audibleStaffKeysRef.current;
+    const activeNotes = audible.size > 0 || staffTracks.length > 0
+      ? notes.filter((n) => audible.has(n.staffKey))
+      : notes;
+    if (activeNotes.length === 0) return;
+
     const secPerBeat = 60 / bpmRef.current;
     const sf = soundfontRef.current;
 
     if (sf && audioCtxRef.current) {
       const now = audioCtxRef.current.currentTime;
-      for (const n of notes) {
+      for (const n of activeNotes) {
         sf.start({
           note: n.midi,
           velocity: n.velocity,
@@ -680,13 +756,113 @@ export const ScorePreview: React.FC<ScorePreviewProps> = ({
         });
       }
     } else if (fallbackSynthRef.current) {
-      for (const n of notes) {
+      for (const n of activeNotes) {
         const freq = Tone.Frequency(n.midi, 'midi').toFrequency();
         fallbackSynthRef.current.triggerAttackRelease(
           freq,
           Math.max(0.08, n.durationBeats * secPerBeat)
         );
       }
+    }
+  };
+
+  /** Apply visual staff visibility changes directly to OSMD and re-sync the playback cursor. */
+  const applyStaffVisibilityToOsmd = (nextTracks: StaffTrackInfo[]) => {
+    const osmd = osmdRef.current;
+    if (!osmd?.Sheet?.Instruments) return;
+    const wasPlaying = playingRef.current;
+    const anchorMeasure = stepsRef.current[stepIndexRef.current]?.measureNumber ?? currentMeasure;
+    if (wasPlaying) {
+      stopPlayback(false);
+    }
+
+    const visByKey = new Map<number, boolean>(nextTracks.map((t) => [t.staffKey, t.visible]));
+    for (const inst of osmd.Sheet.Instruments) {
+      let anyVisible = false;
+      for (const st of inst.Staves) {
+        const v = visByKey.get(st.idInMusicSheet) ?? true;
+        st.Visible = v;
+        if (v) anyVisible = true;
+      }
+      inst.Visible = anyVisible;
+    }
+
+    try {
+      osmd.render();
+      const { steps, maxBeats, maxMeasure } = extractStepsFromOsmd(osmd);
+      stepsRef.current = steps;
+      totalBeatsRef.current = maxBeats;
+      setTotalBeats(maxBeats);
+      setStepCount(steps.length);
+      setTotalMeasures(maxMeasure);
+      setLoopStartIdx(null);
+      setLoopEndIdx(null);
+      setLoopEnabled(false);
+
+      const resumeIdx = Math.max(
+        0,
+        steps.findIndex((s) => s.measureNumber >= anchorMeasure)
+      );
+      stepIndexRef.current = resumeIdx;
+      setCurrentStepIdx(resumeIdx);
+      setCurrentBeat(steps[resumeIdx]?.beat ?? 0);
+      setCurrentMeasure(steps[resumeIdx]?.measureNumber ?? 1);
+      moveOsmdCursorToStep(resumeIdx);
+    } catch {
+      // ignore transient render error
+    }
+  };
+
+  const handleToggleTrackVisible = (staffKey: number) => {
+    const visibleCount = staffTracks.filter((t) => t.visible).length;
+    const target = staffTracks.find((t) => t.staffKey === staffKey);
+    if (!target) return;
+    if (target.visible && visibleCount <= 1) return; // Always keep >= 1 staff visible!
+
+    const nextTracks = staffTracks.map((t) =>
+      t.staffKey === staffKey ? { ...t, visible: !t.visible } : t
+    );
+    setStaffTracks(nextTracks);
+    applyStaffVisibilityToOsmd(nextTracks);
+  };
+
+  const handleToggleTrackMute = (staffKey: number) => {
+    setStaffTracks((prev) =>
+      prev.map((t) => (t.staffKey === staffKey ? { ...t, muted: !t.muted } : t))
+    );
+  };
+
+  const handleSoloTrack = (staffKey: number) => {
+    const target = staffTracks.find((t) => t.staffKey === staffKey);
+    if (!target) return;
+    const isAlreadySolo =
+      target.visible &&
+      !target.muted &&
+      staffTracks.every((t) => t.staffKey === staffKey || t.muted || !t.visible);
+
+    let needVisualRender = false;
+    const nextTracks = staffTracks.map((t) => {
+      if (isAlreadySolo) {
+        return { ...t, muted: false };
+      }
+      if (t.staffKey === staffKey) {
+        if (!t.visible) needVisualRender = true;
+        return { ...t, visible: true, muted: false };
+      }
+      return { ...t, muted: true };
+    });
+    setStaffTracks(nextTracks);
+    if (needVisualRender) {
+      applyStaffVisibilityToOsmd(nextTracks);
+    }
+  };
+
+  const handleResetTracks = () => {
+    const anyHidden = staffTracks.some((t) => !t.visible);
+    const nextTracks = staffTracks.map((t) => ({ ...t, visible: true, muted: false }));
+    setStaffTracks(nextTracks);
+    if (anyHidden) {
+      applyStaffVisibilityToOsmd(nextTracks);
     }
   };
 
@@ -1212,16 +1388,114 @@ export const ScorePreview: React.FC<ScorePreviewProps> = ({
               )}
             </div>
 
+            {/* Voices / Hands Toggle (Choir SATB, Vocal+Piano, Piano RH/LH one-hand practice) */}
+            {staffTracks.length >= 2 && (
+              <button
+                type="button"
+                className={`btn btn-secondary btn-xs ${
+                  showVoiceMixer || staffTracks.some((t) => !t.visible || t.muted)
+                    ? 'active-chip'
+                    : ''
+                }`}
+                onClick={() => {
+                  setShowVoiceMixer((v) => !v);
+                  setShowAudioSettings(false);
+                }}
+                title="Stimmen & Hände ein-/ausblenden oder stummschalten (Chor & einhändiges Üben)"
+              >
+                <Layers size={13} />
+                <span className="hide-xs tiny">Stimmen</span>
+                {staffTracks.some((t) => !t.visible || t.muted) && (
+                  <span className="tiny">
+                    {staffTracks.filter((t) => t.visible && !t.muted).length}/{staffTracks.length}
+                  </span>
+                )}
+              </button>
+            )}
+
             {/* Toggle BPM / Instrument / Export drawer on mobile, inline on wide desktop */}
             <button
               type="button"
               className={`btn btn-secondary btn-xs ${showAudioSettings ? 'active-chip' : ''}`}
-              onClick={() => setShowAudioSettings((v) => !v)}
+              onClick={() => {
+                setShowAudioSettings((v) => !v);
+                setShowVoiceMixer(false);
+              }}
               title="Tempo (BPM), Instrument & Export"
             >
               <SlidersHorizontal size={13} />
               <span className="tiny">{bpm}</span>
             </button>
+          </div>
+        )}
+
+        {/* Collapsible Voice / Hand Mixer (Hide, Mute, Solo per staff) */}
+        {musicXmlUrl && displayMode !== 'scan' && showVoiceMixer && staffTracks.length >= 2 && (
+          <div className="voice-mixer-drawer">
+            <div className="voice-mixer-list">
+              {staffTracks.map((tr) => {
+                const visibleCount = staffTracks.filter((x) => x.visible).length;
+                const isLastVisible = tr.visible && visibleCount <= 1;
+                const isSolo =
+                  tr.visible &&
+                  !tr.muted &&
+                  staffTracks.every((x) => x.staffKey === tr.staffKey || x.muted || !x.visible);
+                return (
+                  <div
+                    key={tr.staffKey}
+                    className={`voice-pill ${!tr.visible ? 'is-hidden' : tr.muted ? 'is-muted' : ''}`}
+                  >
+                    <span className="voice-pill-name">{tr.label}</span>
+                    <button
+                      type="button"
+                      className={`voice-pill-btn ${tr.visible ? 'on' : ''}`}
+                      disabled={isLastVisible}
+                      onClick={() => handleToggleTrackVisible(tr.staffKey)}
+                      title={
+                        isLastVisible
+                          ? 'Mindestens eine Stimme muss sichtbar bleiben'
+                          : tr.visible
+                            ? `${tr.label} im Notenbild ausblenden`
+                            : `${tr.label} im Notenbild einblenden`
+                      }
+                    >
+                      {tr.visible ? <Eye size={13} /> : <EyeOff size={13} />}
+                    </button>
+                    <button
+                      type="button"
+                      className={`voice-pill-btn ${tr.visible && !tr.muted ? 'on' : ''}`}
+                      disabled={!tr.visible}
+                      onClick={() => handleToggleTrackMute(tr.staffKey)}
+                      title={
+                        tr.muted
+                          ? `${tr.label} beim Abspielen einschalten`
+                          : `${tr.label} beim Abspielen stummschalten`
+                      }
+                    >
+                      {tr.visible && !tr.muted ? <Volume2 size={13} /> : <VolumeX size={13} />}
+                    </button>
+                    <button
+                      type="button"
+                      className={`voice-pill-btn solo ${isSolo ? 'solo-on' : ''}`}
+                      onClick={() => handleSoloTrack(tr.staffKey)}
+                      title={isSolo ? 'Solo aufheben (alle Stimmen an)' : `Nur ${tr.label} anhören (Solo)`}
+                    >
+                      S
+                    </button>
+                  </div>
+                );
+              })}
+            </div>
+            {staffTracks.some((t) => !t.visible || t.muted) && (
+              <button
+                type="button"
+                className="btn btn-secondary btn-xs"
+                onClick={handleResetTracks}
+                title="Alle Stimmen wieder einblenden & einschalten"
+              >
+                Alle an
+              </button>
+            )}
           </div>
         )}
 

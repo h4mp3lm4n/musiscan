@@ -741,6 +741,87 @@ h1, h2, h3, p {
   padding: 0.45rem 0.65rem;
 }
 
+.voice-mixer-drawer {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.5rem;
+  flex-wrap: wrap;
+  background: var(--bg);
+  border: 1px solid var(--border);
+  border-radius: 9px;
+  padding: 0.4rem 0.55rem;
+}
+
+.voice-mixer-list {
+  display: flex;
+  align-items: center;
+  gap: 0.4rem;
+  flex-wrap: wrap;
+}
+
+.voice-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.25rem;
+  background: rgba(30, 41, 59, 0.85);
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  padding: 0.2rem 0.35rem 0.2rem 0.55rem;
+  font-size: 0.78rem;
+  color: var(--text);
+  transition: opacity 0.15s ease, border-color 0.15s ease;
+}
+
+.voice-pill.is-hidden {
+  opacity: 0.5;
+  border-style: dashed;
+}
+
+.voice-pill.is-muted .voice-pill-name {
+  opacity: 0.65;
+  text-decoration: line-through;
+}
+
+.voice-pill-name {
+  font-weight: 600;
+  margin-right: 0.15rem;
+  white-space: nowrap;
+}
+
+.voice-pill-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 24px;
+  height: 24px;
+  border-radius: 6px;
+  border: 1px solid transparent;
+  background: rgba(15, 23, 42, 0.55);
+  color: var(--muted);
+  cursor: pointer;
+  padding: 0;
+  font-size: 0.7rem;
+  font-weight: 700;
+}
+
+.voice-pill-btn.on {
+  color: #38bdf8;
+  background: rgba(2, 132, 199, 0.18);
+  border-color: rgba(56, 189, 248, 0.32);
+}
+
+.voice-pill-btn.solo.solo-on {
+  color: #fbbf24;
+  background: rgba(245, 158, 11, 0.2);
+  border-color: rgba(251, 191, 36, 0.5);
+}
+
+.voice-pill-btn:disabled {
+  opacity: 0.35;
+  cursor: not-allowed;
+}
+
 /* Dedicated New Scan Hero */
 .scan-hero {
   display: flex;
