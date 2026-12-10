@@ -1105,8 +1105,17 @@ fn finalize_measure(
             .map(|e| e.start + e.dur)
             .max()
             .unwrap_or(0);
-        // Split whenever a measure clearly exceeds a single bar (> 1.33x expected_ticks, e.g. 2+ merged bars)
-        if max_end <= expected_ticks + (expected_ticks / 3) {
+        // Only split into multiple measures if BOTH the end timestamp AND actual note/rest
+        // durations in at least one staff genuinely exceed a single bar (> 1.33x expected_ticks).
+        // This prevents a single 4/4 bar with spurious `<forward>` gaps from being split in two!
+        let mut dur_by_voice: HashMap<(u8, u8), i64> = HashMap::new();
+        for e in &remaining {
+            *dur_by_voice.entry((e.staff, e.voice)).or_insert(0) += e.dur;
+        }
+        let max_real_dur = dur_by_voice.values().copied().max().unwrap_or(0);
+        if max_end <= expected_ticks + (expected_ticks / 3)
+            || max_real_dur <= expected_ticks + (expected_ticks / 3)
+        {
             break;
         }
         let has_before = remaining.iter().any(|e| e.start < expected_ticks);
@@ -1406,6 +1415,52 @@ fn repair_overfull_voice(
             t = ev.start;
         }
         t += ev.dur;
+    }
+
+    let total_end = events.last().map(|e| e.start + e.dur).unwrap_or(0);
+    if total_end <= expected_ticks {
+        return;
+    }
+
+    // Pass 0: Collapse spurious `<forward>` gaps caused by a missed `chord` token between
+    // upper & lower staves whenever the voice overflows `expected_ticks` (e.g. Takt 11 of
+    // Allegretto where both hands already sum to 4/4, yet a missed chord pushed timestamps
+    // apart and created invisible `<forward>` gaps).
+    let sum_dur: i64 = events.iter().map(|e| e.dur).sum();
+    if sum_dur < total_end {
+        if sum_dur >= expected_ticks {
+            // Actual notes/rests already fill or exceed the whole measure -> no room for <forward> gaps!
+            let mut packed_t: i64 = 0;
+            for ev in events.iter_mut() {
+                ev.start = packed_t;
+                packed_t += ev.dur;
+            }
+        } else {
+            // Partial/secondary voice: trim interior gaps first (keeping legitimate leading <forward>
+            // on late-entering voices like Takt 16), then trim leading <forward> only if still overfull.
+            let mut excess_gap = total_end - expected_ticks;
+            let mut shift: i64 = 0;
+            let mut prev_end: i64 = 0;
+            for (idx, ev) in events.iter_mut().enumerate() {
+                ev.start = (ev.start - shift).max(prev_end);
+                if idx > 0 && ev.start > prev_end && excess_gap > 0 {
+                    let gap = ev.start - prev_end;
+                    let trim = gap.min(excess_gap);
+                    ev.start -= trim;
+                    shift += trim;
+                    excess_gap -= trim;
+                }
+                prev_end = ev.start + ev.dur;
+            }
+            if excess_gap > 0 {
+                let lead_trim = events[0].start.min(excess_gap);
+                if lead_trim > 0 {
+                    for ev in events.iter_mut() {
+                        ev.start = ev.start.saturating_sub(lead_trim);
+                    }
+                }
+            }
+        }
     }
 
     let total_end = events.last().map(|e| e.start + e.dur).unwrap_or(0);

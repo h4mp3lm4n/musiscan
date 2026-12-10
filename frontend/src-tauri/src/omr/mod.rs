@@ -899,4 +899,80 @@ mod tests {
         assert!(xml.contains("<per-minute>140</per-minute>"));
         assert!(xml.contains("<sound tempo=\"140\"/>"));
     }
+
+    #[test]
+    fn collapses_spurious_forward_gaps_on_missed_chord_like_takt11() {
+        let mk = |rhythm: &str, pitch: &str, pos: &str| EncodedSymbol {
+            rhythm: rhythm.into(),
+            pitch: pitch.into(),
+            lift: "empty".into(),
+            articulation: "empty".into(),
+            slur: "empty".into(),
+            position: pos.into(),
+        };
+        // Reproduce Takt 10 (clean 4/4) + Takt 11 (missed `chord` tokens on Beat 3 & 4) + Takt 12 (clean 4/4):
+        // In Takt 11, RH has 16 sixteenths (exact 4/4) and LH has half C3 + 8th D4 + 8th F4 + quarter G4 (exact 4/4),
+        // yet missed `chord` tokens previously caused GroupClock to emit spurious `<forward>` gaps and halve G4!
+        let mut syms = vec![
+            mk("clef_G2", "nonote", "upper"),
+            EncodedSymbol::control("chord"),
+            mk("clef_F4", "nonote", "lower"),
+            mk("timeSignature/4", "nonote", "upper"),
+        ];
+        // Measure 1 (Takt 10 - clean 4/4)
+        syms.push(mk("note_2", "C5", "upper"));
+        syms.push(EncodedSymbol::control("chord"));
+        syms.push(mk("note_2", "C3", "lower"));
+        syms.push(mk("note_2", "E5", "upper"));
+        syms.push(EncodedSymbol::control("chord"));
+        syms.push(mk("note_2", "C4", "lower"));
+        syms.push(mk("barline", "nonote", "nonote"));
+        // Measure 2 (Takt 11 - missed `chord` between D5/F4 and G5/G4)
+        syms.extend([
+            mk("rest_16", "nonote", "upper"),
+            EncodedSymbol::control("chord"),
+            mk("note_2", "C3", "lower"),
+            mk("note_16", "B4", "upper"),
+            mk("note_16", "D5", "upper"),
+            mk("note_16", "B4", "upper"),
+            mk("note_16", "G5", "upper"),
+            mk("note_16", "B4", "upper"),
+            mk("note_16", "D5", "upper"),
+            mk("note_16", "B4", "upper"),
+            mk("rest_16", "nonote", "upper"),
+            EncodedSymbol::control("chord"),
+            mk("note_8", "D4", "lower"),
+            mk("note_16", "B4", "upper"),
+            mk("note_16", "D5", "upper"),
+            mk("note_8", "F4", "lower"), // <-- missed chord -> GroupClock advances +2!
+            mk("note_16", "B4", "upper"),
+            mk("note_16", "G5", "upper"),
+            mk("note_4", "G4", "lower"), // <-- missed chord -> GroupClock advances +4!
+            mk("note_16", "B4", "upper"),
+            mk("note_16", "D5", "upper"),
+            mk("note_16", "B4", "upper"),
+            mk("barline", "nonote", "nonote"),
+        ]);
+        // Measure 3 (Takt 12 - clean 4/4)
+        syms.push(mk("note_2", "C5", "upper"));
+        syms.push(EncodedSymbol::control("chord"));
+        syms.push(mk("note_2", "C3", "lower"));
+        syms.push(mk("note_2", "G5", "upper"));
+        syms.push(EncodedSymbol::control("chord"));
+        syms.push(mk("note_2", "C4", "lower"));
+        syms.push(mk("barline", "nonote", "nonote"));
+        let xml = super::musicxml::generate_musicxml(&syms, "Takt 11 Test");
+        assert!(
+            !xml.contains("<forward>"),
+            "Spurious <forward> gap should be collapsed when both hands fill 4/4:\n{xml}"
+        );
+        assert!(
+            xml.contains("<backup><duration>16</duration></backup>"),
+            "RH duration should pack cleanly to 16 ticks (4/4):\n{xml}"
+        );
+        assert!(
+            xml.contains("<step>G</step><octave>4</octave></pitch><duration>4</duration><voice>5</voice><type>quarter</type>"),
+            "Final bass G4 must remain a quarter note (not halved by spurious gap overflow):\n{xml}"
+        );
+    }
 }
