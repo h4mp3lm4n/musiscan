@@ -125,4 +125,19 @@ export const forscoreStore = {
     });
     return this.saveSetlists(list);
   },
+
+  removeProjectReferences(projectId: string): SetlistInfo[] {
+    const all = this.getAllMeta();
+    if (projectId in all) {
+      delete all[projectId];
+      writeJson(EXTRAS_KEY, all);
+    }
+    const now = new Date().toISOString().slice(0, 19);
+    const list = this.listSetlists().map((s) =>
+      s.project_ids.includes(projectId)
+        ? { ...s, project_ids: s.project_ids.filter((id) => id !== projectId), updated_at: now }
+        : s
+    );
+    return this.saveSetlists(list);
+  },
 };

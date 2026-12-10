@@ -55,9 +55,9 @@ pub fn normalize_page_scale_for_mode(gray: &GrayImage, handwriting: bool) -> Gra
     let target_w: u32 = if !handwriting {
         1920
     } else if let Some(est_unit) = estimate_gray_staff_unit(gray) {
-        let desired_scale = 15.0 / est_unit;
+        let desired_scale = 15.5 / est_unit;
         let scaled_w = ((w as f32) * desired_scale).round() as u32;
-        scaled_w.clamp(1280, 2400)
+        scaled_w.clamp(1440, 2600)
     } else if w * 10 > h * 13 {
         // Wide landscape manuscript (like CVC-MUSCIMA or landscape notebook)
         2240
@@ -113,28 +113,39 @@ fn estimate_gray_staff_unit(gray: &GrayImage) -> Option<f32> {
         return None;
     }
 
-    // Search lags in [6..=72] px for strongest staff-line periodicity (harmonics 1x + 2x)
-    let max_lag = 72usize.min(hi / 6);
+    // Search lags in [3..=56] px using a 5-line harmonic comb while penalizing sub-harmonics
+    // (L/2) so small web JPEGs (4-6px staff spacing) find their TRUE fundamental spacing instead
+    // of locking onto a 2x/3x harmonic and shrinking dense pages down to 1280px!
+    let max_lag = 56usize.min(hi / 8);
+    if max_lag < 3 {
+        return None;
+    }
+    let mut ac = vec![0.0f32; max_lag * 4 + 1];
+    let ac_limit = (max_lag * 4).min(hi.saturating_sub(1));
+    for lag in 1..=ac_limit {
+        let mut s = 0.0f32;
+        for y in 0..(hi - lag) {
+            s += centered[y] * centered[y + lag];
+        }
+        ac[lag] = s / energy;
+    }
+
     let mut best_lag = 0usize;
     let mut best_val = 0.0f32;
-    for lag in 6..=max_lag {
-        let mut c1 = 0.0f32;
-        for y in 0..(hi - lag) {
-            c1 += centered[y] * centered[y + lag];
-        }
-        let mut c2 = 0.0f32;
-        if lag * 2 < hi {
-            for y in 0..(hi - lag * 2) {
-                c2 += centered[y] * centered[y + lag * 2];
-            }
-        }
-        let combined = (c1 + 0.65 * c2) / energy;
+    for lag in 3..=max_lag {
+        let c1 = ac[lag];
+        let c2 = if lag * 2 <= ac_limit { ac[lag * 2] } else { 0.0 };
+        let c3 = if lag * 3 <= ac_limit { ac[lag * 3] } else { 0.0 };
+        let c4 = if lag * 4 <= ac_limit { ac[lag * 4] } else { 0.0 };
+        // Penalize even harmonics whose half-lag is already strong (prevents 2x lock-on)
+        let half_pen = if lag >= 6 { ac[lag / 2] * 0.65 } else { 0.0 };
+        let combined = c1 + 0.80 * c2 + 0.55 * c3 + 0.35 * c4 - half_pen;
         if combined > best_val {
             best_val = combined;
             best_lag = lag;
         }
     }
-    if best_lag >= 6 && best_val >= 0.28 {
+    if best_lag >= 3 && best_val >= 0.34 {
         Some(best_lag as f32)
     } else {
         None
@@ -502,16 +513,16 @@ pub fn extract_systems_from_segnet_with_mode(
     }
 
     let mut max_row = row_counts.iter().copied().max().unwrap_or(0);
-    if handwriting && max_row < (w as u32 / 8).max(80) {
+    if handwriting && max_row < (w as u32 / 7).max(90) {
         // Augment sparse Segnet staff mask with horizontal dark-run detector for faint pencil/hand-drawn staves
-        let min_run = (w / 48).clamp(24, 52);
+        let min_run = (w / 56).clamp(18, 44);
         for y in 2..(h.saturating_sub(2)) {
             let row = y * w;
             let mut run = 0usize;
             for x in 0..w {
-                let dark = work_gray.get_pixel(x as u32, y as u32)[0] < 165;
-                let thin = work_gray.get_pixel(x as u32, (y - 2) as u32)[0] > 160
-                    || work_gray.get_pixel(x as u32, (y + 2) as u32)[0] > 160;
+                let dark = work_gray.get_pixel(x as u32, y as u32)[0] < 185;
+                let thin = work_gray.get_pixel(x as u32, (y - 2) as u32)[0] > 155
+                    || work_gray.get_pixel(x as u32, (y + 2) as u32)[0] > 155;
                 if dark && thin {
                     run += 1;
                 } else {
@@ -538,7 +549,12 @@ pub fn extract_systems_from_segnet_with_mode(
         }
         max_row = row_counts.iter().copied().max().unwrap_or(0);
     }
-    if max_row < (w as u32 / 14).max(40) {
+    let min_staff_row_req = if handwriting {
+        (w as u32 / 20).max(32)
+    } else {
+        (w as u32 / 14).max(40)
+    };
+    if max_row < min_staff_row_req {
         return Err(
             "Es wurden keine Notenlinien auf dieser Seite gefunden. Bitte prüfe Beleuchtung und Ausschnitt."
                 .to_string(),
@@ -637,6 +653,51 @@ pub fn extract_systems_from_segnet_with_mode(
         );
     }
 
+    // Handwriting-only: drop completely empty pre-printed blank staves (very common on real
+    // manuscript notebooks where only the top 3-5 staves have written music and the rest are blank!)
+    // so blank lines never hallucinate phantom parts/rests or waste decoder time.
+    if handwriting && bands.len() >= 2 {
+        let mut music_scores: Vec<(usize, usize, usize)> = Vec::with_capacity(bands.len());
+        let pad_v = (unit_size * 1.4).round().max(10.0) as usize;
+        for b in &bands {
+            let y0 = b.y_top.saturating_sub(pad_v);
+            let y1 = (b.y_bot + pad_v).min(h.saturating_sub(1));
+            let x0 = b.x_min;
+            let x1 = b.x_max.min(w.saturating_sub(1));
+            let area = ((y1.saturating_sub(y0) + 1) * (x1.saturating_sub(x0) + 1)).max(1);
+            let mut core_px = 0usize; // noteheads + clefs/keys
+            let mut all_sym_px = 0usize; // noteheads + clefs + stems/rests/symbols
+            for ry in y0..=y1 {
+                let row = ry * w;
+                for rx in x0..=x1 {
+                    let idx = row + rx;
+                    if notehead_mask[idx] != 0 || clefs_mask[idx] != 0 {
+                        core_px += 1;
+                        all_sym_px += 1;
+                    } else if conn_mask[idx] != 0 {
+                        all_sym_px += 1;
+                    }
+                }
+            }
+            music_scores.push((core_px, all_sym_px, area));
+        }
+        let max_core = music_scores.iter().map(|s| s.0).max().unwrap_or(0);
+        if max_core >= 60 {
+            let min_core = (max_core / 18).clamp(24, 90);
+            let filtered: Vec<StaffBand> = bands
+                .iter()
+                .zip(music_scores.iter())
+                .filter(|(_, &(core, all_sym, area))| {
+                    core >= min_core || (core >= 14 && all_sym * 1000 >= area * 3)
+                })
+                .map(|(b, _)| b.clone())
+                .collect();
+            if !filtered.is_empty() {
+                bands = filtered;
+            }
+        }
+    }
+
     // Refine unit_size from median single-staff height / 4.0
     let mut heights: Vec<f32> = bands
         .iter()
@@ -703,6 +764,38 @@ pub fn extract_systems_from_segnet_with_mode(
         }
         if (hit_rows as f32 / gap_rows as f32) < 0.52 {
             return false;
+        }
+        if handwriting {
+            // In handwriting mode, cursive voice labels ("Alto", "Tenore", "Piano") or stray
+            // margin ink can trigger Segnet `conn_mask` across different X columns of the gap.
+            // Require a genuinely vertically-aligned left bracket/barline within +-6px of one X!
+            let mut best_col_hits = 0usize;
+            for cx in x_left..x_right {
+                let lx = cx.saturating_sub(6).max(x_left);
+                let rx = (cx + 6).min(x_right.saturating_sub(1));
+                let mut chits = 0usize;
+                for gy in cur.y_bot..nxt.y_top {
+                    let row = gy * w;
+                    let mut ok = false;
+                    for gx in lx..=rx {
+                        if conn_mask[row + gx] != 0
+                            || work_gray.get_pixel(gx as u32, gy as u32)[0] < 145
+                        {
+                            ok = true;
+                            break;
+                        }
+                    }
+                    if ok {
+                        chits += 1;
+                    }
+                }
+                if chits > best_col_hits {
+                    best_col_hits = chits;
+                }
+            }
+            if (best_col_hits as f32 / gap_rows as f32) < 0.60 {
+                return false;
+            }
         }
         // Reject dark book-spine / page-border shadows: a true system barline or choir bracket
         // is either recognized by Segnet (`conn_mask`) OR is a crisp thin stroke (not a solid dark band).
@@ -869,6 +962,48 @@ pub fn extract_systems_from_segnet_with_mode(
             raw_groups.push(vec![i]);
             i += 1;
         }
+    }
+
+    // Handwriting-only: guard against noisy left margins welding multiple systems into a single
+    // giant 5-12 staff group (which would explode part count into 6-10 phantom voices!).
+    // Split any oversized handwritten group at unbridged internal gaps that are noticeably wider
+    // than the group's typical intra-system gap (or at every pair if alternating piano bridges!).
+    if handwriting {
+        let mut split_groups: Vec<Vec<usize>> = Vec::with_capacity(raw_groups.len());
+        for grp in raw_groups {
+            if grp.len() >= 5 {
+                let mut internal_gaps: Vec<f32> = grp
+                    .windows(2)
+                    .map(|w| gaps.get(w[0]).copied().unwrap_or(0.0))
+                    .collect();
+                internal_gaps.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+                let med_gap = internal_gaps[internal_gaps.len() / 2].max(1.0);
+                let mut cur: Vec<usize> = vec![grp[0]];
+                for w in grp.windows(2) {
+                    let k = w[0];
+                    let g = gaps.get(k).copied().unwrap_or(0.0);
+                    let b = bridge_counts.get(k).copied().unwrap_or(0);
+                    let next_b = bridge_counts.get(k + 1).copied().unwrap_or(0);
+                    let prev_b = if k > 0 {
+                        bridge_counts.get(k - 1).copied().unwrap_or(0)
+                    } else {
+                        0
+                    };
+                    let clear_break = (b == 0 && g > med_gap * 1.28 && g > refined_unit * 3.5)
+                        || (b == 0 && prev_b >= 1 && next_b >= 1 && g >= med_gap * 0.92);
+                    if clear_break {
+                        split_groups.push(cur);
+                        cur = vec![w[1]];
+                    } else {
+                        cur.push(w[1]);
+                    }
+                }
+                split_groups.push(cur);
+            } else {
+                split_groups.push(grp);
+            }
+        }
+        raw_groups = split_groups;
     }
 
     // Drop tiny stray single-staff fragments (e.g. bottom-of-page range legends next to page numbers)

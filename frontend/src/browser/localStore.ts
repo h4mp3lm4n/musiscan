@@ -24,7 +24,7 @@ const DB_NAME = 'musiscan_local_v1';
 const DB_VERSION = 1;
 const STORE_PROJECTS = 'projects';
 const STORE_BLOBS = 'blobs';
-const SEEDED_FLAG = 'musiscan_demo_seeded_v6';
+const SEEDED_FLAG = 'musiscan_demo_seeded_v7';
 
 const DEFAULT_GENRES = [
   'Klassik',
@@ -152,6 +152,7 @@ async function ensureDemoSeeded(): Promise<void> {
     imgName: string;
     xmlUrl?: string;
     midUrl?: string;
+    engine?: EngineMode;
   }> = [
     {
       id: 'demo-chopin-28-4',
@@ -187,26 +188,60 @@ async function ensureDemoSeeded(): Promise<void> {
       midUrl: './demo/mozart_k545.mid',
     },
     {
-      id: 'demo-ode-hw',
-      name: 'Ode an die Freude (Moderne Handschrift)',
-      artist: 'Ludwig van Beethoven',
-      genre: 'Klassik',
-      tags: ['Handschrift', 'Einsteiger', 'Melodie'],
-      imgUrl: './demo/ode_handwritten.png',
-      imgName: 'ode_an_die_freude_handschrift.png',
+      id: 'demo-hw-salam-al-bey',
+      name: 'Salam al-Bey (Handschrift · Melodie)',
+      artist: 'Traditionell (Tunesien)',
+      genre: 'Volkslied',
+      tags: ['Handschrift', 'Melodie', 'Einsteiger'],
+      imgUrl: './demo/hw_salam_al_bey.jpg',
+      imgName: 'salam_al_bey_handschrift.jpg',
+      xmlUrl: './demo/hw_salam_al_bey.musicxml',
+      engine: 'handwriting',
     },
     {
-      id: 'demo-chopin-op53-hw',
-      name: 'Polonaise As-Dur (Op. 53 · Handschrift)',
-      artist: 'Frédéric Chopin',
-      genre: 'Romantik',
-      tags: ['Handschrift', 'Manuskript', 'Klavier'],
-      imgUrl: './demo/chopin_op53_handwritten.jpg',
-      imgName: 'chopin_polonaise_op53_autograph.jpg',
+      id: 'demo-hw-frank-johnson',
+      name: 'Silver Crown Cotillion (1820 · Handschrift)',
+      artist: 'Frank Johnson',
+      genre: 'Klassik',
+      tags: ['Handschrift', 'Klavier', 'Manuskript'],
+      imgUrl: './demo/hw_frank_johnson_1820.jpg',
+      imgName: 'frank_johnson_1820_handschrift.jpg',
+      xmlUrl: './demo/hw_frank_johnson_1820.musicxml',
+      engine: 'handwriting',
+    },
+    {
+      id: 'demo-hw-internationale',
+      name: "L'Internationale (1888 · Gesang & Klavier)",
+      artist: 'Pierre De Geyter',
+      genre: 'Chor',
+      tags: ['Handschrift', 'Gesang + Klavier', 'Mehrstimmig'],
+      imgUrl: './demo/hw_internationale_1888.jpg',
+      imgName: 'internationale_1888_handschrift.jpg',
+      xmlUrl: './demo/hw_internationale_1888.musicxml',
+      engine: 'handwriting',
     },
   ];
 
   try {
+    // Non-destructive catalog migration: remove superseded legacy demos only, never touch user scans!
+    for (const legacyId of ['demo-ode-hw', 'demo-chopin-op53-hw']) {
+      const oldProj = await idbGet<ProjectInfo>(STORE_PROJECTS, legacyId);
+      if (oldProj) {
+        await idbDelete(STORE_PROJECTS, legacyId);
+        for (const p of oldProj.pages) {
+          for (const prefix of ['img', 'xml', 'mid']) {
+            const k = `${prefix}:${legacyId}:${p.id}`;
+            invalidateBlobUrl(k);
+            await idbDelete(STORE_BLOBS, k);
+          }
+        }
+        invalidateBlobUrl(`merged_xml:${legacyId}`);
+        invalidateBlobUrl(`merged_mid:${legacyId}`);
+        await idbDelete(STORE_BLOBS, `merged_xml:${legacyId}`);
+        await idbDelete(STORE_BLOBS, `merged_mid:${legacyId}`);
+      }
+    }
+
     const now = new Date().toISOString().slice(0, 19);
     for (const spec of demoSpecs) {
       const imgRes = await fetch(spec.imgUrl);
@@ -222,6 +257,12 @@ async function ensureDemoSeeded(): Promise<void> {
       if (spec.midUrl) {
         const midRes = await fetch(spec.midUrl);
         if (midRes.ok) midBlob = await midRes.blob();
+      } else if (xmlText) {
+        try {
+          midBlob = await musicXmlToMidiInBrowser(xmlText);
+        } catch {
+          midBlob = null;
+        }
       }
 
       const stats = xmlText
@@ -244,9 +285,9 @@ async function ensureDemoSeeded(): Promise<void> {
             filename: spec.imgName,
             order: 0,
             status: xmlText ? 'done' : 'pending',
-            engine_used: xmlText ? 'hybrid' : null,
+            engine_used: xmlText ? (spec.engine ?? 'hybrid') : null,
             error_message: null,
-            duration_sec: xmlText ? 19.2 : null,
+            duration_sec: xmlText ? 14.5 : null,
             measure_count: stats.measureCount,
             note_count: stats.noteCount,
             has_musicxml: !!xmlText,

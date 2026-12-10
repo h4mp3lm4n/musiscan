@@ -1777,6 +1777,9 @@ pub fn sanitize_handwriting_symbols(symbols: &mut [EncodedSymbol]) {
             s.rhythm = "note_16".into();
         } else if s.rhythm.starts_with("rest_64") || s.rhythm.starts_with("rest_128") {
             s.rhythm = "rest_16".into();
+        } else if s.rhythm == "timeSignature/16" || s.rhythm == "timeSignature/32" {
+            // Hand-drawn 2/4 or 4/4 denominators are occasionally misread as /16 or /32
+            s.rhythm = "timeSignature/4".into();
         }
         if s.rhythm.starts_with("note_4") || s.rhythm.starts_with("note_8") || s.rhythm.starts_with("note_16") {
             quarter_or_shorter += 1;

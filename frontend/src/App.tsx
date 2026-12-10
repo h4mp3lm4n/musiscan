@@ -108,6 +108,8 @@ export const App: React.FC = () => {
   const [newSetlistName, setNewSetlistName] = useState('');
   const [activeSetlistId, setActiveSetlistId] = useState<string | null>(null);
   const [setlistModalProjectId, setSetlistModalProjectId] = useState<string | null>(null);
+  const [deleteConfirmProject, setDeleteConfirmProject] = useState<ProjectInfo | null>(null);
+  const [isDeletingProject, setIsDeletingProject] = useState(false);
 
   // Dedicated New-Scan multi-page staging queue (never mutates existing project or blocks between pages!)
   const [newScanTitle, setNewScanTitle] = useState('');
@@ -347,22 +349,34 @@ export const App: React.FC = () => {
     }
   };
 
-  const handleDeleteProject = async (projectId: string) => {
-    if (!window.confirm('Dieses Projekt inklusive aller Seiten wirklich löschen?')) return;
+  const requestDeleteProject = (proj: ProjectInfo) => {
+    setDeleteConfirmProject(proj);
+  };
+
+  const confirmDeleteProject = async () => {
+    if (!deleteConfirmProject || isDeletingProject) return;
+    const projectId = deleteConfirmProject.id;
+    setIsDeletingProject(true);
     setErrorBanner(null);
     try {
       if (backendConnected) await api.deleteProject(projectId);
       else await localStore.deleteProject(projectId);
+      setSetlists(forscoreStore.removeProjectReferences(projectId));
       const remaining = projects.filter((p) => p.id !== projectId);
       setProjects(remaining);
       if (activeProject?.id === projectId) {
         setActiveProject(remaining[0] ?? null);
         setSelectedPageId(remaining[0]?.pages[0]?.id ?? null);
-        if (activeTab === 'detail') setActiveTab('library');
+        if (activeTab === 'detail' || activeTab === 'practice') {
+          setActiveTab('library');
+        }
       }
+      setDeleteConfirmProject(null);
       void refreshTaxonomy(backendConnected);
     } catch (err) {
       setErrorBanner(err instanceof Error ? err.message : 'Löschen fehlgeschlagen.');
+    } finally {
+      setIsDeletingProject(false);
     }
   };
 
@@ -751,6 +765,12 @@ export const App: React.FC = () => {
   const openProjectIn = (proj: ProjectInfo, tab: AppTab) => {
     setActiveProject(proj);
     setSelectedPageId(proj.pages[0]?.id ?? null);
+    const isHandwritten =
+      proj.tags.some((t) => t.toLowerCase().includes('handschrift')) ||
+      proj.pages.some((p) => p.engine_used === 'handwriting');
+    if (capabilities?.engines.some((e) => e.id === 'handwriting' && e.available)) {
+      setSelectedEngine(isHandwritten ? 'handwriting' : 'hybrid');
+    }
     setActiveTab(tab);
   };
 
@@ -1270,6 +1290,13 @@ export const App: React.FC = () => {
                                 <Edit3 size={15} />
                               </button>
                               <button
+                                className="btn-icon danger-hover"
+                                onClick={() => requestDeleteProject(proj)}
+                                title="Projekt löschen"
+                              >
+                                <Trash2 size={15} />
+                              </button>
+                              <button
                                 className="btn btn-primary btn-xs"
                                 disabled={!proj.has_merged_musicxml && proj.pages.length === 0}
                                 onClick={() => {
@@ -1324,8 +1351,8 @@ export const App: React.FC = () => {
                                 </button>
                                 <button
                                   className="btn-icon danger-hover"
-                                  title="Löschen"
-                                  onClick={() => void handleDeleteProject(proj.id)}
+                                  title="Projekt löschen"
+                                  onClick={() => requestDeleteProject(proj)}
                                 >
                                   <Trash2 size={15} />
                                 </button>
@@ -1625,6 +1652,14 @@ export const App: React.FC = () => {
                     title="Weitere Bilder oder PDF-Seiten an dieses Projekt anhängen"
                   >
                     <Plus size={14} /> <ImagePlus size={14} /> Datei/PDF
+                  </button>
+                  <button
+                    className="btn btn-danger btn-sm"
+                    onClick={() => requestDeleteProject(activeProject)}
+                    disabled={!!busyMessage}
+                    title="Dieses Projekt dauerhaft löschen"
+                  >
+                    <Trash2 size={14} /> Löschen
                   </button>
                 </div>
               </div>
@@ -2050,6 +2085,55 @@ export const App: React.FC = () => {
                   </button>
                 );
               })}
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* In-App Delete Project Confirmation Modal (works reliably on Android WebView & Desktop) */}
+      {deleteConfirmProject && (
+        <div
+          className="modal-backdrop"
+          onClick={() => !isDeletingProject && setDeleteConfirmProject(null)}
+        >
+          <div className="modal-card delete-confirm-modal" onClick={(e) => e.stopPropagation()}>
+            <div className="modal-header">
+              <div className="row gap-2">
+                <Trash2 size={18} className="text-red" />
+                <strong>Projekt löschen?</strong>
+              </div>
+              <button
+                className="btn-icon"
+                onClick={() => !isDeletingProject && setDeleteConfirmProject(null)}
+                disabled={isDeletingProject}
+              >
+                <X size={18} />
+              </button>
+            </div>
+            <div className="delete-confirm-body">
+              <p className="small">
+                Möchtest du <strong>„{deleteConfirmProject.name}“</strong> inklusive aller{' '}
+                {deleteConfirmProject.pages.length} Seite(n), MusicXML- und MIDI-Daten dauerhaft
+                löschen?
+              </p>
+              <div className="row gap-2" style={{ justifyContent: 'flex-end', marginTop: '1rem' }}>
+                <button
+                  type="button"
+                  className="btn btn-secondary btn-sm"
+                  onClick={() => setDeleteConfirmProject(null)}
+                  disabled={isDeletingProject}
+                >
+                  Abbrechen
+                </button>
+                <button
+                  type="button"
+                  className="btn btn-danger btn-sm"
+                  onClick={() => void confirmDeleteProject()}
+                  disabled={isDeletingProject}
+                >
+                  <Trash2 size={14} /> {isDeletingProject ? 'Lösche…' : 'Endgültig löschen'}
+                </button>
+              </div>
             </div>
           </div>
         </div>

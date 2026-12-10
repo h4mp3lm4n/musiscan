@@ -1996,6 +1996,26 @@ h1, h2, h3, p {
 .text-green { color: var(--green); }
 .text-amber { color: var(--amber); }
 .text-red { color: var(--red); }
+
+.btn-danger {
+  background: rgba(248, 113, 113, 0.16);
+  color: #fecaca;
+  border: 1px solid rgba(248, 113, 113, 0.45);
+}
+.btn-danger:hover:not(:disabled) {
+  background: rgba(239, 68, 68, 0.32);
+  border-color: rgba(248, 113, 113, 0.8);
+  color: #fff;
+}
+
+.delete-confirm-modal {
+  max-width: 420px;
+  width: min(92vw, 420px);
+}
+.delete-confirm-body {
+  padding: 1rem 1.15rem 1.15rem;
+  line-height: 1.5;
+}
 .truncate {
   white-space: nowrap;
   overflow: hidden;

@@ -86,16 +86,30 @@ pub fn preprocess_sheet_to_gray_with_mode(
     let final_gray: GrayImage = if handwriting {
         // Compute normalized ratios and measure ink darkness distribution so faint pencil
         // (e.g. gray 150 on paper 230) is boosted to crisp dark ink without amplifying paper noise!
+        // Skip dark outer scanner borders / dark desks (bg < 95) when calibrating dark_anchor,
+        // and neutralize solid black scanner/table borders (bg < 68 && paper_max < 85) to white
+        // so dark frames never fool staff-spacing estimation or left-system-line grouping!
         let mut norm_buf = vec![255u8; (gw * gh) as usize];
         let mut hist = [0u32; 256];
         for y in 0..gh {
             let row = (y * gw) as usize;
             for x in 0..gw {
+                let b_u8 = bg.get_pixel(x, y)[0];
+                let pmax_u8 = paper_max.get_pixel(x, y)[0];
+                if b_u8 < 68 && pmax_u8 < 85 {
+                    norm_buf[row + x as usize] = 255;
+                    continue;
+                }
                 let fg = gray.get_pixel(x, y)[0] as f32;
-                let b = (bg.get_pixel(x, y)[0] as f32).max(20.0);
+                let b = (b_u8 as f32).max(20.0);
                 let norm = ((fg / b) * 255.0).round().clamp(0.0, 255.0) as u8;
                 norm_buf[row + x as usize] = norm;
-                if x >= mx && x < gw.saturating_sub(mx) && y >= my && y < gh.saturating_sub(my) {
+                if b_u8 >= 95
+                    && x >= mx
+                    && x < gw.saturating_sub(mx)
+                    && y >= my
+                    && y < gh.saturating_sub(my)
+                {
                     hist[norm as usize] += 1;
                 }
             }

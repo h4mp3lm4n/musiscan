@@ -275,7 +275,7 @@ where
         symbols_found: None,
     });
     let (clean_gray, tele) = preprocess::preprocess_sheet_to_gray_with_mode(raw_bytes, handwriting)?;
-    let scaled_gray = segnet::normalize_page_scale_for_mode(&clean_gray, handwriting);
+    let mut scaled_gray = segnet::normalize_page_scale_for_mode(&clean_gray, handwriting);
     let clean_preview = segnet::render_gray_preview_data_url(&scaled_gray);
 
     on_progress(OmrProgressPayload {
@@ -289,7 +289,7 @@ where
         symbols_found: None,
     });
 
-    let masks = segnet::run_segnet(&model_paths.segnet, &scaled_gray, threads, |done, total| {
+    let mut masks = segnet::run_segnet(&model_paths.segnet, &scaled_gray, threads, |done, total| {
         let pct = 35 + ((done * 23) / total.max(1)) as u8;
         on_progress(OmrProgressPayload {
             percent: pct.min(58),
@@ -317,8 +317,42 @@ where
         completed_systems: None,
         symbols_found: None,
     });
-    let extracted =
-        segnet::extract_systems_from_segnet_with_mode(&scaled_gray, &masks, handwriting)?;
+    let extracted = match segnet::extract_systems_from_segnet_with_mode(&scaled_gray, &masks, handwriting) {
+        Ok(ex) => ex,
+        Err(first_err) if handwriting => {
+            // Handwriting-only rescue pass: if the auto-estimated scale missed faint/unusual staves,
+            // retry Segnet once at canonical 1920px (or 2400px if already ~1920px)!
+            let fallback_w: u32 = if scaled_gray.width().abs_diff(1920) > 220 {
+                1920
+            } else {
+                2400
+            };
+            let (cw, ch) = clean_gray.dimensions();
+            let fallback_h = ((ch as f64) * (fallback_w as f64) / (cw.max(1) as f64))
+                .round()
+                .max(1.0) as u32;
+            on_progress(OmrProgressPayload {
+                percent: 45,
+                step: "Zweiter Durchlauf mit angepasster Auflösung für Handschrift…".into(),
+                stage: Some("segnet".into()),
+                preview_data_url: None,
+                systems: None,
+                active_system: None,
+                completed_systems: None,
+                symbols_found: None,
+            });
+            scaled_gray = image::imageops::resize(
+                &clean_gray,
+                fallback_w,
+                fallback_h,
+                image::imageops::FilterType::Triangle,
+            );
+            masks = segnet::run_segnet(&model_paths.segnet, &scaled_gray, threads, |_, _| {})?;
+            segnet::extract_systems_from_segnet_with_mode(&scaled_gray, &masks, true)
+                .map_err(|_| first_err)?
+        }
+        Err(err) => return Err(err),
+    };
     let systems = extracted.systems;
     let detected_tempo = extracted.detected_tempo;
     let system_bar_counts: Vec<usize> = systems.iter().map(|s| s.visual_bar_count).collect();
@@ -1230,5 +1264,10 @@ mod tests {
         super::musicxml::sanitize_handwriting_symbols(&mut syms);
         assert!(syms.iter().any(|s| s.rhythm == "timeSignature/4"));
         assert!(!syms.iter().any(|s| s.rhythm == "note_64" || s.rhythm == "note_128"));
+
+        // Also ensure bogus handwritten /16 time-signature denominators snap cleanly to /4
+        let mut syms16 = vec![mk("timeSignature/16", "nonote", "upper")];
+        super::musicxml::sanitize_handwriting_symbols(&mut syms16);
+        assert_eq!(syms16[0].rhythm, "timeSignature/4");
     }
 }
