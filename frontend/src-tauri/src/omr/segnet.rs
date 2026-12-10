@@ -575,6 +575,20 @@ pub fn extract_systems_from_segnet(
         }
     }
 
+    // Drop tiny stray single-staff fragments (e.g. bottom-of-page range legends next to page numbers)
+    // when the page clearly consists of full-width piano grand-staff systems.
+    let gs_widths: Vec<usize> = systems_raw
+        .iter()
+        .filter(|s| s.4)
+        .map(|s| s.3.saturating_sub(s.2))
+        .collect();
+    if gs_widths.len() >= 2 {
+        let mut sorted_w = gs_widths;
+        sorted_w.sort_unstable();
+        let med_w = sorted_w[sorted_w.len() / 2];
+        systems_raw.retain(|s| s.4 || s.3.saturating_sub(s.2) * 2 >= med_w);
+    }
+
     // 4. Crop each system cleanly with homr margins and fit onto 1280x256 white canvas
     // Using 3.0 * refined_unit vertically keeps ledger lines intact while preventing excessive
     // horizontal compression on dense 16th-note piano systems.
@@ -614,7 +628,7 @@ pub fn extract_systems_from_segnet(
         let wf = w.max(1) as f32;
         let hf = h.max(1) as f32;
         let visual_bar_count = if is_grandstaff {
-            count_visual_grandstaff_barlines(&work_gray, y_top, y_bot, x_min, x_max)
+            count_visual_grandstaff_barlines(&work_gray, &conn_mask, y_top, y_bot, x_min, x_max)
         } else {
             0
         };
@@ -656,10 +670,11 @@ pub fn extract_systems_from_segnet(
 }
 
 /// Counts continuous full-height barlines spanning both staves of a piano grand staff,
-/// with a tilt/curve-tolerant horizontal search window so even slightly curved book pages
-/// report their true measure count (e.g. 3 measures/system on Allegretto).
+/// fusing Segnet's stems/symbols mask (`conn_mask`) with tilt/curve-tolerant grayscale tracing
+/// so even slightly curved or antialiased smartphone photos report their true measure count.
 fn count_visual_grandstaff_barlines(
     gray: &GrayImage,
+    conn_mask: &[u8],
     y_top: usize,
     y_bot: usize,
     x_min: usize,
@@ -671,14 +686,14 @@ fn count_visual_grandstaff_barlines(
     let y0 = y_top.min(hi.saturating_sub(1));
     let y1 = y_bot.min(hi.saturating_sub(1));
     let x0 = x_min.min(wi.saturating_sub(1));
-    let x1 = x_max.min(wi.saturating_sub(1));
+    let x1 = (x_max + 4).min(wi.saturating_sub(1));
     if y1 <= y0 + 24 || x1 <= x0 + 60 {
         return 0;
     }
 
     let span_w = x1 - x0;
-    // Allow +-6px horizontal drift across full grandstaff height (handles ~1.5° page curve)
-    let win = 6usize;
+    // Allow +-7px horizontal drift across full grandstaff height (handles ~1.8° page curve)
+    let win = 7usize;
     let mut hits: Vec<usize> = Vec::new();
 
     // Skip left system connector (first 7% of width)
@@ -693,9 +708,12 @@ fn count_visual_grandstaff_barlines(
         let mut y = y0;
         while y <= y1 {
             total_rows += 1;
+            let row = y * wi;
             let mut row_dark = false;
             for x in lx..=rx {
-                if gray.get_pixel(x as u32, y as u32)[0] < 160 {
+                if conn_mask.get(row + x).copied().unwrap_or(0) != 0
+                    || gray.get_pixel(x as u32, y as u32)[0] < 178
+                {
                     row_dark = true;
                     break;
                 }
@@ -705,7 +723,7 @@ fn count_visual_grandstaff_barlines(
             }
             y += 2;
         }
-        if total_rows > 0 && covered * 100 >= total_rows * 86 {
+        if total_rows > 0 && covered * 100 >= total_rows * 82 {
             hits.push(dx);
         }
     }

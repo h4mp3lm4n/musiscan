@@ -461,11 +461,16 @@ fn is_standard_measure_fraction(r: Rational) -> bool {
 /// de-tupletizing strictly improves polyphonic voice alignment (or fixes an incomplete single-voice
 /// run into a standard bar length). Real triplets (where alignment is already clean) are untouched.
 fn fix_spurious_tuplets(groups: &mut [SymbolChord]) {
-    // Identify measure slices [m0..m1)
+    // Identify measure/system slices [m0..m1)
     let mut ranges: Vec<(usize, usize)> = Vec::new();
     let mut m_start = 0usize;
     for (i, g) in groups.iter().enumerate() {
-        if g.is_barline() {
+        let is_boundary = g.is_barline()
+            || g.symbols
+                .first()
+                .map(|s| s.rhythm == "newline")
+                .unwrap_or(false);
+        if is_boundary {
             if i > m_start {
                 ranges.push((m_start, i));
             }
@@ -633,9 +638,26 @@ fn find_division_and_nominators(
         if let Some(&vbars) = system_bar_counts.get(*sys_idx) {
             if vbars >= 2 && cur_sys_dur.is_positive() {
                 let per_bar = cur_sys_dur.mul(Rational::new(1, vbars as i64));
-                if is_standard_measure_fraction(per_bar) {
+                let matched = if is_standard_measure_fraction(per_bar) {
+                    Some(per_bar)
+                } else {
+                    // Tolerate a single missed 16th/8th note per system when matching visual barlines
+                    let per_f = per_bar.num as f64 / per_bar.den.max(1) as f64;
+                    let std_cands = [
+                        Rational::ONE,
+                        Rational::new(3, 4),
+                        Rational::new(1, 2),
+                        Rational::new(3, 8),
+                        Rational::new(6, 4),
+                    ];
+                    std_cands.into_iter().find(|c| {
+                        let cf = c.num as f64 / c.den as f64;
+                        (per_f - cf).abs() <= 0.065
+                    })
+                };
+                if let Some(m_frac) = matched {
                     for _ in 0..vbars {
-                        visual_meter_votes.push(per_bar);
+                        visual_meter_votes.push(m_frac);
                     }
                 }
             }
@@ -1874,6 +1896,34 @@ pub fn generate_musicxml_with_context(
         }
 
         if rhythm == "newline" {
+            // Systems almost always end on a barline; if the decoder missed the final right-edge
+            // barline and the current measure is already nearly full (>= 75%), close it cleanly
+            // so a rhythmic slip on System N never bleeds into System N+1.
+            if measure_has_musical_content(&cur) {
+                let cur_end = clock
+                    .voice_free
+                    .values()
+                    .copied()
+                    .max()
+                    .unwrap_or(clock.time);
+                let cur_ticks = cur_end.mul_int(division);
+                let expected = calc_expected_ticks(active_beats, active_beat_type);
+                if expected > 0 && cur_ticks * 4 >= expected * 3 {
+                    close_measure(
+                        &mut measures,
+                        &mut cur,
+                        &mut clock,
+                        &mut rest_measures,
+                        &mut open_volta_in_cur,
+                        &mut volta_closed_in_cur,
+                        &mut last_volta_measure,
+                        nominator,
+                        active_beats,
+                        active_beat_type,
+                    );
+                    last_attr_idx = None;
+                }
+            }
             continue;
         } else if rhythm.starts_with("clef_") {
             let idx = match prev_attr {

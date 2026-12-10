@@ -89,7 +89,7 @@ const INSTRUMENT_GROUPS: { group: string; items: { id: InstrumentId; label: stri
   },
 ];
 
-const ZOOM_PRESETS = [0.6, 0.75, 0.9, 1.0, 1.25, 1.5];
+const ZOOM_PRESETS = [0.4, 0.48, 0.56, 0.68, 0.82, 0.95, 1.1, 1.35];
 
 type DisplayMode = 'score' | 'scan' | 'split';
 
@@ -214,10 +214,10 @@ function sanitizeScoreXml(xmlText: string): string {
 }
 
 function computeSmartZoom(width: number): number {
-  if (width < 420) return 0.56;
-  if (width < 600) return 0.68;
-  if (width < 840) return 0.82;
-  if (width < 1120) return 0.94;
+  if (width < 460) return 0.45;
+  if (width < 640) return 0.58;
+  if (width < 880) return 0.78;
+  if (width < 1120) return 0.92;
   return 1.04;
 }
 
@@ -520,13 +520,16 @@ export const ScorePreview: React.FC<ScorePreviewProps> = ({
         const xmlText = sanitizeScoreXml(rawXml);
         if (cancelled || !containerRef.current) return;
 
+        const containerW = containerRef.current.clientWidth || window.innerWidth;
+        const isNarrowMobile = containerW < 560;
+
         containerRef.current.innerHTML = '';
         const osmd = new OpenSheetMusicDisplay(containerRef.current, {
           autoResize: true,
           drawTitle: true,
           drawSubtitle: true,
           drawComposer: true,
-          drawPartNames: true,
+          drawPartNames: !isNarrowMobile,
           drawMeasureNumbers: true,
           drawMeasureNumbersOnlyAtSystemStart: true,
           followCursor: true,
@@ -542,12 +545,24 @@ export const ScorePreview: React.FC<ScorePreviewProps> = ({
         });
 
         osmd.EngravingRules.DefaultFontFamily = 'Georgia, "Times New Roman", serif';
-        osmd.EngravingRules.PageTopMargin = 3.0;
-        osmd.EngravingRules.PageLeftMargin = 2.2;
-        osmd.EngravingRules.PageRightMargin = 2.2;
-        osmd.EngravingRules.StaffDistance = 7.0;
-        osmd.EngravingRules.BetweenStaffDistance = 6.0;
-        osmd.EngravingRules.MinSkyBottomDistBetweenSystems = 4.2;
+        if (isNarrowMobile) {
+          osmd.EngravingRules.CompactMode = true;
+          osmd.EngravingRules.PageTopMargin = 1.6;
+          osmd.EngravingRules.PageLeftMargin = 0.6;
+          osmd.EngravingRules.PageRightMargin = 0.6;
+          osmd.EngravingRules.StaffDistance = 6.2;
+          osmd.EngravingRules.BetweenStaffDistance = 5.0;
+          osmd.EngravingRules.MinSkyBottomDistBetweenSystems = 3.2;
+          osmd.EngravingRules.VoiceSpacingMultiplierVexflow = 0.74;
+          osmd.EngravingRules.VoiceSpacingAddendVexflow = 1.8;
+        } else {
+          osmd.EngravingRules.PageTopMargin = 3.0;
+          osmd.EngravingRules.PageLeftMargin = 2.2;
+          osmd.EngravingRules.PageRightMargin = 2.2;
+          osmd.EngravingRules.StaffDistance = 7.0;
+          osmd.EngravingRules.BetweenStaffDistance = 6.0;
+          osmd.EngravingRules.MinSkyBottomDistBetweenSystems = 4.2;
+        }
 
         osmdRef.current = osmd;
         await osmd.load(xmlText);
