@@ -1536,10 +1536,10 @@ export const App: React.FC = () => {
               </section>
             )}
 
-            {/* Compact OMR Engine Picker */}
+            {/* Compact OMR Mode Picker (Gedruckte Noten vs Handschrift) */}
             {capabilities && (
               <section className="card">
-                <h3>Erkennungs-Engine</h3>
+                <h3>Vorlagen-Typ &amp; Erkennungsmodus</h3>
                 <div className="engine-grid">
                   {capabilities.engines.map((eng) => (
                     <button
@@ -1554,6 +1554,8 @@ export const App: React.FC = () => {
                         <div className="row gap-2">
                           {eng.id === 'hybrid' ? (
                             <Award size={16} className="text-green" />
+                          ) : eng.id === 'handwriting' ? (
+                            <Sparkles size={16} className="text-violet" />
                           ) : eng.id === 'standard' ? (
                             <Cpu size={16} className="text-sky" />
                           ) : (
@@ -1640,6 +1642,21 @@ export const App: React.FC = () => {
 
                 {activeProject.pages.length > 0 && (
                   <div className="row gap-1 wrap">
+                    {capabilities && capabilities.engines.length > 1 && (
+                      <div className="segmented" title="Vorlagen-Typ für die Erkennung wählen">
+                        {capabilities.engines.map((eng) => (
+                          <button
+                            key={eng.id}
+                            type="button"
+                            className={selectedEngine === eng.id ? 'active' : ''}
+                            onClick={() => setSelectedEngine(eng.id)}
+                            disabled={!!busyMessage || !eng.available}
+                          >
+                            {eng.short_label}
+                          </button>
+                        ))}
+                      </div>
+                    )}
                     <button
                       className="btn btn-primary btn-sm"
                       onClick={() => void handleRecognizeAll(false)}

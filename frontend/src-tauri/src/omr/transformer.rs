@@ -115,6 +115,7 @@ impl HomrTransformer {
         }
 
         let mut decoded: Vec<EncodedSymbol> = Vec::new();
+        let mut token_sigs: Vec<(usize, usize, usize)> = Vec::new();
 
         for step in 0..MAX_SEQ_LEN {
             let mut feed: Vec<(Cow<'static, str>, SessionInputValue<'_>)> =
@@ -196,6 +197,15 @@ impl HomrTransformer {
             let sym = self.vocab.decode(r_id, p_id, l_id, pos_id, a_id, s_id);
             if sym.rhythm != "PAD" && sym.rhythm != "BOS" && sym.rhythm != "EOS" {
                 decoded.push(sym);
+                token_sigs.push((r_id, p_id, pos_id));
+
+                // Repetition-loop breaker (critical for noisy handwritten ink smudges):
+                // if the exact same 1..=4 token motif repeats >= 12 consecutive times,
+                // trim the runaway hallucinated tail cleanly and stop early!
+                if let Some(trim_len) = detect_runaway_loop(&token_sigs) {
+                    decoded.truncate(decoded.len().saturating_sub(trim_len));
+                    break;
+                }
             }
         }
 
@@ -224,6 +234,32 @@ fn argmax_last_dim(outputs: &ort::session::SessionOutputs<'_>, name: &str) -> Re
         }
     }
     Ok(best_idx)
+}
+
+/// Detects autoregressive repetition loops (period 1..=4 repeating >= 12 times in a row)
+/// and returns how many trailing hallucinated tokens to trim back (keeping the first 2 motifs).
+fn detect_runaway_loop(sigs: &[(usize, usize, usize)]) -> Option<usize> {
+    let n = sigs.len();
+    for period in 1..=4usize {
+        let min_reps = if period == 1 { 14 } else { 12 };
+        let needed = period * min_reps;
+        if n < needed {
+            continue;
+        }
+        let tail = &sigs[n - needed..];
+        let motif = &tail[0..period];
+        let mut all_match = true;
+        for r in 1..min_reps {
+            if &tail[r * period..(r + 1) * period] != motif {
+                all_match = false;
+                break;
+            }
+        }
+        if all_match {
+            return Some(period * (min_reps - 2));
+        }
+    }
+    None
 }
 
 #[cfg(test)]

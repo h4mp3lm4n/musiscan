@@ -39,16 +39,106 @@ pub struct SegnetMasks {
 
 /// Resize page to homr's canonical width (1920px) so staff spacing matches Segnet training scale.
 pub fn normalize_page_scale(gray: &GrayImage) -> GrayImage {
+    normalize_page_scale_for_mode(gray, false)
+}
+
+/// Mode-aware page scaling:
+/// - Printed mode: canonical 1920px width (exact homr training scale).
+/// - Handwriting mode: estimates actual staff spacing so both oversized hand-drawn staves
+///   (e.g. 2 big staves on a smartphone photo) and wide landscape manuscript sheets land inside
+///   Segnet's optimal 13–17px staff-unit window while capping width to <= 2400px for mobile speed.
+pub fn normalize_page_scale_for_mode(gray: &GrayImage, handwriting: bool) -> GrayImage {
     let (w, h) = gray.dimensions();
     if w == 0 || h == 0 {
         return gray.clone();
     }
-    let target_w: u32 = 1920;
+    let target_w: u32 = if !handwriting {
+        1920
+    } else if let Some(est_unit) = estimate_gray_staff_unit(gray) {
+        let desired_scale = 15.0 / est_unit;
+        let scaled_w = ((w as f32) * desired_scale).round() as u32;
+        scaled_w.clamp(1280, 2400)
+    } else if w * 10 > h * 13 {
+        // Wide landscape manuscript (like CVC-MUSCIMA or landscape notebook)
+        2240
+    } else {
+        1920
+    };
     if w == target_w {
         return gray.clone();
     }
     let target_h = ((h as f64) * (target_w as f64) / (w as f64)).round().max(1.0) as u32;
     image::imageops::resize(gray, target_w, target_h, FilterType::Triangle)
+}
+
+/// Fast (~2ms) autocorrelation estimator of vertical staff-line spacing directly on grayscale ink,
+/// allowing Handwriting mode to normalize huge or tiny hand-drawn staves before running Segnet.
+fn estimate_gray_staff_unit(gray: &GrayImage) -> Option<f32> {
+    let (w, h) = gray.dimensions();
+    let wi = w as usize;
+    let hi = h as usize;
+    if wi < 120 || hi < 120 {
+        return None;
+    }
+    // Count horizontally-continuous thin dark pixels per row (sample every 3rd column for speed)
+    let mut row_score = vec![0f32; hi];
+    let x0 = wi / 10;
+    let x1 = (wi * 9) / 10;
+    for y in 2..(hi - 2) {
+        let mut s = 0u32;
+        let mut x = x0;
+        while x + 6 < x1 {
+            let v0 = gray.get_pixel(x as u32, y as u32)[0];
+            if v0 < 155 {
+                let v1 = gray.get_pixel((x + 3) as u32, y as u32)[0];
+                let v2 = gray.get_pixel((x + 6) as u32, y as u32)[0];
+                let up = gray.get_pixel(x as u32, (y - 2) as u32)[0];
+                let dn = gray.get_pixel(x as u32, (y + 2) as u32)[0];
+                if v1 < 165 && v2 < 165 && (up > 175 || dn > 175) {
+                    s += 1;
+                }
+            }
+            x += 3;
+        }
+        row_score[y] = s as f32;
+    }
+
+    let mean: f32 = row_score.iter().sum::<f32>() / hi as f32;
+    if mean < 1.5 {
+        return None;
+    }
+    let centered: Vec<f32> = row_score.iter().map(|&v| (v - mean).max(0.0)).collect();
+    let energy: f32 = centered.iter().map(|&v| v * v).sum();
+    if energy < 1.0 {
+        return None;
+    }
+
+    // Search lags in [6..=72] px for strongest staff-line periodicity (harmonics 1x + 2x)
+    let max_lag = 72usize.min(hi / 6);
+    let mut best_lag = 0usize;
+    let mut best_val = 0.0f32;
+    for lag in 6..=max_lag {
+        let mut c1 = 0.0f32;
+        for y in 0..(hi - lag) {
+            c1 += centered[y] * centered[y + lag];
+        }
+        let mut c2 = 0.0f32;
+        if lag * 2 < hi {
+            for y in 0..(hi - lag * 2) {
+                c2 += centered[y] * centered[y + lag * 2];
+            }
+        }
+        let combined = (c1 + 0.65 * c2) / energy;
+        if combined > best_val {
+            best_val = combined;
+            best_lag = lag;
+        }
+    }
+    if best_lag >= 6 && best_val >= 0.28 {
+        Some(best_lag as f32)
+    } else {
+        None
+    }
 }
 
 /// Run homr Segnet ONNX over 320x320 tiles and reconstruct per-pixel class masks.
@@ -348,12 +438,22 @@ pub fn extract_systems_from_segnet(
     gray: &GrayImage,
     masks: &SegnetMasks,
 ) -> Result<ExtractedPageSystems, String> {
+    extract_systems_from_segnet_with_mode(gray, masks, false)
+}
+
+/// Mode-aware system extraction: when `handwriting == true`, adds hybrid horizontal-line fallback
+/// for faint pencil/hand-drawn staves and piecewise vertical curved-staff straightening!
+pub fn extract_systems_from_segnet_with_mode(
+    gray: &GrayImage,
+    masks: &SegnetMasks,
+    handwriting: bool,
+) -> Result<ExtractedPageSystems, String> {
     let w = masks.width;
     let h = masks.height;
 
     // 1. Deskew using Segnet staff mask if page is noticeably tilted
     let skew = estimate_skew_deg(&masks.staff, w, h);
-    let (work_gray, staff_mask, conn_mask, notehead_mask, clefs_mask): (
+    let (work_gray, mut staff_mask, conn_mask, notehead_mask, clefs_mask): (
         GrayImage,
         Vec<u8>,
         Vec<u8>,
@@ -388,7 +488,7 @@ pub fn extract_systems_from_segnet(
         )
     };
 
-    // 2. Horizontal projection of staff pixels
+    // 2. Horizontal projection of staff pixels (with handwriting fallback for faint hand-drawn lines)
     let mut row_counts = vec![0u32; h];
     for y in 0..h {
         let row = y * w;
@@ -401,7 +501,43 @@ pub fn extract_systems_from_segnet(
         row_counts[y] = c;
     }
 
-    let max_row = row_counts.iter().copied().max().unwrap_or(0);
+    let mut max_row = row_counts.iter().copied().max().unwrap_or(0);
+    if handwriting && max_row < (w as u32 / 8).max(80) {
+        // Augment sparse Segnet staff mask with horizontal dark-run detector for faint pencil/hand-drawn staves
+        let min_run = (w / 48).clamp(24, 52);
+        for y in 2..(h.saturating_sub(2)) {
+            let row = y * w;
+            let mut run = 0usize;
+            for x in 0..w {
+                let dark = work_gray.get_pixel(x as u32, y as u32)[0] < 165;
+                let thin = work_gray.get_pixel(x as u32, (y - 2) as u32)[0] > 160
+                    || work_gray.get_pixel(x as u32, (y + 2) as u32)[0] > 160;
+                if dark && thin {
+                    run += 1;
+                } else {
+                    if run >= min_run {
+                        for rx in (x - run)..x {
+                            staff_mask[row + rx] = 1;
+                        }
+                    }
+                    run = 0;
+                }
+            }
+            if run >= min_run {
+                for rx in (w - run)..w {
+                    staff_mask[row + rx] = 1;
+                }
+            }
+            let mut c = 0u32;
+            for x in 0..w {
+                if staff_mask[row + x] != 0 {
+                    c += 1;
+                }
+            }
+            row_counts[y] = c;
+        }
+        max_row = row_counts.iter().copied().max().unwrap_or(0);
+    }
     if max_row < (w as u32 / 14).max(40) {
         return Err(
             "Es wurden keine Notenlinien auf dieser Seite gefunden. Bitte prüfe Beleuchtung und Ausschnitt."
@@ -981,8 +1117,24 @@ pub fn extract_systems_from_segnet(
             continue;
         }
 
-        let cropped = image::imageops::crop_imm(&work_gray, cx0 as u32, cy0 as u32, crop_w, crop_h)
-            .to_image();
+        let raw_crop =
+            image::imageops::crop_imm(&work_gray, cx0 as u32, cy0 as u32, crop_w, crop_h)
+                .to_image();
+        let cropped = if handwriting {
+            straighten_curved_system(
+                &raw_crop,
+                &staff_mask,
+                w,
+                h,
+                cx0,
+                cy0,
+                y_top,
+                y_bot,
+                refined_unit,
+            )
+        } else {
+            raw_crop
+        };
         let canvas = fit_on_tromr_canvas(&cropped);
         let wf = w.max(1) as f32;
         let hf = h.max(1) as f32;
@@ -1259,4 +1411,133 @@ fn fit_on_tromr_canvas(crop: &GrayImage) -> GrayImage {
         }
     }
     canvas
+}
+
+/// Piecewise vertical de-warping for wavy, drooping, or locally-sloped handwritten staves:
+/// tracks the staff-line vertical center across 16 horizontal strips, smooths out jitter,
+/// and shifts each column vertically via bilinear interpolation so the staff runs dead-straight.
+#[allow(clippy::too_many_arguments)]
+fn straighten_curved_system(
+    crop: &GrayImage,
+    staff_mask: &[u8],
+    page_w: usize,
+    page_h: usize,
+    cx0: usize,
+    cy0: usize,
+    staff_y_top: usize,
+    staff_y_bot: usize,
+    refined_unit: f32,
+) -> GrayImage {
+    let (cw, ch) = crop.dimensions();
+    let wi = cw as usize;
+    let hi = ch as usize;
+    if wi < 120 || hi < 24 {
+        return crop.clone();
+    }
+
+    const STRIPS: usize = 16;
+    let strip_w = (wi / STRIPS).max(1);
+    let band_y0 = staff_y_top.saturating_sub(refined_unit.round() as usize).max(cy0);
+    let band_y1 = (staff_y_bot + refined_unit.round() as usize)
+        .min(cy0 + hi)
+        .min(page_h);
+    if band_y1 <= band_y0 + 6 {
+        return crop.clone();
+    }
+
+    let mut centers: Vec<Option<f32>> = vec![None; STRIPS];
+    for s in 0..STRIPS {
+        let sx0 = cx0 + s * strip_w;
+        let sx1 = (if s + 1 == STRIPS {
+            cx0 + wi
+        } else {
+            sx0 + strip_w
+        })
+        .min(page_w);
+        let mut y_sum = 0.0f64;
+        let mut cnt = 0u64;
+        for y in band_y0..band_y1 {
+            let row = y * page_w;
+            for x in sx0..sx1 {
+                if staff_mask[row + x] != 0 {
+                    y_sum += y as f64;
+                    cnt += 1;
+                }
+            }
+        }
+        if cnt >= 25 {
+            centers[s] = Some((y_sum / cnt as f64) as f32);
+        }
+    }
+
+    let valid_vals: Vec<f32> = centers.iter().filter_map(|&v| v).collect();
+    if valid_vals.len() < 6 {
+        return crop.clone();
+    }
+    let mut sorted = valid_vals.clone();
+    sorted.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+    let median_y = sorted[sorted.len() / 2];
+
+    // Interpolate missing strips linearly and clamp outlier offsets
+    let max_shift = (refined_unit * 1.6).clamp(8.0, 42.0);
+    let mut offsets = vec![0.0f32; STRIPS];
+    for s in 0..STRIPS {
+        let raw_y = if let Some(v) = centers[s] {
+            v
+        } else {
+            let left = (0..s).rev().find_map(|i| centers[i].map(|v| (i, v)));
+            let right = ((s + 1)..STRIPS).find_map(|i| centers[i].map(|v| (i, v)));
+            match (left, right) {
+                (Some((li, lv)), Some((ri, rv))) => {
+                    let t = (s - li) as f32 / (ri - li) as f32;
+                    lv + t * (rv - lv)
+                }
+                (Some((_, lv)), None) => lv,
+                (None, Some((_, rv))) => rv,
+                (None, None) => median_y,
+            }
+        };
+        offsets[s] = (raw_y - median_y).clamp(-max_shift, max_shift);
+    }
+
+    // 2 passes of 3-tap smoothing so curvature correction is silky-smooth with zero stair-stepping
+    for _ in 0..2 {
+        let prev = offsets.clone();
+        for s in 0..STRIPS {
+            let l = prev[s.saturating_sub(1)];
+            let c = prev[s];
+            let r = prev[(s + 1).min(STRIPS - 1)];
+            offsets[s] = 0.25 * l + 0.50 * c + 0.25 * r;
+        }
+    }
+
+    let min_off = offsets.iter().copied().fold(f32::INFINITY, f32::min);
+    let max_off = offsets.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+    // Skip warping if the staff is already straight (< 3.0px total sag)
+    if (max_off - min_off) < 3.0 {
+        return crop.clone();
+    }
+
+    let mut dst = GrayImage::from_pixel(cw, ch, Luma([255u8]));
+    for x in 0..wi {
+        // Linear interpolation between strip centers
+        let pos = ((x as f32 + 0.5) / strip_w as f32) - 0.5;
+        let s0 = pos.floor().clamp(0.0, (STRIPS - 1) as f32) as usize;
+        let s1 = (s0 + 1).min(STRIPS - 1);
+        let frac = (pos - s0 as f32).clamp(0.0, 1.0);
+        let dy = offsets[s0] * (1.0 - frac) + offsets[s1] * frac;
+
+        for y in 0..hi {
+            let sy = y as f32 + dy;
+            if sy >= 0.0 && sy < (hi - 1) as f32 {
+                let y0 = sy.floor() as u32;
+                let fy = sy - y0 as f32;
+                let p0 = crop.get_pixel(x as u32, y0)[0] as f32;
+                let p1 = crop.get_pixel(x as u32, y0 + 1)[0] as f32;
+                let v = (p0 * (1.0 - fy) + p1 * fy).round().clamp(0.0, 255.0) as u8;
+                dst.put_pixel(x as u32, y as u32, Luma([v]));
+            }
+        }
+    }
+    dst
 }

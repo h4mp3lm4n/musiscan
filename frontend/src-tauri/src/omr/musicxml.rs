@@ -762,18 +762,30 @@ fn find_division_and_nominators(
             let norm = factor_overlong_measure(v);
             *counts.entry(norm).or_insert(0) += 1;
         }
-        // Standard musical measure lengths (whole=4/4, 3/4=6/8, 1/2=2/4, 3/8, 9/8, 3/2=6/4)
-        let is_standard = |r: Rational| -> bool {
-            matches!(
-                (r.num, r.den),
-                (1, 1) | (3, 4) | (1, 2) | (3, 8) | (9, 8) | (3, 2) | (1, 4) | (5, 4)
-            )
+        // Prefer universal musical meters (4/4, 3/4=6/8, 2/4, 3/8) over rare odd meters (5/4, 6/4, 9/8)
+        // unless the odd meter clearly represents >= 55% of all measures (prevents 1-2 messy handwritten bars
+        // from skewing a 4/4 or 3/4 piece into 5/4 or 6/4!).
+        let total_votes: usize = counts.values().sum();
+        let meter_tier = |r: Rational| -> u8 {
+            match (r.num, r.den) {
+                (1, 1) | (3, 4) | (1, 2) | (3, 8) => 2,
+                (9, 8) | (3, 2) | (1, 4) | (5, 4) => 1,
+                _ => 0,
+            }
+        };
+        let eff_tier = |r: Rational, c: usize| -> u8 {
+            let t = meter_tier(r);
+            if t == 1 && total_votes >= 3 && c * 100 >= total_votes * 55 {
+                2 // genuine odd-meter piece (e.g. Take Five 5/4)
+            } else {
+                t
+            }
         };
         counts
             .into_iter()
             .max_by(|&(r1, c1), &(r2, c2)| {
-                is_standard(r1)
-                    .cmp(&is_standard(r2))
+                eff_tier(r1, c1)
+                    .cmp(&eff_tier(r2, c2))
                     .then_with(|| c1.cmp(&c2))
                     .then_with(|| r2.cmp(&r1)) // on tie, prefer smaller (non-overfull) measure!
             })
@@ -1750,6 +1762,35 @@ fn add_or_merge_barline(
         repeat,
         ending,
     });
+}
+
+/// Sanitizes common handwriting-specific decoder artifacts before MusicXML assembly:
+/// - Snaps impossible ink-speck micro-durations (`note_64`, `note_128`, `rest_64`, `rest_128`)
+///   cleanly into `note_16` / `rest_16` so playback stays smooth and readable.
+/// - Normalizes hand-drawn `4/4` time signatures misread as `timeSignature/2` (`2/2`)
+///   when the piece is written in quarter/eighth notes rather than alla-breve half/whole notes.
+pub fn sanitize_handwriting_symbols(symbols: &mut [EncodedSymbol]) {
+    let mut quarter_or_shorter = 0usize;
+    let mut half_or_longer = 0usize;
+    for s in symbols.iter_mut() {
+        if s.rhythm.starts_with("note_64") || s.rhythm.starts_with("note_128") {
+            s.rhythm = "note_16".into();
+        } else if s.rhythm.starts_with("rest_64") || s.rhythm.starts_with("rest_128") {
+            s.rhythm = "rest_16".into();
+        }
+        if s.rhythm.starts_with("note_4") || s.rhythm.starts_with("note_8") || s.rhythm.starts_with("note_16") {
+            quarter_or_shorter += 1;
+        } else if s.rhythm.starts_with("note_1") || s.rhythm.starts_with("note_2") {
+            half_or_longer += 1;
+        }
+    }
+    if quarter_or_shorter >= 6 && quarter_or_shorter >= half_or_longer * 2 {
+        for s in symbols.iter_mut() {
+            if s.rhythm == "timeSignature/2" {
+                s.rhythm = "timeSignature/4".into();
+            }
+        }
+    }
 }
 
 /// One decoded system row belonging to a specific musical part (e.g. Vocal or Piano).

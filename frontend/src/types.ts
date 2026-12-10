@@ -1,4 +1,4 @@
-export type EngineMode = 'hybrid' | 'audiveris' | 'standard' | 'pro';
+export type EngineMode = 'hybrid' | 'handwriting' | 'audiveris' | 'standard' | 'pro';
 export type PageStatus = 'pending' | 'processing' | 'done' | 'error';
 export type SourceType = 'scan' | 'import';
 export type GroupByMode = 'none' | 'setlist' | 'favorites' | 'artist' | 'genre' | 'tag';

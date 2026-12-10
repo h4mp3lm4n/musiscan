@@ -62,7 +62,11 @@ export async function getTauriCapabilities(): Promise<SystemCapabilities | null>
     const engines = res.engines
       .filter((e) => e.available)
       .map((e) => ({
-        id: (e.id === 'audiveris' ? 'audiveris' : 'hybrid') as EngineMode,
+        id: (e.id === 'handwriting'
+          ? 'handwriting'
+          : e.id === 'audiveris'
+            ? 'audiveris'
+            : 'hybrid') as EngineMode,
         name: e.name,
         short_label: e.short_label,
         description: e.description,
@@ -107,7 +111,11 @@ export async function recognizeViaTauriNative(
     });
     return {
       musicxml: res.musicxml,
-      engineUsed: (res.engine_used === 'audiveris' ? 'audiveris' : 'hybrid') as EngineMode,
+      engineUsed: (res.engine_used === 'handwriting'
+        ? 'handwriting'
+        : res.engine_used === 'audiveris'
+          ? 'audiveris'
+          : 'hybrid') as EngineMode,
     };
   } finally {
     unlisten();

@@ -125,14 +125,24 @@ fn find_audiveris_exe() -> Option<PathBuf> {
 pub fn detect_capabilities() -> NativeCapabilities {
     let has_audiveris = find_audiveris_exe().is_some();
 
-    let mut engines = vec![NativeEngineInfo {
-        id: "hybrid".into(),
-        name: "MusiScan Nativ (Rust + ONNX)".into(),
-        short_label: "Nativ (ONNX)".into(),
-        description: "Native Notenerkennung (Segnet + TrOMR) mit automatischer Schatten- und Schiefstandkorrektur.".into(),
-        available: true,
-        recommended_for: "Gedruckte Noten, PDFs, Kamera-Fotos & saubere Handschrift".into(),
-    }];
+    let mut engines = vec![
+        NativeEngineInfo {
+            id: "hybrid".into(),
+            name: "Gedruckte Noten (Standard)".into(),
+            short_label: "Drucknoten".into(),
+            description: "Optimiert für gedruckte Noten, PDFs, Chorsätze & Smartphone-Fotos.".into(),
+            available: true,
+            recommended_for: "Gedruckte Noten, PDFs, Gesang+Klavier & Chorsätze".into(),
+        },
+        NativeEngineInfo {
+            id: "handwriting".into(),
+            name: "Handschrift-Modus (Spezial)".into(),
+            short_label: "Handschrift".into(),
+            description: "Spezial-Pipeline für handgeschriebene Noten (Bleistift/Kugelschreiber-Verstärkung, Wellen-Begradigung & Doppelpass-Abgleich).".into(),
+            available: true,
+            recommended_for: "Handgeschriebene Notenblätter, Bleistift-Skizzen & Kugelschreiber-Notizen".into(),
+        },
+    ];
 
     if has_audiveris {
         engines.push(NativeEngineInfo {
@@ -193,8 +203,9 @@ pub fn recognize_image_native(
         emit_progress(app, pct, &msg);
     })?;
 
+    let is_handwriting = engine == "handwriting";
     let (musicxml, shadow_normalized) =
-        run_native_onnx_pipeline(&raw_bytes, &model_paths, |payload| {
+        run_native_onnx_pipeline_with_mode(&raw_bytes, &model_paths, is_handwriting, |payload| {
             emit_cv_progress(app, payload);
         })?;
 
@@ -213,15 +224,33 @@ pub fn recognize_image_native(
     );
     Ok(NativeRecognizeResult {
         musicxml,
-        engine_used: "hybrid".into(),
+        engine_used: if is_handwriting {
+            "handwriting".into()
+        } else {
+            "hybrid".into()
+        },
         shadow_normalized,
     })
 }
 
-/// Core pure-Rust + ONNX homr pipeline (can also be called directly in tests/CLI without Tauri).
+/// Core pure-Rust + ONNX homr pipeline (printed-music default).
 pub fn run_native_onnx_pipeline<F>(
     raw_bytes: &[u8],
     model_paths: &models::HomrModelPaths,
+    on_progress: F,
+) -> Result<(String, bool), String>
+where
+    F: FnMut(OmrProgressPayload),
+{
+    run_native_onnx_pipeline_with_mode(raw_bytes, model_paths, false, on_progress)
+}
+
+/// Mode-aware pure-Rust + ONNX pipeline supporting both Printed (`handwriting = false`)
+/// and dedicated Handwriting (`handwriting = true`) recognition.
+pub fn run_native_onnx_pipeline_with_mode<F>(
+    raw_bytes: &[u8],
+    model_paths: &models::HomrModelPaths,
+    handwriting: bool,
     mut on_progress: F,
 ) -> Result<(String, bool), String>
 where
@@ -233,7 +262,11 @@ where
 
     on_progress(OmrProgressPayload {
         percent: 30,
-        step: "Schattenkorrektur & Kontrastoptimierung…".into(),
+        step: if handwriting {
+            "Handschrift-Kontrast & Tinten-Verstärkung…".into()
+        } else {
+            "Schattenkorrektur & Kontrastoptimierung…".into()
+        },
         stage: Some("preprocess".into()),
         preview_data_url: None,
         systems: None,
@@ -241,8 +274,8 @@ where
         completed_systems: None,
         symbols_found: None,
     });
-    let (clean_gray, tele) = preprocess::preprocess_sheet_to_gray(raw_bytes)?;
-    let scaled_gray = segnet::normalize_page_scale(&clean_gray);
+    let (clean_gray, tele) = preprocess::preprocess_sheet_to_gray_with_mode(raw_bytes, handwriting)?;
+    let scaled_gray = segnet::normalize_page_scale_for_mode(&clean_gray, handwriting);
     let clean_preview = segnet::render_gray_preview_data_url(&scaled_gray);
 
     on_progress(OmrProgressPayload {
@@ -272,7 +305,11 @@ where
 
     on_progress(OmrProgressPayload {
         percent: 60,
-        step: "Notensysteme werden ausgerichtet & zugeschnitten…".into(),
+        step: if handwriting {
+            "Handgeschriebene Zeilen werden geglättet & ausgerichtet…".into()
+        } else {
+            "Notensysteme werden ausgerichtet & zugeschnitten…".into()
+        },
         stage: Some("systems".into()),
         preview_data_url: None,
         systems: None,
@@ -280,7 +317,8 @@ where
         completed_systems: None,
         symbols_found: None,
     });
-    let extracted = segnet::extract_systems_from_segnet(&scaled_gray, &masks)?;
+    let extracted =
+        segnet::extract_systems_from_segnet_with_mode(&scaled_gray, &masks, handwriting)?;
     let systems = extracted.systems;
     let detected_tempo = extracted.detected_tempo;
     let system_bar_counts: Vec<usize> = systems.iter().map(|s| s.visual_bar_count).collect();
@@ -360,7 +398,22 @@ where
             completed_systems: Some(idx),
             symbols_found: Some(note_sym_count),
         });
-        let syms = tr.predict_system(&sys.canvas_gray, sys.is_grandstaff)?;
+        let mut syms = tr.predict_system(&sys.canvas_gray, sys.is_grandstaff)?;
+        if handwriting {
+            // Selective Dual-Contrast Consensus: only run Pass 2 when Pass 1 looks messy/uncertain
+            // (keeps fast 1-pass speed on neat lines while rescuing faint/shaky handwritten lines!).
+            let (score1, needs_retry) = score_handwriting_system(&syms, sys.visual_bar_count);
+            if needs_retry {
+                let reinforced = preprocess::reinforce_handwriting_canvas(&sys.canvas_gray);
+                if let Ok(syms2) = tr.predict_system(&reinforced, sys.is_grandstaff) {
+                    let (score2, _) = score_handwriting_system(&syms2, sys.visual_bar_count);
+                    if score2 > score1 {
+                        syms = syms2;
+                    }
+                }
+            }
+            musicxml::sanitize_handwriting_symbols(&mut syms);
+        }
         note_sym_count += syms.iter().filter(|s| s.is_note_or_rest()).count();
         if num_parts >= 2 {
             if sys.is_grandstaff {
@@ -430,6 +483,45 @@ where
         )
     };
     Ok((xml, tele.shadow_normalized))
+}
+
+/// Evaluates musical coherence of a decoded handwritten system to decide whether a selective
+/// Pass-2 stroke-reinforced decode is worth running (and which candidate wins).
+fn score_handwriting_system(syms: &[EncodedSymbol], visual_bars: usize) -> (i32, bool) {
+    let notes = syms.iter().filter(|s| s.is_note_or_rest()).count();
+    let bars = syms
+        .iter()
+        .filter(|s| s.rhythm.contains("barline") || s.rhythm.starts_with("repeat"))
+        .count();
+    let has_clef = syms.iter().any(|s| s.rhythm.starts_with("clef_"));
+    let micro_noise = syms
+        .iter()
+        .filter(|s| {
+            s.rhythm.starts_with("note_64")
+                || s.rhythm.starts_with("note_128")
+                || s.rhythm.starts_with("rest_64")
+                || s.rhythm.starts_with("rest_128")
+        })
+        .count();
+
+    let mut score: i32 = 0;
+    score += (notes.min(90) as i32) * 2;
+    score += (bars.min(10) as i32) * 14;
+    if has_clef {
+        score += 25;
+    }
+    score -= (micro_noise as i32) * 12;
+    if visual_bars >= 2 && bars > 0 {
+        let diff = (bars as isize - visual_bars as isize).unsigned_abs() as i32;
+        score -= diff * 10;
+    }
+
+    let needs_retry = notes < 6
+        || !has_clef
+        || (bars == 0 && notes >= 8)
+        || micro_noise >= 3
+        || (visual_bars >= 2 && bars + 1 < visual_bars);
+    (score, needs_retry)
 }
 
 fn run_audiveris_cli(
@@ -1109,5 +1201,34 @@ mod tests {
         assert_eq!(p1_xml.matches("<measure ").count(), 3, "P1 should have 3 synced measures");
         assert_eq!(p2_xml.matches("<measure ").count(), 3, "P2 should have 3 synced measures");
         assert!(p1_xml.contains("<rest measure=\"yes\"/>"), "P1 Measure 1 should pad intro with whole-measure rest");
+    }
+
+    #[test]
+    fn sanitizes_handwriting_micro_durations_and_2_2_meter() {
+        let mk = |rhythm: &str, pitch: &str, pos: &str| EncodedSymbol {
+            rhythm: rhythm.into(),
+            pitch: pitch.into(),
+            lift: "empty".into(),
+            articulation: "empty".into(),
+            slur: "empty".into(),
+            position: pos.into(),
+        };
+        let mut syms = vec![
+            mk("clef_G2", "nonote", "upper"),
+            mk("timeSignature/2", "nonote", "upper"),
+            mk("note_4", "E4", "upper"),
+            mk("note_4", "E4", "upper"),
+            mk("note_4", "F4", "upper"),
+            mk("note_4", "G4", "upper"),
+            mk("barline", "nonote", "nonote"),
+            mk("note_4", "G4", "upper"),
+            mk("note_4", "F4", "upper"),
+            mk("note_64", "E4", "upper"),
+            mk("note_128", "D4", "upper"),
+            mk("barline", "nonote", "nonote"),
+        ];
+        super::musicxml::sanitize_handwriting_symbols(&mut syms);
+        assert!(syms.iter().any(|s| s.rhythm == "timeSignature/4"));
+        assert!(!syms.iter().any(|s| s.rhythm == "note_64" || s.rhythm == "note_128"));
     }
 }
