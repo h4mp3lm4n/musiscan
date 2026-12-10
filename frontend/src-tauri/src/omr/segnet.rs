@@ -17,6 +17,8 @@ pub struct DetectedSystem {
     pub is_grandstaff: bool,
     pub bbox: [f32; 4], // normalized [x0, y0, x1, y1] in 0.0..=1.0 on deskewed page
     pub visual_bar_count: usize, // tilt-tolerant visual barlines detected across this system
+    pub system_group: usize, // 0-based page system (row) index; simultaneous parts share system_group
+    pub part_slot: usize,    // 0-based vertical part index within the system (e.g. 0=Vocal, 1=Piano)
 }
 
 pub struct ExtractedPageSystems {
@@ -508,113 +510,470 @@ pub fn extract_systems_from_segnet(
     let median_staff_h = heights[heights.len() / 2];
     let refined_unit = (median_staff_h / 4.0).clamp(8.0, 48.0);
 
-    // 3. Pair adjacent staves into Grand Staffs when connected by a left-edge brace/barline
-    //    or clear alternating piano spacing.
-    let mut systems_raw: Vec<(usize, usize, usize, usize, bool)> = Vec::new(); // (y_top, y_bot, x_min, x_max, is_grandstaff)
-    let mut i = 0usize;
-    while i < bands.len() {
-        let cur = &bands[i];
-        let mut paired = false;
-        if i + 1 < bands.len() {
-            let nxt = &bands[i + 1];
-            let gap = nxt.y_top.saturating_sub(cur.y_bot) as f32;
-            let x_align = (cur.x_min as isize - nxt.x_min as isize).unsigned_abs() as f32
-                <= refined_unit * 8.0;
+    // 3. Multi-staff system grouping & brace/barline-aware part partitioning!
+    //    Supports:
+    //    - 1-staff Lead Sheet / Solo Melody ([Single])
+    //    - 2-staff Piano / Organ Grand Staff ([Grand])
+    //    - 2-staff Choir with lyrics between staves ([Single, Single])
+    //    - 3-staff Vocal + Piano / Violin + Piano ([Single, Grand] or [Grand, Single])
+    //    - 4-staff SATB Choir / String Quartet / Duet + Piano ([Single*4], [Single,Single,Grand], [Grand,Grand])
+    //    - 5+ staff Choir + Piano ([Single*, Grand])
 
-            // Check left-margin connector in symbols|stems OR dark vertical line in grayscale image
-            let left_connector = if gap > 0.0 && gap <= refined_unit * 14.0 && x_align {
-                let x_left = cur.x_min.min(nxt.x_min).saturating_sub((refined_unit * 4.5) as usize);
-                let x_right = (cur.x_min.max(nxt.x_min) + (refined_unit * 1.5) as usize).min(w);
-                let gap_rows = nxt.y_top.saturating_sub(cur.y_bot).max(1);
-                let mut hit_rows = 0usize;
-                for gy in cur.y_bot..nxt.y_top {
-                    let row = gy * w;
-                    let mut row_hit = false;
-                    for gx in x_left..x_right {
-                        if conn_mask[row + gx] != 0
-                            || work_gray.get_pixel(gx as u32, gy as u32)[0] < 145
-                        {
-                            row_hit = true;
-                            break;
-                        }
-                    }
-                    if row_hit {
-                        hit_rows += 1;
-                    }
+    let has_left_system_line = |idx_a: usize, idx_b: usize| -> bool {
+        let cur = &bands[idx_a];
+        let nxt = &bands[idx_b];
+        let gap = nxt.y_top.saturating_sub(cur.y_bot) as f32;
+        if gap <= 0.0 || gap > refined_unit * 28.0 {
+            return false;
+        }
+        let x_align = (cur.x_min as isize - nxt.x_min as isize).unsigned_abs() as f32
+            <= refined_unit * 12.0;
+        if !x_align {
+            return false;
+        }
+        // Stay tightly around the actual staff left edge (x_min - 2.2*unit .. x_min + 1.6*unit)
+        // so dark book spines / table edges to the far left never falsely link separate systems!
+        let x_left = cur
+            .x_min
+            .min(nxt.x_min)
+            .saturating_sub((refined_unit * 2.2) as usize);
+        let x_right = (cur.x_min.max(nxt.x_min) + (refined_unit * 1.6) as usize).min(w);
+        if x_right <= x_left {
+            return false;
+        }
+        let gap_rows = nxt.y_top.saturating_sub(cur.y_bot).max(1);
+        let mut hit_rows = 0usize;
+        let mut segnet_hit_rows = 0usize;
+        for gy in cur.y_bot..nxt.y_top {
+            let row = gy * w;
+            let mut row_hit = false;
+            let mut seg_hit = false;
+            for gx in x_left..x_right {
+                if conn_mask[row + gx] != 0 {
+                    row_hit = true;
+                    seg_hit = true;
+                    break;
                 }
-                (hit_rows as f32 / gap_rows as f32) >= 0.55
-            } else {
-                false
-            };
-
-            // Also check alternating pair spacing when >= 4 staves (e.g. piano page with faint brace)
-            let gap_after = if i + 2 < bands.len() {
-                Some(bands[i + 2].y_top.saturating_sub(nxt.y_bot) as f32)
-            } else {
-                None
-            };
-            let spacing_pair = x_align
-                && gap <= refined_unit * 12.0
-                && gap_after.map(|ga| gap < ga * 0.80).unwrap_or(false);
-
-            if left_connector || spacing_pair {
-                systems_raw.push((
-                    cur.y_top,
-                    nxt.y_bot,
-                    cur.x_min.min(nxt.x_min),
-                    cur.x_max.max(nxt.x_max),
-                    true,
-                ));
-                i += 2;
-                paired = true;
+                if work_gray.get_pixel(gx as u32, gy as u32)[0] < 145 {
+                    row_hit = true;
+                }
+            }
+            if row_hit {
+                hit_rows += 1;
+            }
+            if seg_hit {
+                segnet_hit_rows += 1;
             }
         }
-        if !paired {
-            systems_raw.push((cur.y_top, cur.y_bot, cur.x_min, cur.x_max, false));
+        if (hit_rows as f32 / gap_rows as f32) < 0.52 {
+            return false;
+        }
+        // Reject dark book-spine / page-border shadows: a true system barline or choir bracket
+        // is either recognized by Segnet (`conn_mask`) OR is a crisp thin stroke (not a solid dark band).
+        if (segnet_hit_rows as f32 / gap_rows as f32) >= 0.35 {
+            return true;
+        }
+        // Check that at the gap midpoint, dark pixels in x_left..x_right form a thin stroke,
+        // NOT a wide dark margin border (which fills > 55% of the search band).
+        let mid_y = (cur.y_bot + nxt.y_top) / 2;
+        let band_w = (x_right - x_left).max(1);
+        let mut dark_cols = 0usize;
+        for gx in x_left..x_right {
+            if work_gray.get_pixel(gx as u32, mid_y as u32)[0] < 145 {
+                dark_cols += 1;
+            }
+        }
+        dark_cols > 0 && dark_cols * 100 <= band_w * 55 && dark_cols <= 18
+    };
+
+    // Counts interior vertical barlines (10%..94% of staff width) that bridge continuously
+    // across the vertical gap between adjacent staves — true for Piano RH+LH grand staffs,
+    // and 0 for Vocal↔Piano or Solo↔Piano where lyrics/inter-part whitespace breaks barlines!
+    let interior_barline_bridge_count = |idx_a: usize, idx_b: usize| -> usize {
+        let cur = &bands[idx_a];
+        let nxt = &bands[idx_b];
+        let gap = nxt.y_top.saturating_sub(cur.y_bot) as f32;
+        if gap <= 0.0 || gap > refined_unit * 16.0 {
+            return 0;
+        }
+        let x0 = cur.x_min.max(nxt.x_min);
+        let x1 = cur.x_max.min(nxt.x_max);
+        if x1 <= x0 + 80 {
+            return 0;
+        }
+        let span_w = x1 - x0;
+        let start_dx = (span_w * 10) / 100;
+        let end_dx = (span_w * 94) / 100;
+        if end_dx <= start_dx + 20 {
+            return 0;
+        }
+        let y0 = cur.y_bot;
+        let y1 = nxt.y_top;
+        let gap_rows = y1.saturating_sub(y0);
+        if gap_rows < 4 {
+            return 0;
+        }
+        let win = 5usize;
+        let mut hits: Vec<usize> = Vec::new();
+        for dx in start_dx..end_dx {
+            let cx = x0 + dx;
+            let lx = cx.saturating_sub(win).max(x0);
+            let rx = (cx + win).min(x1);
+            let mut covered = 0usize;
+            let mut total = 0usize;
+            let mut y = y0;
+            while y <= y1 {
+                total += 1;
+                let row = y * w;
+                let mut dark = false;
+                for x in lx..=rx {
+                    if conn_mask.get(row + x).copied().unwrap_or(0) != 0
+                        || work_gray.get_pixel(x as u32, y as u32)[0] < 170
+                    {
+                        dark = true;
+                        break;
+                    }
+                }
+                if dark {
+                    covered += 1;
+                }
+                y += 2;
+            }
+            // Also verify the barline continues through both staff heights around cx
+            if total > 0 && covered * 100 >= total * 82 {
+                // Reject wide text/lyrics blobs: a barline is thin horizontally in the middle of the gap
+                let mid_y = (y0 + y1) / 2;
+                let mut wide_dark = 0usize;
+                let check_l = cx.saturating_sub(14).max(x0);
+                let check_r = (cx + 14).min(x1);
+                for x in check_l..=check_r {
+                    if work_gray.get_pixel(x as u32, mid_y as u32)[0] < 170 {
+                        wide_dark += 1;
+                    }
+                }
+                if wide_dark <= 10 {
+                    hits.push(dx);
+                }
+            }
+        }
+        let min_gap = (span_w / 24).max(24);
+        let mut clusters = 0usize;
+        let mut last_x: Option<usize> = None;
+        for dx in hits {
+            if last_x.map(|lx| dx > lx + min_gap).unwrap_or(true) {
+                clusters += 1;
+            }
+            last_x = Some(dx);
+        }
+        clusters
+    };
+
+    // Precompute pairwise links between consecutive bands
+    let n_bands = bands.len();
+    let mut left_links = vec![false; n_bands.saturating_sub(1)];
+    let mut bridge_counts = vec![0usize; n_bands.saturating_sub(1)];
+    let mut gaps = vec![0f32; n_bands.saturating_sub(1)];
+    for k in 0..n_bands.saturating_sub(1) {
+        gaps[k] = bands[k + 1].y_top.saturating_sub(bands[k].y_bot) as f32;
+        left_links[k] = has_left_system_line(k, k + 1);
+        bridge_counts[k] = interior_barline_bridge_count(k, k + 1);
+    }
+
+    // Group consecutive bands into page systems (rows of simultaneous staves)
+    let mut raw_groups: Vec<Vec<usize>> = Vec::new();
+    let any_explicit_link = left_links.iter().any(|&b| b) || bridge_counts.iter().any(|&c| c >= 2);
+    if any_explicit_link {
+        let mut cur_grp: Vec<usize> = vec![0];
+        for k in 0..n_bands.saturating_sub(1) {
+            // Guard against clipped-margin piano pages where a dark margin artifact touches
+            // the left edge across inter-system gaps: if an unbridged gap sits directly after
+            // a strongly bridged Grand Staff (RH↔LH) AND directly before another bridged Grand Staff,
+            // it is an inter-system break unless the gap is noticeably tighter than the grand staff!
+            let between_two_grandstaffs = bridge_counts[k] == 0
+                && k > 0
+                && k + 1 < bridge_counts.len()
+                && bridge_counts[k - 1] >= 2
+                && bridge_counts[k + 1] >= 2
+                && gaps[k] >= gaps[k - 1] * 0.90;
+
+            let linked = !between_two_grandstaffs
+                && (left_links[k]
+                    || (bridge_counts[k] >= 2 && gaps[k] <= refined_unit * 14.0)
+                    || (bridge_counts[k] >= 1
+                        && gaps[k] <= refined_unit * 11.5
+                        && gaps.get(k + 1).map(|&ga| gaps[k] < ga * 0.80).unwrap_or(true)));
+            if linked {
+                cur_grp.push(k + 1);
+            } else {
+                raw_groups.push(cur_grp);
+                cur_grp = vec![k + 1];
+            }
+        }
+        raw_groups.push(cur_grp);
+    } else {
+        // Fallback when no left connectors or bridges are visible (faint piano scan or single-staff page):
+        // preserve classic alternating piano pair heuristic!
+        let mut i = 0usize;
+        while i < n_bands {
+            if i + 1 < n_bands {
+                let x_align = (bands[i].x_min as isize - bands[i + 1].x_min as isize).unsigned_abs()
+                    as f32
+                    <= refined_unit * 8.0;
+                let gap = gaps[i];
+                let gap_after = gaps.get(i + 1).copied();
+                let spacing_pair = x_align
+                    && gap <= refined_unit * 12.0
+                    && gap_after.map(|ga| gap < ga * 0.80).unwrap_or(false);
+                if spacing_pair {
+                    raw_groups.push(vec![i, i + 1]);
+                    i += 2;
+                    continue;
+                }
+            }
+            raw_groups.push(vec![i]);
             i += 1;
         }
     }
 
     // Drop tiny stray single-staff fragments (e.g. bottom-of-page range legends next to page numbers)
-    // when the page clearly consists of full-width piano grand-staff systems.
-    let gs_widths: Vec<usize> = systems_raw
+    // when the page clearly consists of full-width multi-staff systems.
+    let multi_widths: Vec<usize> = raw_groups
         .iter()
-        .filter(|s| s.4)
-        .map(|s| s.3.saturating_sub(s.2))
+        .filter(|g| g.len() >= 2)
+        .map(|g| {
+            let xmin = g.iter().map(|&idx| bands[idx].x_min).min().unwrap_or(0);
+            let xmax = g.iter().map(|&idx| bands[idx].x_max).max().unwrap_or(0);
+            xmax.saturating_sub(xmin)
+        })
         .collect();
-    if gs_widths.len() >= 2 {
-        let mut sorted_w = gs_widths;
+    if multi_widths.len() >= 2 {
+        let mut sorted_w = multi_widths;
         sorted_w.sort_unstable();
         let med_w = sorted_w[sorted_w.len() / 2];
-        systems_raw.retain(|s| s.4 || s.3.saturating_sub(s.2) * 2 >= med_w);
+        raw_groups.retain(|g| {
+            if g.len() >= 2 {
+                return true;
+            }
+            let b = &bands[g[0]];
+            b.x_max.saturating_sub(b.x_min) * 2 >= med_w
+        });
     }
 
-    // 4. Crop each system cleanly with homr margins and fit onto 1280x256 white canvas
-    // Using 3.0 * refined_unit vertically keeps ledger lines intact while preventing excessive
-    // horizontal compression on dense 16th-note piano systems.
+    // Partition each page system group into part slices: Vec<bool> where true = Grand(2 staves), false = Single(1 staff)
+    let partition_group = |grp: &[usize]| -> Vec<bool> {
+        let k = grp.len();
+        match k {
+            0 => vec![],
+            1 => vec![false],
+            2 => {
+                let i0 = grp[0];
+                let b01 = bridge_counts.get(i0).copied().unwrap_or(0);
+                let g01 = gaps.get(i0).copied().unwrap_or(0.0);
+                // 2 staves with interior barlines OR compact piano gap -> Piano Grand Staff;
+                // 2 staves separated by huge lyrics block (> 14*unit) with 0 interior barlines -> 2 Choir parts!
+                if b01 >= 1 && g01 <= refined_unit * 14.5 {
+                    vec![true]
+                } else if g01 > refined_unit * 14.0 && b01 == 0 {
+                    vec![false, false]
+                } else if g01 <= refined_unit * 12.5 {
+                    vec![true]
+                } else {
+                    vec![false, false]
+                }
+            }
+            3 => {
+                let b01 = bridge_counts.get(grp[0]).copied().unwrap_or(0);
+                let b12 = bridge_counts.get(grp[1]).copied().unwrap_or(0);
+                let g01 = gaps.get(grp[0]).copied().unwrap_or(0.0);
+                let g12 = gaps.get(grp[1]).copied().unwrap_or(0.0);
+                if b12 > b01 || (b12 >= 1 && b01 == 0) {
+                    vec![false, true] // Vocal/Solo + Piano (most common!)
+                } else if b01 > b12 || (b01 >= 1 && b12 == 0) {
+                    vec![true, false] // Piano + Bass / Organ manuals + pedal
+                } else if b01 == 0 && b12 == 0 {
+                    if g12 <= refined_unit * 12.5 && g12 < g01 * 0.92 {
+                        vec![false, true]
+                    } else if g01 <= refined_unit * 12.5 && g01 < g12 * 0.85 {
+                        vec![true, false]
+                    } else {
+                        vec![false, false, false]
+                    }
+                } else if g12 <= g01 {
+                    vec![false, true]
+                } else {
+                    vec![true, false]
+                }
+            }
+            4 => {
+                let b01 = bridge_counts.get(grp[0]).copied().unwrap_or(0);
+                let b12 = bridge_counts.get(grp[1]).copied().unwrap_or(0);
+                let b23 = bridge_counts.get(grp[2]).copied().unwrap_or(0);
+                let g01 = gaps.get(grp[0]).copied().unwrap_or(0.0);
+                let g23 = gaps.get(grp[2]).copied().unwrap_or(0.0);
+                if b23 >= 1 && b01 == 0 && b12 == 0 && g23 <= refined_unit * 14.5 {
+                    vec![false, false, true] // Duet + Piano
+                } else if b01 >= 1
+                    && b23 >= 1
+                    && b12 == 0
+                    && g01 <= refined_unit * 14.5
+                    && g23 <= refined_unit * 14.5
+                {
+                    vec![true, true] // 2x Grand Staff (Closed SATB or Piano 4-hands)
+                } else {
+                    vec![false, false, false, false] // Open SATB Choir / String Quartet
+                }
+            }
+            _ => {
+                // General K >= 5 (e.g. SATB + Piano = 6 staves): pair Piano grand staff at bottom if bridged
+                let mut res: Vec<bool> = Vec::new();
+                let mut pos = 0usize;
+                while pos < k {
+                    if pos + 2 == k {
+                        let b_last = bridge_counts.get(grp[pos]).copied().unwrap_or(0);
+                        let g_last = gaps.get(grp[pos]).copied().unwrap_or(0.0);
+                        if b_last >= 1 && g_last <= refined_unit * 14.5 {
+                            res.push(true);
+                            pos += 2;
+                            continue;
+                        }
+                    }
+                    res.push(false);
+                    pos += 1;
+                }
+                res
+            }
+        }
+    };
+
+    let mut group_templates: Vec<Vec<bool>> = raw_groups.iter().map(|g| partition_group(g)).collect();
+
+    // Enforce page-wide consensus template for groups of the same staff count K
+    // (e.g. if 4 of 5 Vocal+Piano systems are [Single, Grand], enforce [Single, Grand] on all 5!)
+    let mut template_votes: std::collections::HashMap<(usize, Vec<bool>), usize> =
+        std::collections::HashMap::new();
+    for (g, tmpl) in raw_groups.iter().zip(group_templates.iter()) {
+        *template_votes.entry((g.len(), tmpl.clone())).or_insert(0) += 1;
+    }
+    let mut best_for_k: std::collections::HashMap<usize, Vec<bool>> =
+        std::collections::HashMap::new();
+    for ((k, tmpl), cnt) in template_votes {
+        let replace = match best_for_k.get(&k) {
+            None => true,
+            Some(prev) => {
+                let prev_cnt = raw_groups
+                    .iter()
+                    .zip(group_templates.iter())
+                    .filter(|(g, t)| g.len() == k && *t == prev)
+                    .count();
+                cnt > prev_cnt
+            }
+        };
+        if replace {
+            best_for_k.insert(k, tmpl);
+        }
+    }
+    for (g, tmpl) in raw_groups.iter().zip(group_templates.iter_mut()) {
+        if let Some(best) = best_for_k.get(&g.len()) {
+            *tmpl = best.clone();
+        }
+    }
+
+    // Determine dominant multi-part template on the page so a piano-only intro/interlude system
+    // ([Grand]) maps to the Piano part_slot (e.g. slot 1) instead of overwriting Vocal (slot 0)!
+    let dominant_multi_tmpl: Option<Vec<bool>> = group_templates
+        .iter()
+        .filter(|t| t.len() >= 2)
+        .max_by_key(|t| t.len())
+        .cloned();
+
+    // Flatten into concrete crop specs: (y_top, y_bot, x_min, x_max, is_grandstaff, system_group, part_slot)
+    let mut systems_raw: Vec<(usize, usize, usize, usize, bool, usize, usize)> = Vec::new();
+    for (sys_group_idx, (grp, tmpl)) in raw_groups.iter().zip(group_templates.iter()).enumerate() {
+        let mut cursor = 0usize;
+        for (slot_idx, &is_grand) in tmpl.iter().enumerate() {
+            let assigned_slot = if tmpl.len() == 1 && is_grand {
+                if let Some(ref dom) = dominant_multi_tmpl {
+                    if dom.last() == Some(&true) {
+                        dom.len() - 1
+                    } else {
+                        slot_idx
+                    }
+                } else {
+                    slot_idx
+                }
+            } else {
+                slot_idx
+            };
+
+            if is_grand && cursor + 1 < grp.len() {
+                let b0 = &bands[grp[cursor]];
+                let b1 = &bands[grp[cursor + 1]];
+                systems_raw.push((
+                    b0.y_top,
+                    b1.y_bot,
+                    b0.x_min.min(b1.x_min),
+                    b0.x_max.max(b1.x_max),
+                    true,
+                    sys_group_idx,
+                    assigned_slot,
+                ));
+                cursor += 2;
+            } else if cursor < grp.len() {
+                let b0 = &bands[grp[cursor]];
+                systems_raw.push((
+                    b0.y_top,
+                    b0.y_bot,
+                    b0.x_min,
+                    b0.x_max,
+                    false,
+                    sys_group_idx,
+                    assigned_slot,
+                ));
+                cursor += 1;
+            }
+        }
+    }
+
+    // 4. Crop each system/part cleanly with homr margins and fit onto 1280x256 white canvas.
+    //    For single-staff vocal/choir parts, use tighter bottom padding so lyrics below the staff
+    //    do not bleed into the Transformer crop and create phantom notes!
     let mut out: Vec<DetectedSystem> = Vec::with_capacity(systems_raw.len());
-    for (idx, &(y_top, y_bot, x_min, x_max, is_grandstaff)) in systems_raw.iter().enumerate() {
+    for (idx, &(y_top, y_bot, x_min, x_max, is_grandstaff, system_group, part_slot)) in
+        systems_raw.iter().enumerate()
+    {
         let pad_x = (refined_unit * 2.2).round() as usize;
-        let pad_y = (refined_unit * 3.0).round() as usize;
+        let pad_y_top = if is_grandstaff {
+            (refined_unit * 3.0).round() as usize
+        } else {
+            (refined_unit * 2.5).round() as usize
+        };
+        let pad_y_bot = if is_grandstaff {
+            (refined_unit * 3.0).round() as usize
+        } else {
+            (refined_unit * 2.1).round() as usize
+        };
 
         let prev_limit = if idx > 0 {
             let prev_bot = systems_raw[idx - 1].1;
-            // Don't cross into previous system's staff lines
-            prev_bot.saturating_add((y_top.saturating_sub(prev_bot)) / 3)
+            let same_sys = systems_raw[idx - 1].5 == system_group;
+            let frac = if same_sys { 2 } else { 3 };
+            prev_bot.saturating_add((y_top.saturating_sub(prev_bot)) / frac)
         } else {
             0
         };
         let next_limit = if idx + 1 < systems_raw.len() {
             let next_top = systems_raw[idx + 1].0;
-            next_top.saturating_sub((next_top.saturating_sub(y_bot)) / 3)
+            let same_sys = systems_raw[idx + 1].5 == system_group;
+            let frac = if same_sys { 2 } else { 3 };
+            next_top.saturating_sub((next_top.saturating_sub(y_bot)) / frac)
         } else {
             h
         };
 
         let cx0 = x_min.saturating_sub(pad_x);
         let cx1 = (x_max + pad_x).min(w);
-        let cy0 = y_top.saturating_sub(pad_y).max(prev_limit);
-        let cy1 = (y_bot + pad_y).min(next_limit).min(h);
+        let cy0 = y_top.saturating_sub(pad_y_top).max(prev_limit);
+        let cy1 = (y_bot + pad_y_bot).min(next_limit).min(h);
 
         let crop_w = cx1.saturating_sub(cx0) as u32;
         let crop_h = cy1.saturating_sub(cy0) as u32;
@@ -642,6 +1001,8 @@ pub fn extract_systems_from_segnet(
                 cy1 as f32 / hf,
             ],
             visual_bar_count,
+            system_group,
+            part_slot,
         });
     }
 
@@ -650,9 +1011,11 @@ pub fn extract_systems_from_segnet(
     }
 
     // Detect printed tempo word (e.g. Allegretto / Vivace) & metronome (e.g. ♩ = 140) above System 1
-    let detected_tempo = systems_raw.first().and_then(|&(y_top, _y_bot, x_min, x_max, _)| {
-        detect_tempo_above_first_system(&work_gray, y_top, x_min, x_max, refined_unit)
-    });
+    let detected_tempo = systems_raw
+        .first()
+        .and_then(|&(y_top, _y_bot, x_min, x_max, _, _, _)| {
+            detect_tempo_above_first_system(&work_gray, y_top, x_min, x_max, refined_unit)
+        });
 
     let cv_overlay_data_url = render_segnet_overlay_data_url(
         &work_gray,

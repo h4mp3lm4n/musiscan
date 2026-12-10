@@ -319,16 +319,40 @@ where
         threads,
     )?;
 
+    let num_parts = systems
+        .iter()
+        .map(|s| s.part_slot + 1)
+        .max()
+        .unwrap_or(1);
+    let num_groups = systems
+        .iter()
+        .map(|s| s.system_group + 1)
+        .max()
+        .unwrap_or(1);
+
     let mut all_symbols: Vec<EncodedSymbol> = Vec::new();
+    let mut part_grand_flags: Vec<bool> = vec![false; num_parts];
+    let mut part_grid: Vec<Vec<Option<musicxml::PartSystemSlice>>> = (0..num_parts)
+        .map(|_| (0..num_groups).map(|_| None).collect())
+        .collect();
+
     let mut note_sym_count: usize = 0;
     for (idx, sys) in systems.iter().enumerate() {
         let pct = 64 + ((idx * 30) / total_systems.max(1)) as u8;
         on_progress(OmrProgressPayload {
             percent: pct.min(94),
-            step: format!(
-                "System {}/{total_systems} wird gelesen ({note_sym_count} Symbole)…",
-                idx + 1
-            ),
+            step: if num_parts >= 2 {
+                format!(
+                    "Zeile {}/{num_groups} · Stimme {}/{num_parts} ({note_sym_count} Symbole)…",
+                    sys.system_group + 1,
+                    sys.part_slot + 1
+                )
+            } else {
+                format!(
+                    "System {}/{total_systems} wird gelesen ({note_sym_count} Symbole)…",
+                    idx + 1
+                )
+            },
             stage: Some("decode".into()),
             preview_data_url: None,
             systems: None,
@@ -338,13 +362,25 @@ where
         });
         let syms = tr.predict_system(&sys.canvas_gray, sys.is_grandstaff)?;
         note_sym_count += syms.iter().filter(|s| s.is_note_or_rest()).count();
-        if !all_symbols.is_empty() && !syms.is_empty() {
-            all_symbols.push(EncodedSymbol::control("newline"));
+        if num_parts >= 2 {
+            if sys.is_grandstaff {
+                part_grand_flags[sys.part_slot] = true;
+            }
+            if sys.part_slot < num_parts && sys.system_group < num_groups {
+                part_grid[sys.part_slot][sys.system_group] = Some(musicxml::PartSystemSlice {
+                    symbols: syms,
+                    visual_bar_count: sys.visual_bar_count,
+                });
+            }
+        } else {
+            if !all_symbols.is_empty() && !syms.is_empty() {
+                all_symbols.push(EncodedSymbol::control("newline"));
+            }
+            all_symbols.extend(syms);
         }
-        all_symbols.extend(syms);
     }
 
-    if all_symbols.is_empty() {
+    if note_sym_count == 0 && all_symbols.is_empty() {
         return Err(
             "Es konnten keine Notensymbole aus den erkannten Systemen gelesen werden."
                 .to_string(),
@@ -354,10 +390,17 @@ where
     on_progress(OmrProgressPayload {
         percent: 96,
         step: match &detected_tempo {
+            Some(t) if num_parts >= 2 => format!(
+                "Partitur ({num_parts} Stimmen) wird erstellt ({note_sym_count} Symbole · {} BPM)…",
+                t.bpm
+            ),
             Some(t) => format!(
                 "MusicXML wird erstellt ({note_sym_count} Symbole · {} BPM)…",
                 t.bpm
             ),
+            None if num_parts >= 2 => {
+                format!("Partitur ({num_parts} Stimmen) wird erstellt ({note_sym_count} Symbole)…")
+            }
             None => format!("MusicXML-Notensatz wird erstellt ({note_sym_count} Symbole)…"),
         },
         stage: Some("musicxml".into()),
@@ -367,12 +410,25 @@ where
         completed_systems: Some(total_systems),
         symbols_found: Some(note_sym_count),
     });
-    let xml = musicxml::generate_musicxml_with_context(
-        &all_symbols,
-        "MusiScan",
-        detected_tempo.as_ref(),
-        &system_bar_counts,
-    );
+
+    let xml = if num_parts >= 2 {
+        let mp_inputs: Vec<musicxml::MultiPartInput> = part_grid
+            .into_iter()
+            .zip(part_grand_flags.into_iter())
+            .map(|(sys_vec, is_grand)| musicxml::MultiPartInput {
+                is_grandstaff: is_grand,
+                systems: sys_vec,
+            })
+            .collect();
+        musicxml::generate_multipart_musicxml(&mp_inputs, "MusiScan", detected_tempo.as_ref())
+    } else {
+        musicxml::generate_musicxml_with_context(
+            &all_symbols,
+            "MusiScan",
+            detected_tempo.as_ref(),
+            &system_bar_counts,
+        )
+    };
     Ok((xml, tele.shadow_normalized))
 }
 
@@ -974,5 +1030,84 @@ mod tests {
             xml.contains("<step>G</step><octave>4</octave></pitch><duration>4</duration><voice>5</voice><type>quarter</type>"),
             "Final bass G4 must remain a quarter note (not halved by spurious gap overflow):\n{xml}"
         );
+    }
+
+    #[test]
+    fn generates_synchronized_multipart_vocal_and_piano_musicxml() {
+        let mk = |rhythm: &str, pitch: &str, pos: &str| EncodedSymbol {
+            rhythm: rhythm.into(),
+            pitch: pitch.into(),
+            lift: "empty".into(),
+            articulation: "empty".into(),
+            slur: "empty".into(),
+            position: pos.into(),
+        };
+        // Vocal part: System 0 omitted (Piano intro), System 1 has 2 measures of 4/4 melody
+        let vocal_sys1 = vec![
+            mk("clef_G2", "nonote", "upper"),
+            mk("note_2", "E5", "upper"),
+            mk("note_2", "F5", "upper"),
+            mk("barline", "nonote", "nonote"),
+            mk("note_1", "G5", "upper"),
+            mk("barline", "nonote", "nonote"),
+        ];
+        // Piano part: System 0 has 1 measure of 4/4 intro, System 1 has 2 measures of 4/4 accompaniment
+        let piano_sys0 = vec![
+            mk("clef_G2", "nonote", "upper"),
+            EncodedSymbol::control("chord"),
+            mk("clef_F4", "nonote", "lower"),
+            mk("timeSignature/4", "nonote", "upper"),
+            mk("note_1", "C5", "upper"),
+            EncodedSymbol::control("chord"),
+            mk("note_1", "C3", "lower"),
+            mk("barline", "nonote", "nonote"),
+        ];
+        let piano_sys1 = vec![
+            mk("note_1", "E5", "upper"),
+            EncodedSymbol::control("chord"),
+            mk("note_1", "C3", "lower"),
+            mk("barline", "nonote", "nonote"),
+            mk("note_1", "G5", "upper"),
+            EncodedSymbol::control("chord"),
+            mk("note_1", "G2", "lower"),
+            mk("barline", "nonote", "nonote"),
+        ];
+        let mp = vec![
+            super::musicxml::MultiPartInput {
+                is_grandstaff: false,
+                systems: vec![
+                    None,
+                    Some(super::musicxml::PartSystemSlice {
+                        symbols: vocal_sys1,
+                        visual_bar_count: 2,
+                    }),
+                ],
+            },
+            super::musicxml::MultiPartInput {
+                is_grandstaff: true,
+                systems: vec![
+                    Some(super::musicxml::PartSystemSlice {
+                        symbols: piano_sys0,
+                        visual_bar_count: 1,
+                    }),
+                    Some(super::musicxml::PartSystemSlice {
+                        symbols: piano_sys1,
+                        visual_bar_count: 2,
+                    }),
+                ],
+            },
+        ];
+        let xml = super::musicxml::generate_multipart_musicxml(&mp, "Lied + Klavier", None);
+        assert!(xml.contains("<part-name>Melodie</part-name>"), "Missing Melodie part:\n{xml}");
+        assert!(xml.contains("<part-name>Klavier</part-name>"), "Missing Klavier part:\n{xml}");
+        assert!(xml.contains("<part id=\"P1\">"), "Missing P1:\n{xml}");
+        assert!(xml.contains("<part id=\"P2\">"), "Missing P2:\n{xml}");
+        // Both parts must have identical measure counts (3 measures each: 1 intro rest + 2 bars)
+        let p2_idx = xml.find("<part id=\"P2\">").unwrap();
+        let p1_xml = &xml[..p2_idx];
+        let p2_xml = &xml[p2_idx..];
+        assert_eq!(p1_xml.matches("<measure ").count(), 3, "P1 should have 3 synced measures");
+        assert_eq!(p2_xml.matches("<measure ").count(), 3, "P2 should have 3 synced measures");
+        assert!(p1_xml.contains("<rest measure=\"yes\"/>"), "P1 Measure 1 should pad intro with whole-measure rest");
     }
 }

@@ -1,6 +1,6 @@
 [package]
 name = "musiscan"
-version = "0.5.2"
+version = "0.6.0"
 description = "MusiScan native cross-platform OMR & sheet music practice app (Windows, Android, iOS)"
 authors = ["MusiScan"]
 edition = "2021"

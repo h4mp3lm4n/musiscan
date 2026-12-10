@@ -189,24 +189,58 @@ export function mergeMusicXmlStrings(xmlList: string[], projectTitle: string): s
   for (let s = 1; s < valid.length; s++) {
     const extraDoc = parser.parseFromString(valid[s], 'application/xml');
     const extraParts = Array.from(extraDoc.documentElement.querySelectorAll(':scope > part'));
+    const maxMeasuresThisPage = extraParts.reduce(
+      (mx, ep) => Math.max(mx, ep.querySelectorAll(':scope > measure').length),
+      0
+    );
 
     baseParts.forEach((basePart, idx) => {
-      if (idx >= extraParts.length) return;
-      const measures = Array.from(extraParts[idx].querySelectorAll(':scope > measure'));
-      measures.forEach((m, mIdx) => {
-        const imported = baseDoc.importNode(m, true) as Element;
-        counters[idx] += 1;
-        imported.setAttribute('number', String(counters[idx]));
-        if (mIdx === 0) {
-          let printEl = imported.querySelector('print');
-          if (!printEl) {
-            printEl = baseDoc.createElement('print');
-            imported.insertBefore(printEl, imported.firstChild);
+      // If a continuation page has fewer parts (e.g. piano-only outro), map single grand-staff
+      // page to the Piano part (last part) and pad upper vocal/melody parts with whole-measure rests.
+      const srcPart =
+        idx < extraParts.length
+          ? extraParts[idx]
+          : extraParts.length === 1 && idx === baseParts.length - 1
+            ? extraParts[0]
+            : null;
+      if (srcPart) {
+        const measures = Array.from(srcPart.querySelectorAll(':scope > measure'));
+        measures.forEach((m, mIdx) => {
+          const imported = baseDoc.importNode(m, true) as Element;
+          counters[idx] += 1;
+          imported.setAttribute('number', String(counters[idx]));
+          if (mIdx === 0) {
+            let printEl = imported.querySelector('print');
+            if (!printEl) {
+              printEl = baseDoc.createElement('print');
+              imported.insertBefore(printEl, imported.firstChild);
+            }
+            printEl.setAttribute('new-page', 'yes');
           }
-          printEl.setAttribute('new-page', 'yes');
+          basePart.appendChild(imported);
+        });
+      } else {
+        for (let mIdx = 0; mIdx < maxMeasuresThisPage; mIdx++) {
+          counters[idx] += 1;
+          const restMeasure = baseDoc.createElement('measure');
+          restMeasure.setAttribute('number', String(counters[idx]));
+          const noteEl = baseDoc.createElement('note');
+          const restEl = baseDoc.createElement('rest');
+          restEl.setAttribute('measure', 'yes');
+          const durEl = baseDoc.createElement('duration');
+          durEl.textContent = '16';
+          const voiceEl = baseDoc.createElement('voice');
+          voiceEl.textContent = '1';
+          const staffEl = baseDoc.createElement('staff');
+          staffEl.textContent = '1';
+          noteEl.appendChild(restEl);
+          noteEl.appendChild(durEl);
+          noteEl.appendChild(voiceEl);
+          noteEl.appendChild(staffEl);
+          restMeasure.appendChild(noteEl);
+          basePart.appendChild(restMeasure);
         }
-        basePart.appendChild(imported);
-      });
+      }
     });
   }
 

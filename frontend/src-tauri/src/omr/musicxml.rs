@@ -1752,6 +1752,30 @@ fn add_or_merge_barline(
     });
 }
 
+/// One decoded system row belonging to a specific musical part (e.g. Vocal or Piano).
+pub struct PartSystemSlice {
+    pub symbols: Vec<EncodedSymbol>,
+    pub visual_bar_count: usize,
+}
+
+/// Complete page input for one simultaneous musical part across all page systems.
+/// `systems[s]` is `None` when this part is omitted on system `s` (e.g. a Piano-only intro/interlude).
+pub struct MultiPartInput {
+    pub is_grandstaff: bool,
+    pub systems: Vec<Option<PartSystemSlice>>,
+}
+
+struct BuiltPart {
+    measures: Vec<Vec<MeasureItem>>,
+    has_two_staves: bool,
+    division: i64,
+    beats: i64,
+    beat_type: u32,
+    key_fifths: Option<i32>,
+    /// Measure range `[start_m, end_m)` produced for each `newline`-separated system in `raw_symbols`.
+    system_measure_ranges: Vec<(usize, usize)>,
+}
+
 /// Converts a sequence of homr EncodedSymbols into a clean, beamed, measure-validated MusicXML 4.0 document.
 pub fn generate_musicxml(raw_symbols: &[EncodedSymbol], title: &str) -> String {
     generate_musicxml_with_context(raw_symbols, title, None, &[])
@@ -1765,8 +1789,303 @@ pub fn generate_musicxml_with_context(
     detected_tempo: Option<&DetectedTempo>,
     system_bar_counts: &[usize],
 ) -> String {
+    let built = build_part_measures(raw_symbols, system_bar_counts, None, None);
+    let (part_name, inst_sound, midi_prog) = if built.has_two_staves {
+        ("Piano", "keyboard.piano", 1)
+    } else {
+        ("Part 1", "keyboard.piano", 1)
+    };
+
+    let mut xml = String::with_capacity(built.measures.len() * 650 + 1024);
+    xml.push_str("<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n");
+    xml.push_str("<score-partwise version=\"4.0\">\n");
+    xml.push_str("  <work><work-title>");
+    xml.push_str(&xml_escape(title));
+    xml.push_str("</work-title></work>\n");
+    xml.push_str(
+        "  <identification><encoding><software>MusiScan Native ONNX</software></encoding></identification>\n",
+    );
+    xml.push_str("  <part-list>\n");
+    xml.push_str("    <score-part id=\"P1\">\n");
+    xml.push_str(&format!("      <part-name>{part_name}</part-name>\n"));
+    xml.push_str(&format!(
+        "      <score-instrument id=\"P1-I1\"><instrument-name>{part_name}</instrument-name><instrument-sound>{inst_sound}</instrument-sound></score-instrument>\n"
+    ));
+    xml.push_str(&format!(
+        "      <midi-instrument id=\"P1-I1\"><midi-channel>1</midi-channel><midi-program>{midi_prog}</midi-program><volume>100</volume><pan>0</pan></midi-instrument>\n"
+    ));
+    xml.push_str("    </score-part>\n");
+    xml.push_str("  </part-list>\n");
+    append_part_xml(&mut xml, "P1", &built.measures, detected_tempo);
+    xml.push_str("</score-partwise>\n");
+    xml
+}
+
+/// Synchronized Multi-Part MusicXML 4.0 generator for Vocal+Piano, Solo+Piano, Choir SATB,
+/// String Quartet, and other multi-staff sheet music layouts!
+/// Builds each simultaneous part with shared global meter and system-locked measure alignment
+/// so every part plays together in lockstep from Measure 1 to the end.
+pub fn generate_multipart_musicxml(
+    parts: &[MultiPartInput],
+    title: &str,
+    detected_tempo: Option<&DetectedTempo>,
+) -> String {
+    if parts.is_empty() {
+        return generate_musicxml_with_context(&[], title, detected_tempo, &[]);
+    }
+    let num_parts = parts.len();
+    let num_systems = parts.iter().map(|p| p.systems.len()).max().unwrap_or(0);
+
+    // 1. Assemble continuous symbol streams per part, remembering which page system index
+    //    corresponds to each non-empty system chunk in that part's stream.
+    let mut part_streams: Vec<(Vec<EncodedSymbol>, Vec<usize>, Vec<usize>)> =
+        Vec::with_capacity(num_parts);
+    for p in parts {
+        let mut syms: Vec<EncodedSymbol> = Vec::new();
+        let mut vbars: Vec<usize> = Vec::new();
+        let mut present_sys_indices: Vec<usize> = Vec::new();
+        for (sys_i, slot) in p.systems.iter().enumerate() {
+            if let Some(sl) = slot {
+                if !sl.symbols.is_empty() {
+                    if !syms.is_empty() {
+                        syms.push(EncodedSymbol::control("newline"));
+                    }
+                    syms.extend(sl.symbols.iter().cloned());
+                    vbars.push(sl.visual_bar_count);
+                    present_sys_indices.push(sys_i);
+                }
+            }
+        }
+        part_streams.push((syms, vbars, present_sys_indices));
+    }
+
+    // 2. Determine global consensus meter & key (preferring the Piano / Grand-Staff part as anchor,
+    //    since vocal/solo parts often start with rests or lack an explicit time signature).
+    let anchor_idx = parts
+        .iter()
+        .rposition(|p| p.is_grandstaff)
+        .unwrap_or(0);
+    let anchor_probe = build_part_measures(
+        &part_streams[anchor_idx].0,
+        &part_streams[anchor_idx].1,
+        None,
+        Some(parts[anchor_idx].is_grandstaff),
+    );
+    let shared_meter = (anchor_probe.beats, anchor_probe.beat_type);
+    let shared_key = anchor_probe.key_fifths;
+
+    // 3. Build every part using the shared global meter so all parts use an identical bar grid.
+    let mut built_parts: Vec<BuiltPart> = Vec::with_capacity(num_parts);
+    for (p_idx, p) in parts.iter().enumerate() {
+        let (ref syms, ref vbars, _) = part_streams[p_idx];
+        let mut bp = build_part_measures(
+            syms,
+            vbars,
+            Some(shared_meter),
+            Some(p.is_grandstaff),
+        );
+        // Propagate key signature from anchor if a part's key was missed (e.g. lyrics/clefs)
+        if bp.key_fifths.is_none() {
+            if let Some(kf) = shared_key {
+                if let Some(first_m) = bp.measures.first_mut() {
+                    for it in first_m.iter_mut() {
+                        if let MeasureItem::Attributes(ref mut a) = it {
+                            if a.key_fifths.is_none() {
+                                a.key_fifths = Some(kf);
+                            }
+                            break;
+                        }
+                    }
+                }
+                bp.key_fifths = Some(kf);
+            }
+        }
+        built_parts.push(bp);
+    }
+
+    // 4. System-locked measure alignment across all parts!
+    //    Ensures Vocal & Piano (or SATB parts) start every system on the exact same measure number
+    //    and have identical total measure counts across all <part> blocks.
+    let make_rest_measure = |has_two: bool, div: i64, beats: i64, beat_type: u32| -> Vec<MeasureItem> {
+        let nom = Rational::new(beats, beat_type as i64);
+        let mut rm = vec![MeasureItem::Note(build_measure_rest_item(1, nom, div))];
+        if has_two {
+            rm.push(MeasureItem::Backup(nom.mul_int(div).max(1)));
+            rm.push(MeasureItem::Note(build_measure_rest_item(2, nom, div)));
+        }
+        rm
+    };
+
+    let make_initial_attrs = |has_two: bool, div: i64, beats: i64, beat_type: u32, kf: Option<i32>| -> MeasureItem {
+        let mut clefs = vec![(1, 'G', '2')];
+        if has_two {
+            clefs.push((2, 'F', '4'));
+        }
+        MeasureItem::Attributes(AttributesBlock {
+            divisions: Some((div / 4).max(1)),
+            key_fifths: kf,
+            time: Some((beats, beat_type)),
+            staves: if has_two { Some(2) } else { None },
+            clefs,
+            multi_rest: None,
+        })
+    };
+
+    let mut synced_measures: Vec<Vec<Vec<MeasureItem>>> = vec![Vec::new(); num_parts];
+    let mut part_sys_cursor = vec![0usize; num_parts];
+
+    for sys_i in 0..num_systems {
+        let mut slices: Vec<Vec<Vec<MeasureItem>>> = vec![Vec::new(); num_parts];
+        for p_idx in 0..num_parts {
+            let present = &part_streams[p_idx].2;
+            let c = part_sys_cursor[p_idx];
+            if c < present.len() && present[c] == sys_i {
+                if let Some(&(m0, m1)) = built_parts[p_idx].system_measure_ranges.get(c) {
+                    let end = m1.min(built_parts[p_idx].measures.len());
+                    if m0 < end {
+                        slices[p_idx] = built_parts[p_idx].measures[m0..end].to_vec();
+                    }
+                }
+                part_sys_cursor[p_idx] += 1;
+            }
+        }
+
+        let target_bars = slices.iter().map(|s| s.len()).max().unwrap_or(0);
+        if target_bars == 0 {
+            continue;
+        }
+
+        for p_idx in 0..num_parts {
+            let bp = &built_parts[p_idx];
+            let mut s_ms = std::mem::take(&mut slices[p_idx]);
+
+            // If this part was completely silent on System 0 (e.g. Piano-only intro),
+            // attach initial attributes to its first padded rest measure, and strip duplicate
+            // initial attributes when the part later enters on System 1+!
+            if synced_measures[p_idx].is_empty() && s_ms.is_empty() {
+                let mut first_rest =
+                    make_rest_measure(bp.has_two_staves, bp.division, shared_meter.0, shared_meter.1);
+                first_rest.insert(
+                    0,
+                    make_initial_attrs(
+                        bp.has_two_staves,
+                        bp.division,
+                        shared_meter.0,
+                        shared_meter.1,
+                        bp.key_fifths,
+                    ),
+                );
+                s_ms.push(first_rest);
+            } else if !synced_measures[p_idx].is_empty() && !s_ms.is_empty() {
+                // Remove redundant <divisions>/<staves>/<time> block if this was the part's first
+                // decoded measure arriving after padded intro measures.
+                let already_has_attrs = synced_measures[p_idx]
+                    .first()
+                    .map(|m| m.iter().any(|it| matches!(it, MeasureItem::Attributes(_))))
+                    .unwrap_or(false);
+                if already_has_attrs {
+                    for it in s_ms[0].iter_mut() {
+                        if let MeasureItem::Attributes(ref mut a) = it {
+                            a.divisions = None;
+                            a.staves = None;
+                            a.time = None;
+                        }
+                    }
+                }
+            }
+
+            while s_ms.len() < target_bars {
+                s_ms.push(make_rest_measure(
+                    bp.has_two_staves,
+                    bp.division,
+                    shared_meter.0,
+                    shared_meter.1,
+                ));
+            }
+            synced_measures[p_idx].extend(s_ms);
+        }
+    }
+
+    // Choose clean musical part names & instrument metadata
+    let grand_flags: Vec<bool> = built_parts.iter().map(|b| b.has_two_staves).collect();
+    let part_meta = |p_idx: usize| -> (&'static str, &'static str, u8) {
+        if num_parts == 2 && !grand_flags[0] && grand_flags[1] {
+            if p_idx == 0 {
+                ("Melodie", "voice.vocals", 53)
+            } else {
+                ("Klavier", "keyboard.piano", 1)
+            }
+        } else if num_parts == 3 && !grand_flags[0] && !grand_flags[1] && grand_flags[2] {
+            match p_idx {
+                0 => ("Stimme 1", "voice.vocals", 53),
+                1 => ("Stimme 2", "voice.vocals", 53),
+                _ => ("Klavier", "keyboard.piano", 1),
+            }
+        } else if num_parts == 4 && !grand_flags.iter().any(|&g| g) {
+            match p_idx {
+                0 => ("Sopran", "voice.soprano", 53),
+                1 => ("Alt", "voice.alto", 53),
+                2 => ("Tenor", "voice.tenor", 53),
+                _ => ("Bass", "voice.bass", 53),
+            }
+        } else if grand_flags[p_idx] {
+            ("Klavier", "keyboard.piano", 1)
+        } else {
+            match p_idx {
+                0 => ("Stimme 1", "keyboard.piano", 1),
+                1 => ("Stimme 2", "keyboard.piano", 1),
+                2 => ("Stimme 3", "keyboard.piano", 1),
+                3 => ("Stimme 4", "keyboard.piano", 1),
+                _ => ("Stimme", "keyboard.piano", 1),
+            }
+        }
+    };
+
+    let total_m = synced_measures.iter().map(|m| m.len()).max().unwrap_or(1);
+    let mut xml = String::with_capacity(total_m * num_parts * 600 + 2048);
+    xml.push_str("<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n");
+    xml.push_str("<score-partwise version=\"4.0\">\n");
+    xml.push_str("  <work><work-title>");
+    xml.push_str(&xml_escape(title));
+    xml.push_str("</work-title></work>\n");
+    xml.push_str(
+        "  <identification><encoding><software>MusiScan Native ONNX</software></encoding></identification>\n",
+    );
+    xml.push_str("  <part-list>\n");
+    for p_idx in 0..num_parts {
+        let pid = format!("P{}", p_idx + 1);
+        let (pname, sound, prog) = part_meta(p_idx);
+        let ch = ((p_idx % 9) + 1) as u8; // avoid MIDI channel 10 (percussion)
+        xml.push_str(&format!("    <score-part id=\"{pid}\">\n"));
+        xml.push_str(&format!("      <part-name>{pname}</part-name>\n"));
+        xml.push_str(&format!(
+            "      <score-instrument id=\"{pid}-I1\"><instrument-name>{pname}</instrument-name><instrument-sound>{sound}</instrument-sound></score-instrument>\n"
+        ));
+        xml.push_str(&format!(
+            "      <midi-instrument id=\"{pid}-I1\"><midi-channel>{ch}</midi-channel><midi-program>{prog}</midi-program><volume>100</volume><pan>0</pan></midi-instrument>\n"
+        ));
+        xml.push_str("    </score-part>\n");
+    }
+    xml.push_str("  </part-list>\n");
+
+    for p_idx in 0..num_parts {
+        let pid = format!("P{}", p_idx + 1);
+        let tempo_for_part = if p_idx == 0 { detected_tempo } else { None };
+        append_part_xml(&mut xml, &pid, &synced_measures[p_idx], tempo_for_part);
+    }
+    xml.push_str("</score-partwise>\n");
+    xml
+}
+
+fn build_part_measures(
+    raw_symbols: &[EncodedSymbol],
+    system_bar_counts: &[usize],
+    forced_meter: Option<(i64, u32)>,
+    force_two_staves: Option<bool>,
+) -> BuiltPart {
     let mut normalized_raw = raw_symbols.to_vec();
-    let has_two_staves = normalized_raw.iter().any(|s| is_lower_position(&s.position));
+    let has_two_staves = force_two_staves
+        .unwrap_or_else(|| normalized_raw.iter().any(|s| is_lower_position(&s.position)));
     // Must run BEFORE remove_duplicated_symbols, which strips repeated clefs on systems 2..N!
     normalize_grandstaff_clefs(&mut normalized_raw, has_two_staves);
     let cleaned = remove_duplicated_symbols(&normalized_raw, true);
@@ -1798,13 +2117,23 @@ pub fn generate_musicxml_with_context(
     let round_beats = |nom: Rational, denom: i64| -> i64 {
         ((nom.num * denom + nom.den / 2) / nom.den).max(1)
     };
-    let mut nominator = nominators.first().copied().unwrap_or(Rational::ONE);
+    let mut nominator = match forced_meter {
+        Some((b, bt)) => Rational::new(b, bt as i64),
+        None => nominators.first().copied().unwrap_or(Rational::ONE),
+    };
     let mut time_sig_idx = 0usize;
-    let mut active_beats: i64 = round_beats(nominator, 4);
-    let mut active_beat_type: u32 = 4;
-    let mut default_beats: i64 = active_beats * (division / 4);
+    let mut active_beats: i64 = forced_meter
+        .map(|(b, _)| b)
+        .unwrap_or_else(|| round_beats(nominator, 4));
+    let mut active_beat_type: u32 = forced_meter.map(|(_, bt)| bt).unwrap_or(4);
+    let mut default_beats: i64 =
+        active_beats * (division / (active_beat_type as i64).max(1)).max(1);
+    let mut first_time_sig: Option<(i64, u32)> = forced_meter;
+    let mut first_key_fifths: Option<i32> = None;
 
     let mut measures: Vec<Vec<MeasureItem>> = Vec::new();
+    let mut system_measure_ranges: Vec<(usize, usize)> = Vec::new();
+    let mut cur_sys_start_m: usize = 0;
     let mut cur: Vec<MeasureItem> = Vec::new();
     let mut clock = GroupClock::new();
     let mut rest_measures: u32 = 0;
@@ -1979,6 +2308,8 @@ pub fn generate_musicxml_with_context(
                     last_attr_idx = None;
                 }
             }
+            system_measure_ranges.push((cur_sys_start_m, measures.len()));
+            cur_sys_start_m = measures.len();
             continue;
         } else if rhythm.starts_with("clef_") {
             let idx = match prev_attr {
@@ -2018,20 +2349,38 @@ pub fn generate_musicxml_with_context(
                 };
                 if let MeasureItem::Attributes(ref mut a) = cur[idx] {
                     a.key_fifths = Some(fifths);
+                    if first_key_fifths.is_none() {
+                        first_key_fifths = Some(fifths);
+                    }
                 }
                 last_attr_idx = Some(idx);
             }
         } else if let Some(denom_str) = rhythm.strip_prefix("timeSignature/") {
             if let Ok(denom) = denom_str.parse::<u32>() {
-                nominator = nominators
-                    .get(time_sig_idx.min(nominators.len().saturating_sub(1)))
-                    .copied()
-                    .unwrap_or(Rational::ONE);
+                let (beats, use_denom) = if let Some((fb, fbt)) = forced_meter {
+                    if time_sig_idx == 0 {
+                        (fb, fbt)
+                    } else {
+                        nominator = nominators
+                            .get(time_sig_idx.min(nominators.len().saturating_sub(1)))
+                            .copied()
+                            .unwrap_or(Rational::ONE);
+                        (round_beats(nominator, denom as i64), denom)
+                    }
+                } else {
+                    nominator = nominators
+                        .get(time_sig_idx.min(nominators.len().saturating_sub(1)))
+                        .copied()
+                        .unwrap_or(Rational::ONE);
+                    (round_beats(nominator, denom as i64), denom)
+                };
                 time_sig_idx += 1;
-                let beats = round_beats(nominator, denom as i64);
                 active_beats = beats;
-                active_beat_type = denom;
-                default_beats = beats * (division / (denom as i64).max(1)).max(1);
+                active_beat_type = use_denom;
+                default_beats = beats * (division / (use_denom as i64).max(1)).max(1);
+                if first_time_sig.is_none() {
+                    first_time_sig = Some((beats, use_denom));
+                }
                 let idx = match prev_attr {
                     Some(i) => i,
                     None => {
@@ -2040,7 +2389,7 @@ pub fn generate_musicxml_with_context(
                     }
                 };
                 if let MeasureItem::Attributes(ref mut a) = cur[idx] {
-                    a.time = Some((beats, denom));
+                    a.time = Some((beats, use_denom));
                     has_any_time = true;
                 }
                 last_attr_idx = Some(idx);
@@ -2227,19 +2576,24 @@ pub fn generate_musicxml_with_context(
     }
 
     // Ensure measure 1 exists and has valid time & clef defaults
+    let (final_beats, final_beat_type) = first_time_sig.unwrap_or((active_beats, active_beat_type));
     if measures.is_empty() {
         measures.push(vec![MeasureItem::Attributes(AttributesBlock {
-            divisions: Some(1),
-            time: Some((4, 4)),
-            clefs: vec![(1, 'G', '2')],
+            divisions: Some((division / 4).max(1)),
+            time: Some((final_beats, final_beat_type)),
+            staves: if has_two_staves { Some(2) } else { None },
+            clefs: if has_two_staves {
+                vec![(1, 'G', '2'), (2, 'F', '4')]
+            } else {
+                vec![(1, 'G', '2')]
+            },
             ..Default::default()
         })]);
     } else {
         for item in measures[0].iter_mut() {
             if let MeasureItem::Attributes(ref mut first_attr) = item {
                 if !has_any_time && first_attr.time.is_none() {
-                    let beats = round_beats(nominator, 4);
-                    first_attr.time = Some((beats, 4));
+                    first_attr.time = Some((final_beats, final_beat_type));
                 }
                 if !has_upper_clef && !first_attr.clefs.iter().any(|&(sn, _, _)| sn == 1) {
                     first_attr.clefs.push((1, 'G', '2'));
@@ -2255,37 +2609,28 @@ pub fn generate_musicxml_with_context(
         }
     }
 
+    system_measure_ranges.push((cur_sys_start_m, measures.len()));
     convert_slurs_to_ties(&mut measures);
     sanitize_slurs(&mut measures);
 
-    // Serialize to clean MusicXML 4.0 string
-    let mut xml = String::with_capacity(measures.len() * 650 + 1024);
-    xml.push_str("<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n");
-    xml.push_str("<score-partwise version=\"4.0\">\n");
-    xml.push_str("  <work><work-title>");
-    xml.push_str(&xml_escape(title));
-    xml.push_str("</work-title></work>\n");
-    xml.push_str(
-        "  <identification><encoding><software>MusiScan Native ONNX</software></encoding></identification>\n",
-    );
+    BuiltPart {
+        measures,
+        has_two_staves,
+        division,
+        beats: final_beats,
+        beat_type: final_beat_type,
+        key_fifths: first_key_fifths,
+        system_measure_ranges,
+    }
+}
 
-    let (part_name, inst_sound, midi_prog) = if has_two_staves {
-        ("Piano", "keyboard.piano", 1)
-    } else {
-        ("Part 1", "keyboard.piano", 1)
-    };
-    xml.push_str("  <part-list>\n");
-    xml.push_str("    <score-part id=\"P1\">\n");
-    xml.push_str(&format!("      <part-name>{part_name}</part-name>\n"));
-    xml.push_str(&format!(
-        "      <score-instrument id=\"P1-I1\"><instrument-name>{part_name}</instrument-name><instrument-sound>{inst_sound}</instrument-sound></score-instrument>\n"
-    ));
-    xml.push_str(&format!(
-        "      <midi-instrument id=\"P1-I1\"><midi-channel>1</midi-channel><midi-program>{midi_prog}</midi-program><volume>100</volume><pan>0</pan></midi-instrument>\n"
-    ));
-    xml.push_str("    </score-part>\n");
-    xml.push_str("  </part-list>\n");
-    xml.push_str("  <part id=\"P1\">\n");
+fn append_part_xml(
+    xml: &mut String,
+    part_id: &str,
+    measures: &[Vec<MeasureItem>],
+    detected_tempo: Option<&DetectedTempo>,
+) {
+    xml.push_str(&format!("  <part id=\"{part_id}\">\n"));
 
     for (m_idx, measure) in measures.iter().enumerate() {
         let m_num = m_idx + 1;
@@ -2497,6 +2842,4 @@ pub fn generate_musicxml_with_context(
     }
 
     xml.push_str("  </part>\n");
-    xml.push_str("</score-partwise>\n");
-    xml
 }
