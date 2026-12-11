@@ -355,7 +355,6 @@ where
     };
     let systems = extracted.systems;
     let detected_tempo = extracted.detected_tempo;
-    let system_bar_counts: Vec<usize> = systems.iter().map(|s| s.visual_bar_count).collect();
     let cv_boxes: Vec<CvSystemBox> = systems
         .iter()
         .map(|s| CvSystemBox {
@@ -402,11 +401,23 @@ where
         .max()
         .unwrap_or(1);
 
+    // Aggregate visual bar counts per logical system (summing across horizontal split chunks)
+    let mut system_bar_counts: Vec<usize> = vec![0usize; num_groups];
+    for s in &systems {
+        if num_parts == 1 && s.system_group < num_groups {
+            system_bar_counts[s.system_group] += s.visual_bar_count;
+        }
+    }
+
     let mut all_symbols: Vec<EncodedSymbol> = Vec::new();
     let mut part_grand_flags: Vec<bool> = vec![false; num_parts];
     let mut part_grid: Vec<Vec<Option<musicxml::PartSystemSlice>>> = (0..num_parts)
         .map(|_| (0..num_groups).map(|_| None).collect())
         .collect();
+    // Track established dominant clef per single-staff part_slot so clefless continuation lines
+    // or right-hand split chunks stay locked to the true clef during autoregressive decoding!
+    let mut active_part_clef: std::collections::HashMap<usize, String> =
+        std::collections::HashMap::new();
 
     let mut note_sym_count: usize = 0;
     for (idx, sys) in systems.iter().enumerate() {
@@ -432,35 +443,115 @@ where
             completed_systems: Some(idx),
             symbols_found: Some(note_sym_count),
         });
-        let mut syms = tr.predict_system(&sys.canvas_gray, sys.is_grandstaff)?;
+        let clef_hint: Option<&str> = if handwriting && !sys.is_grandstaff {
+            active_part_clef.get(&sys.part_slot).map(|s| s.as_str())
+        } else {
+            None
+        };
+        let force_clef = handwriting
+            && !sys.is_grandstaff
+            && clef_hint.is_some()
+            && !sys.has_left_clef;
+        let (mut syms, mut best_conf) = if handwriting {
+            tr.predict_system_with_confidence(
+                &sys.canvas_gray,
+                sys.is_grandstaff,
+                clef_hint,
+                force_clef,
+            )?
+        } else {
+            (tr.predict_system(&sys.canvas_gray, sys.is_grandstaff)?, 1.0)
+        };
         if handwriting {
-            // Selective Dual-Contrast Consensus: only run Pass 2 when Pass 1 looks messy/uncertain
-            // (keeps fast 1-pass speed on neat lines while rescuing faint/shaky handwritten lines!).
-            let (score1, needs_retry) = score_handwriting_system(&syms, sys.visual_bar_count);
+            // Confidence-Guided Multi-Variant Handwriting TTA:
+            // Run Pass 1 first; when model confidence or musical coherence is weak, test
+            // stroke-reinforced (for faint pencil/sepia) and crisp/cleaned (for heavy quill/bleed)
+            // variants and pick the candidate maximizing combined confidence + musical coherence!
+            let (mut best_score, needs_retry) =
+                score_handwriting_system(&syms, sys.visual_bar_count, best_conf);
+            let pass1_broken = syms.iter().filter(|s| s.rhythm.starts_with("note")).count() < 5
+                || !syms.iter().any(|s| s.rhythm.starts_with("clef_"))
+                || syms
+                    .iter()
+                    .filter(|s| s.rhythm.starts_with("note_") && s.rhythm.contains('G'))
+                    .count()
+                    >= 4;
+            // Require a clear margin (+10) to override a healthy Pass 1 so noisy TTA passes
+            // never degrade clean handwritten systems (only override when clearly better!).
+            let override_margin = if pass1_broken { 1 } else { 10 };
             if needs_retry {
                 let reinforced = preprocess::reinforce_handwriting_canvas(&sys.canvas_gray);
-                if let Ok(syms2) = tr.predict_system(&reinforced, sys.is_grandstaff) {
-                    let (score2, _) = score_handwriting_system(&syms2, sys.visual_bar_count);
-                    if score2 > score1 {
+                if let Ok((syms2, conf2)) = tr.predict_system_with_confidence(
+                    &reinforced,
+                    sys.is_grandstaff,
+                    clef_hint,
+                    force_clef,
+                ) {
+                    let (score2, _) = score_handwriting_system(&syms2, sys.visual_bar_count, conf2);
+                    if score2 >= best_score + override_margin {
                         syms = syms2;
+                        best_score = score2;
+                        best_conf = conf2;
                     }
+                }
+                if best_conf < 0.72 || pass1_broken {
+                    let crisp = preprocess::crispen_handwriting_canvas(&sys.canvas_gray);
+                    if let Ok((syms3, conf3)) = tr.predict_system_with_confidence(
+                        &crisp,
+                        sys.is_grandstaff,
+                        clef_hint,
+                        force_clef,
+                    ) {
+                        let (score3, _) =
+                            score_handwriting_system(&syms3, sys.visual_bar_count, conf3);
+                        if score3 >= best_score + override_margin {
+                            syms = syms3;
+                        }
+                    }
+                }
+            }
+            // Remember the first strong single-staff clef (e.g. G2 / F4) established on this part
+            if !sys.is_grandstaff && !active_part_clef.contains_key(&sys.part_slot) {
+                if let Some(first_clef) = extract_initial_non_c_clef(&syms) {
+                    active_part_clef.insert(sys.part_slot, first_clef);
                 }
             }
             musicxml::sanitize_handwriting_symbols(&mut syms);
         }
+
+        // If a clefless continuation system (chunk 0) had System 0's clef+key strip prepended,
+        // drop any duplicated initial timeSignature token (which belongs only to System 0!).
+        if sys.chunk_idx == 0 && sys.has_prepended_header {
+            strip_leading_time_sig(&mut syms);
+        }
+
+        // If this is chunk 1+ of a horizontally split wide system, strip repeated leading
+        // clef/key/time headers (which came from the prepended header strip) before stitching!
+        if sys.chunk_idx > 0 {
+            strip_chunk_continuation_header(&mut syms);
+        }
+
         note_sym_count += syms.iter().filter(|s| s.is_note_or_rest()).count();
         if num_parts >= 2 {
             if sys.is_grandstaff {
                 part_grand_flags[sys.part_slot] = true;
             }
             if sys.part_slot < num_parts && sys.system_group < num_groups {
-                part_grid[sys.part_slot][sys.system_group] = Some(musicxml::PartSystemSlice {
-                    symbols: syms,
-                    visual_bar_count: sys.visual_bar_count,
-                });
+                if let Some(existing) = part_grid[sys.part_slot][sys.system_group].as_mut() {
+                    ensure_chunk_join_barline(&mut existing.symbols, &syms);
+                    existing.symbols.extend(syms);
+                    existing.visual_bar_count += sys.visual_bar_count;
+                } else {
+                    part_grid[sys.part_slot][sys.system_group] = Some(musicxml::PartSystemSlice {
+                        symbols: syms,
+                        visual_bar_count: sys.visual_bar_count,
+                    });
+                }
             }
         } else {
-            if !all_symbols.is_empty() && !syms.is_empty() {
+            if sys.chunk_idx > 0 {
+                ensure_chunk_join_barline(&mut all_symbols, &syms);
+            } else if !all_symbols.is_empty() && !syms.is_empty() {
                 all_symbols.push(EncodedSymbol::control("newline"));
             }
             all_symbols.extend(syms);
@@ -507,22 +598,105 @@ where
                 systems: sys_vec,
             })
             .collect();
-        musicxml::generate_multipart_musicxml(&mp_inputs, "MusiScan", detected_tempo.as_ref())
+        musicxml::generate_multipart_musicxml_with_mode(
+            &mp_inputs,
+            "MusiScan",
+            detected_tempo.as_ref(),
+            handwriting,
+        )
     } else {
-        musicxml::generate_musicxml_with_context(
+        musicxml::generate_musicxml_with_mode(
             &all_symbols,
             "MusiScan",
             detected_tempo.as_ref(),
             &system_bar_counts,
+            handwriting,
         )
     };
     Ok((xml, tele.shadow_normalized))
 }
 
-/// Evaluates musical coherence of a decoded handwritten system to decide whether a selective
-/// Pass-2 stroke-reinforced decode is worth running (and which candidate wins).
-fn score_handwriting_system(syms: &[EncodedSymbol], visual_bars: usize) -> (i32, bool) {
-    let notes = syms.iter().filter(|s| s.is_note_or_rest()).count();
+/// Extracts the first non-C clef emitted before the first note/rest (e.g. `"clef_G2"` or `"clef_F4"`).
+fn extract_initial_non_c_clef(syms: &[EncodedSymbol]) -> Option<String> {
+    for s in syms {
+        if s.is_note_or_rest() {
+            break;
+        }
+        if s.rhythm.starts_with("clef_") && !s.rhythm.starts_with("clef_C") {
+            return Some(s.rhythm.clone());
+        }
+    }
+    None
+}
+
+/// Removes any duplicated initial `timeSignature/*` before the first note on a clefless
+/// continuation staff that received System 0's visual clef+key header strip.
+fn strip_leading_time_sig(syms: &mut Vec<EncodedSymbol>) {
+    let mut remove_idx: Option<usize> = None;
+    for (i, s) in syms.iter().enumerate() {
+        if s.is_note_or_rest() {
+            break;
+        }
+        if s.rhythm.starts_with("timeSignature/") {
+            remove_idx = Some(i);
+            break;
+        }
+    }
+    if let Some(i) = remove_idx {
+        syms.remove(i);
+    }
+}
+
+/// Strips repeated leading clefs, key signatures, time signatures, and stray leading barlines
+/// from chunk 1+ of a horizontally split wide handwritten system before stitching onto chunk 0.
+fn strip_chunk_continuation_header(syms: &mut Vec<EncodedSymbol>) {
+    let mut start = 0usize;
+    while start < syms.len() {
+        let r = syms[start].rhythm.as_str();
+        if r.starts_with("clef_")
+            || r.starts_with("keySignature_")
+            || r.starts_with("timeSignature/")
+            || r == "chord"
+            || r == "barline"
+        {
+            start += 1;
+        } else {
+            break;
+        }
+    }
+    if start > 0 {
+        syms.drain(0..start);
+    }
+}
+
+/// Ensures a clean single barline separates chunk 0 and chunk 1+ of a barline-split system.
+fn ensure_chunk_join_barline(prev: &mut Vec<EncodedSymbol>, next: &[EncodedSymbol]) {
+    if prev.is_empty() || next.is_empty() {
+        return;
+    }
+    let prev_ends_bar = prev
+        .last()
+        .map(|s| s.is_barline_or_repeat())
+        .unwrap_or(false);
+    let next_starts_bar = next
+        .first()
+        .map(|s| s.is_barline_or_repeat())
+        .unwrap_or(false);
+    if !prev_ends_bar && !next_starts_bar {
+        prev.push(EncodedSymbol::control("barline"));
+    }
+}
+
+/// Evaluates Transformer confidence + musical coherence of a decoded handwritten system
+/// to decide whether multi-variant TTA decoding should run (and which candidate wins).
+fn score_handwriting_system(
+    syms: &[EncodedSymbol],
+    visual_bars: usize,
+    mean_conf: f32,
+) -> (i32, bool) {
+    let pitched_notes = syms.iter().filter(|s| s.rhythm.starts_with("note")).count();
+    let rests = syms.iter().filter(|s| s.rhythm.starts_with("rest")).count();
+    let notes = pitched_notes + rests;
     let bars = syms
         .iter()
         .filter(|s| s.rhythm.contains("barline") || s.rhythm.starts_with("repeat"))
@@ -537,24 +711,37 @@ fn score_handwriting_system(syms: &[EncodedSymbol], visual_bars: usize) -> (i32,
                 || s.rhythm.starts_with("rest_128")
         })
         .count();
+    let grace_count = syms
+        .iter()
+        .filter(|s| s.rhythm.starts_with("note_") && s.rhythm.contains('G'))
+        .count();
 
-    let mut score: i32 = 0;
-    score += (notes.min(90) as i32) * 2;
-    score += (bars.min(10) as i32) * 14;
+    // Cap note count reward at 20 so TTA passes that hallucinate bloated chord stacks
+    // NEVER outscore a cleaner, higher-confidence Pass 1!
+    let mut score: i32 = (mean_conf.clamp(0.0, 1.0) * 180.0).round() as i32;
+    score += (pitched_notes.min(20) as i32) * 2;
+    score += (rests.min(8) as i32) / 2;
+    score += (bars.min(10) as i32) * 10;
     if has_clef {
-        score += 25;
+        score += 24;
     }
-    score -= (micro_noise as i32) * 12;
+    score -= (micro_noise as i32) * 14;
+    // Heavily penalize spurious grace-note explosions (handwritten small noteheads misread as grace)
+    if grace_count >= 2 {
+        score -= (grace_count as i32) * 18;
+    }
     if visual_bars >= 2 && bars > 0 {
         let diff = (bars as isize - visual_bars as isize).unsigned_abs() as i32;
         score -= diff * 10;
     }
 
-    let needs_retry = notes < 6
+    let needs_retry = mean_conf < 0.74
+        || pitched_notes < 5
         || !has_clef
         || (bars == 0 && notes >= 8)
-        || micro_noise >= 3
-        || (visual_bars >= 2 && bars + 1 < visual_bars);
+        || micro_noise >= 2
+        || grace_count >= 4
+        || (visual_bars >= 3 && bars + 2 <= visual_bars);
     (score, needs_retry)
 }
 
@@ -1269,5 +1456,93 @@ mod tests {
         let mut syms16 = vec![mk("timeSignature/16", "nonote", "upper")];
         super::musicxml::sanitize_handwriting_symbols(&mut syms16);
         assert_eq!(syms16[0].rhythm, "timeSignature/4");
+    }
+
+    #[test]
+    fn promotes_spurious_handwriting_grace_runs_and_quarter_graces() {
+        let mk = |rhythm: &str, pitch: &str| EncodedSymbol {
+            rhythm: rhythm.into(),
+            pitch: pitch.into(),
+            lift: "empty".into(),
+            articulation: "empty".into(),
+            slur: "empty".into(),
+            position: "upper".into(),
+        };
+        let mut syms = vec![
+            mk("note_4G", "F4"),  // impossible quarter grace -> promote to note_4
+            mk("note_8G", "G4"),  // run of 2 consecutive graces -> promote to note_8
+            mk("note_8G", "A4"),
+            mk("note_4", "B4"),
+            mk("note_16G", "C5"), // single genuine ornament grace -> keep!
+            mk("note_4", "D5"),
+        ];
+        super::musicxml::sanitize_handwriting_symbols(&mut syms);
+        assert_eq!(syms[0].rhythm, "note_4");
+        assert_eq!(syms[1].rhythm, "note_8");
+        assert_eq!(syms[2].rhythm, "note_8");
+        assert_eq!(syms[4].rhythm, "note_16G");
+    }
+
+    #[test]
+    fn handwriting_key_consensus_fixes_outlier_while_preserving_modulation() {
+        let mk = |rhythm: &str, pitch: &str| EncodedSymbol {
+            rhythm: rhythm.into(),
+            pitch: pitch.into(),
+            lift: "empty".into(),
+            articulation: "empty".into(),
+            slur: "empty".into(),
+            position: "upper".into(),
+        };
+        // Systems 1-3: D major (+2), with System 1 misread as +1; Systems 4-5: genuine modulation to G major (+1)
+        let syms = vec![
+            mk("clef_G2", "."), mk("keySignature_1", "."), mk("timeSignature/4", "."),
+            mk("note_4", "D4"), mk("note_4", "E4"), mk("note_4", "F#4"), mk("note_4", "G4"),
+            EncodedSymbol::control("barline"), EncodedSymbol::control("newline"),
+            mk("clef_G2", "."), mk("keySignature_2", "."),
+            mk("note_4", "A4"), mk("note_4", "B4"), mk("note_4", "C#5"), mk("note_4", "D5"),
+            EncodedSymbol::control("barline"), EncodedSymbol::control("newline"),
+            mk("clef_G2", "."), mk("keySignature_2", "."),
+            mk("note_4", "D5"), mk("note_4", "A4"), mk("note_4", "F#4"), mk("note_4", "D4"),
+            EncodedSymbol::control("barline"), EncodedSymbol::control("newline"),
+            mk("clef_G2", "."), mk("keySignature_1", "."), mk("timeSignature/4", "."),
+            mk("note_4", "G4"), mk("note_4", "A4"), mk("note_4", "B4"), mk("note_4", "C5"),
+            EncodedSymbol::control("barline"), EncodedSymbol::control("newline"),
+            mk("clef_G2", "."), mk("keySignature_1", "."),
+            mk("note_4", "D5"), mk("note_4", "C5"), mk("note_4", "B4"), mk("note_4", "G4"),
+            EncodedSymbol::control("barline"),
+        ];
+        let xml = super::musicxml::generate_musicxml_with_mode(&syms, "Mod Test", None, &[], true);
+        // System 1's outlier +1 should snap to +2, while Systems 4-5's modulation to +1 stays intact!
+        let first_key = xml.find("<fifths>2</fifths>");
+        let second_key = xml.find("<fifths>1</fifths>");
+        assert!(first_key.is_some(), "System 1 outlier should be normalized to +2:\n{xml}");
+        assert!(second_key.is_some(), "Systems 4-5 modulation to +1 must be preserved:\n{xml}");
+        assert!(first_key.unwrap() < second_key.unwrap());
+    }
+
+    #[test]
+    fn handwriting_suppresses_spurious_mid_system_clef_and_phantom_voltas() {
+        let mk = |rhythm: &str, pitch: &str| EncodedSymbol {
+            rhythm: rhythm.into(),
+            pitch: pitch.into(),
+            lift: "empty".into(),
+            articulation: "empty".into(),
+            slur: "empty".into(),
+            position: "upper".into(),
+        };
+        let syms = vec![
+            mk("clef_G2", "."),
+            mk("timeSignature/4", "."),
+            EncodedSymbol::control("voltaStart"), // phantom volta with zero repeats on page!
+            mk("note_4", "C5"),
+            mk("note_4", "B4"),
+            mk("clef_F4", "."), // spurious mid-system bass clef flip!
+            mk("note_4", "A4"),
+            mk("note_4", "G4"),
+            EncodedSymbol::control("barline"),
+        ];
+        let xml = super::musicxml::generate_musicxml_with_mode(&syms, "Clean Vocal", None, &[], true);
+        assert!(!xml.contains("<sign>F</sign>"), "spurious mid-system F clef must be dropped");
+        assert!(!xml.contains("<ending "), "phantom volta without repeats must be dropped");
     }
 }

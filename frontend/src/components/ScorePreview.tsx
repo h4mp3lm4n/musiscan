@@ -1,5 +1,5 @@
 import React, { useCallback, useEffect, useRef, useState } from 'react';
-import { OpenSheetMusicDisplay } from 'opensheetmusicdisplay';
+import { OpenSheetMusicDisplay, TransposeCalculator } from 'opensheetmusicdisplay';
 import { Soundfont } from 'smplr';
 import * as Tone from 'tone';
 import {
@@ -27,8 +27,29 @@ import {
   Volume2,
   VolumeX,
   X,
+  Star,
+  PenTool,
+  Highlighter,
+  Eraser,
+  Wrench,
+  Radio,
+  Timer,
+  TrendingUp,
+  FileAudio,
+  Undo2,
+  Trash2,
 } from 'lucide-react';
 import { api } from '../api';
+import { forscoreStore } from '../browser/forscoreStore';
+import {
+  editMeasureNoteInXml,
+  extractPartFromMusicXml,
+  listMeasureNotesFromXml,
+  renderPracticeWavBlob,
+  type EditableXmlNote,
+  type MeasureNoteEditAction,
+} from '../browser/scoreTools';
+import type { AnnotationStroke } from '../types';
 
 type InstrumentId =
   | 'acoustic_grand_piano'
@@ -137,6 +158,7 @@ export interface SetlistNavProps {
 }
 
 interface ScorePreviewProps {
+  projectId?: string;
   title: string;
   musicXmlUrl: string | null;
   midiUrl: string | null;
@@ -145,6 +167,7 @@ interface ScorePreviewProps {
   canSwitchProject?: boolean;
   onOpenProjectPicker?: () => void;
   onOpenDetails?: () => void;
+  onSaveMusicXml?: (xmlText: string) => Promise<void>;
   setlistNav?: SetlistNavProps | null;
 }
 
@@ -237,6 +260,7 @@ function computeSmartZoom(width: number): number {
 }
 
 export const ScorePreview: React.FC<ScorePreviewProps> = ({
+  projectId,
   title,
   musicXmlUrl,
   midiUrl,
@@ -245,30 +269,41 @@ export const ScorePreview: React.FC<ScorePreviewProps> = ({
   canSwitchProject = false,
   onOpenProjectPicker,
   onOpenDetails,
+  onSaveMusicXml,
   setlistNav = null,
 }) => {
   const stageRef = useRef<HTMLDivElement | null>(null);
   const containerRef = useRef<HTMLDivElement | null>(null);
+  const scoreScrollRef = useRef<HTMLDivElement | null>(null);
   const osmdRef = useRef<OpenSheetMusicDisplay | null>(null);
   const stepsRef = useRef<PlaybackStep[]>([]);
   const totalBeatsRef = useRef<number>(0);
+  const rawXmlRef = useRef<string | null>(null);
+  const beatsPerMeasureRef = useRef<number>(4);
 
   // Audio engines
   const audioCtxRef = useRef<AudioContext | null>(null);
   const soundfontRef = useRef<Soundfont | null>(null);
   const loadedInstRef = useRef<InstrumentId | null>(null);
   const fallbackSynthRef = useRef<Tone.PolySynth | null>(null);
+  const tunerOscRef = useRef<OscillatorNode | null>(null);
+  const tunerGainRef = useRef<GainNode | null>(null);
 
   // Playback scheduler refs
   const playingRef = useRef(false);
   const stepIndexRef = useRef(0);
   const cursorStepRef = useRef(0);
   const timerRef = useRef<number | null>(null);
+  const countInTimerRef = useRef<number | null>(null);
   const nextDueAtRef = useRef<number | null>(null);
+  const lastMetronomeBeatRef = useRef<number>(-1);
   const bpmRef = useRef(100);
   const loopStartRef = useRef<number | null>(null);
   const loopEndRef = useRef<number | null>(null);
   const loopEnabledRef = useRef(false);
+  const metronomeOnRef = useRef(false);
+  const tempoRampOnRef = useRef(false);
+  const emphasizedStaffKeyRef = useRef<number | null>(null);
 
   const hasOriginal = originalPages.length > 0;
   const [displayMode, setDisplayMode] = useState<DisplayMode>(musicXmlUrl ? 'score' : 'scan');
@@ -276,10 +311,40 @@ export const ScorePreview: React.FC<ScorePreviewProps> = ({
   const [isFullscreen, setIsFullscreen] = useState(false);
   const [showAudioSettings, setShowAudioSettings] = useState(false);
   const [showVoiceMixer, setShowVoiceMixer] = useState(false);
+  const [showNoteFix, setShowNoteFix] = useState(false);
   const [staffTracks, setStaffTracks] = useState<StaffTrackInfo[]>([]);
   const audibleStaffKeysRef = useRef<Set<number>>(new Set());
   const [zoomMode, setZoomMode] = useState<'auto' | 'manual'>('auto');
   const [zoom, setZoom] = useState(() => computeSmartZoom(window.innerWidth));
+
+  // Transposition & Rehearsal studio states
+  const [transposeSemitones, setTransposeSemitones] = useState(0);
+  const [emphasizedStaffKey, setEmphasizedStaffKey] = useState<number | null>(null);
+  const [metronomeOn, setMetronomeOn] = useState(false);
+  const [countInOn, setCountInOn] = useState(false);
+  const [countInBeat, setCountInBeat] = useState<number | null>(null);
+  const [tempoRampOn, setTempoRampOn] = useState(false);
+  const [tunerActive, setTunerActive] = useState(false);
+  const [tunerHz, setTunerHz] = useState<440 | 442 | 443>(442);
+  const [exportingWav, setExportingWav] = useState(false);
+
+  // Measure Jump
+  const [showMeasureJump, setShowMeasureJump] = useState(false);
+  const [measureJumpInput, setMeasureJumpInput] = useState('1');
+
+  // Stift-Annotationen (normalized 0..1000)
+  const [drawTool, setDrawTool] = useState<'off' | 'red' | 'blue' | 'highlight' | 'eraser'>('off');
+  const [annotations, setAnnotations] = useState<AnnotationStroke[]>(() =>
+    projectId ? forscoreStore.getAnnotations(projectId) : []
+  );
+  const [activeStroke, setActiveStroke] = useState<AnnotationStroke | null>(null);
+  const drawingPointerIdRef = useRef<number | null>(null);
+
+  // 1-Click OMR Measure Note Correction
+  const [fixMeasure, setFixMeasure] = useState(1);
+  const [fixNotes, setFixNotes] = useState<EditableXmlNote[]>([]);
+  const [selectedNoteIdx, setSelectedNoteIdx] = useState<number | null>(null);
+  const [savingFix, setSavingFix] = useState(false);
 
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
@@ -304,6 +369,28 @@ export const ScorePreview: React.FC<ScorePreviewProps> = ({
   useEffect(() => {
     bpmRef.current = bpm;
   }, [bpm]);
+
+  useEffect(() => {
+    metronomeOnRef.current = metronomeOn;
+  }, [metronomeOn]);
+
+  useEffect(() => {
+    tempoRampOnRef.current = tempoRampOn;
+  }, [tempoRampOn]);
+
+  useEffect(() => {
+    emphasizedStaffKeyRef.current = emphasizedStaffKey;
+  }, [emphasizedStaffKey]);
+
+  useEffect(() => {
+    setTransposeSemitones(0);
+    setEmphasizedStaffKey(null);
+    setShowNoteFix(false);
+    setSelectedNoteIdx(null);
+    setDrawTool('off');
+    setActiveStroke(null);
+    setAnnotations(projectId ? forscoreStore.getAnnotations(projectId) : []);
+  }, [projectId]);
 
   useEffect(() => {
     const audible = new Set<number>();
@@ -382,7 +469,97 @@ export const ScorePreview: React.FC<ScorePreviewProps> = ({
       window.clearTimeout(timerRef.current);
       timerRef.current = null;
     }
+    if (countInTimerRef.current !== null) {
+      window.clearTimeout(countInTimerRef.current);
+      countInTimerRef.current = null;
+    }
+    setCountInBeat(null);
     nextDueAtRef.current = null;
+  };
+
+  const getOrCreateAudioCtx = (): AudioContext => {
+    if (!audioCtxRef.current) {
+      const AudioCtx =
+        window.AudioContext ||
+        (window as unknown as { webkitAudioContext: typeof AudioContext }).webkitAudioContext;
+      audioCtxRef.current = new AudioCtx();
+    }
+    if (audioCtxRef.current.state === 'suspended') {
+      void audioCtxRef.current.resume();
+    }
+    return audioCtxRef.current;
+  };
+
+  const playMetronomeClick = useCallback((accent: boolean) => {
+    try {
+      const ctx = getOrCreateAudioCtx();
+      const now = ctx.currentTime;
+      const osc = ctx.createOscillator();
+      const gain = ctx.createGain();
+      osc.type = 'sine';
+      osc.frequency.setValueAtTime(accent ? 1320 : 880, now);
+      gain.gain.setValueAtTime(0.001, now);
+      gain.gain.linearRampToValueAtTime(accent ? 0.24 : 0.14, now + 0.003);
+      gain.gain.exponentialRampToValueAtTime(0.0001, now + 0.042);
+      osc.connect(gain);
+      gain.connect(ctx.destination);
+      osc.start(now);
+      osc.stop(now + 0.048);
+    } catch {
+      // ignore audio context error
+    }
+  }, []);
+
+  const stopTuner = useCallback(() => {
+    try {
+      tunerOscRef.current?.stop();
+      tunerOscRef.current?.disconnect();
+    } catch {
+      // ignore
+    }
+    try {
+      tunerGainRef.current?.disconnect();
+    } catch {
+      // ignore
+    }
+    tunerOscRef.current = null;
+    tunerGainRef.current = null;
+    setTunerActive(false);
+  }, []);
+
+  const toggleTuner = (hzOverride?: 440 | 442 | 443) => {
+    const nextHz = hzOverride ?? tunerHz;
+    if (hzOverride) setTunerHz(hzOverride);
+    if (tunerActive && !hzOverride) {
+      stopTuner();
+      return;
+    }
+    if (tunerActive && tunerOscRef.current && hzOverride) {
+      tunerOscRef.current.frequency.setTargetAtTime(hzOverride, getOrCreateAudioCtx().currentTime, 0.01);
+      return;
+    }
+    try {
+      stopTuner();
+      const ctx = getOrCreateAudioCtx();
+      const osc = ctx.createOscillator();
+      const filter = ctx.createBiquadFilter();
+      const gain = ctx.createGain();
+      osc.type = 'triangle';
+      osc.frequency.setValueAtTime(nextHz, ctx.currentTime);
+      filter.type = 'lowpass';
+      filter.frequency.setValueAtTime(1400, ctx.currentTime);
+      gain.gain.setValueAtTime(0.0001, ctx.currentTime);
+      gain.gain.linearRampToValueAtTime(0.14, ctx.currentTime + 0.05);
+      osc.connect(filter);
+      filter.connect(gain);
+      gain.connect(ctx.destination);
+      osc.start();
+      tunerOscRef.current = osc;
+      tunerGainRef.current = gain;
+      setTunerActive(true);
+    } catch {
+      stopTuner();
+    }
   };
 
   const stopAllSound = () => {
@@ -418,6 +595,7 @@ export const ScorePreview: React.FC<ScorePreviewProps> = ({
   const stopPlayback = useCallback(
     (resetCursor = true) => {
       clearTimer();
+      lastMetronomeBeatRef.current = -1;
       playingRef.current = false;
       setIsPlaying(false);
       setIsPaused(false);
@@ -439,10 +617,11 @@ export const ScorePreview: React.FC<ScorePreviewProps> = ({
   useEffect(() => {
     return () => {
       stopPlayback(false);
+      stopTuner();
       fallbackSynthRef.current?.dispose();
       audioCtxRef.current?.close().catch(() => {});
     };
-  }, [stopPlayback]);
+  }, [stopPlayback, stopTuner]);
 
   /** Extract playback steps from OSMD, properly supporting musical repeats! */
   const extractStepsFromOsmd = (osmd: OpenSheetMusicDisplay) => {
@@ -553,6 +732,11 @@ export const ScorePreview: React.FC<ScorePreviewProps> = ({
           : `${musicXmlUrl}?v=${encodeURIComponent(cacheKey)}`;
         const rawXml = await api.fetchText(fetchUrl);
         const xmlText = sanitizeScoreXml(rawXml);
+        rawXmlRef.current = xmlText;
+        const beatsMatch = xmlText.match(/<beats>\s*(\d+)\s*<\/beats>/i);
+        beatsPerMeasureRef.current = beatsMatch
+          ? Math.max(1, Math.min(12, parseInt(beatsMatch[1], 10) || 4))
+          : 4;
         if (cancelled || !containerRef.current) return;
 
         const containerW = containerRef.current.clientWidth || window.innerWidth;
@@ -606,6 +790,11 @@ export const ScorePreview: React.FC<ScorePreviewProps> = ({
           await new Promise((r) => requestAnimationFrame(r));
         }
         if (cancelled || !containerRef.current || containerRef.current.clientWidth === 0) return;
+        if (transposeSemitones !== 0 && osmd.Sheet) {
+          osmd.TransposeCalculator = new TransposeCalculator();
+          osmd.Sheet.Transpose = transposeSemitones;
+          osmd.updateGraphic();
+        }
         osmd.zoom = zoom;
         osmd.render();
 
@@ -737,20 +926,24 @@ export const ScorePreview: React.FC<ScorePreviewProps> = ({
 
   const triggerStepNotes = (notes: StepNote[]) => {
     const audible = audibleStaffKeysRef.current;
-    const activeNotes = audible.size > 0 || staffTracks.length > 0
-      ? notes.filter((n) => audible.has(n.staffKey))
-      : notes;
+    const activeNotes =
+      audible.size > 0 || staffTracks.length > 0
+        ? notes.filter((n) => audible.has(n.staffKey))
+        : notes;
     if (activeNotes.length === 0) return;
 
+    const emphKey = emphasizedStaffKeyRef.current;
     const secPerBeat = 60 / bpmRef.current;
     const sf = soundfontRef.current;
 
     if (sf && audioCtxRef.current) {
       const now = audioCtxRef.current.currentTime;
       for (const n of activeNotes) {
+        const vel =
+          emphKey === null ? n.velocity : n.staffKey === emphKey ? 115 : 34;
         sf.start({
           note: n.midi,
-          velocity: n.velocity,
+          velocity: vel,
           time: now,
           duration: Math.max(0.08, n.durationBeats * secPerBeat),
         });
@@ -758,11 +951,122 @@ export const ScorePreview: React.FC<ScorePreviewProps> = ({
     } else if (fallbackSynthRef.current) {
       for (const n of activeNotes) {
         const freq = Tone.Frequency(n.midi, 'midi').toFrequency();
+        const vel =
+          emphKey === null ? 0.75 : n.staffKey === emphKey ? 0.95 : 0.25;
         fallbackSynthRef.current.triggerAttackRelease(
           freq,
-          Math.max(0.08, n.durationBeats * secPerBeat)
+          Math.max(0.08, n.durationBeats * secPerBeat),
+          undefined,
+          vel
         );
       }
+    }
+  };
+
+  /** Transpose score visually and acoustically in real time via OSMD TransposeCalculator. */
+  const applyTranspose = (nextSemis: number) => {
+    const clamped = Math.max(-12, Math.min(12, Math.round(nextSemis)));
+    setTransposeSemitones(clamped);
+    const osmd = osmdRef.current;
+    if (!osmd?.Sheet) return;
+    const wasPlaying = playingRef.current;
+    const anchorMeasure = stepsRef.current[stepIndexRef.current]?.measureNumber ?? currentMeasure;
+    if (wasPlaying) stopPlayback(false);
+
+    try {
+      osmd.TransposeCalculator = new TransposeCalculator();
+      osmd.Sheet.Transpose = clamped;
+      osmd.updateGraphic();
+      osmd.render();
+
+      const { steps, maxBeats, maxMeasure } = extractStepsFromOsmd(osmd);
+      stepsRef.current = steps;
+      totalBeatsRef.current = maxBeats;
+      setTotalBeats(maxBeats);
+      setStepCount(steps.length);
+      setTotalMeasures(maxMeasure);
+      setLoopStartIdx(null);
+      setLoopEndIdx(null);
+      setLoopEnabled(false);
+
+      const resumeIdx = Math.max(
+        0,
+        steps.findIndex((s) => s.measureNumber >= anchorMeasure)
+      );
+      stepIndexRef.current = resumeIdx;
+      setCurrentStepIdx(resumeIdx);
+      setCurrentBeat(steps[resumeIdx]?.beat ?? 0);
+      setCurrentMeasure(steps[resumeIdx]?.measureNumber ?? 1);
+      moveOsmdCursorToStep(resumeIdx);
+    } catch {
+      // ignore
+    }
+  };
+
+  const triggerBlobDownload = (blob: Blob, filename: string) => {
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = filename;
+    document.body.appendChild(a);
+    a.click();
+    a.remove();
+    window.setTimeout(() => URL.revokeObjectURL(url), 1000);
+  };
+
+  const handleDownloadPartXml = (tr: StaffTrackInfo) => {
+    if (!rawXmlRef.current) return;
+    const partXml = extractPartFromMusicXml(
+      rawXmlRef.current,
+      tr.instrumentIdx,
+      tr.staffIdx,
+      transposeSemitones
+    );
+    const blob = new Blob([partXml], { type: 'application/vnd.recordare.musicxml+xml' });
+    const safeLabel = tr.label.replace(/[^\w\däöüÄÖÜß-]+/g, '_');
+    triggerBlobDownload(blob, `${title}_${safeLabel}.musicxml`);
+  };
+
+  const handleExportPracticeWav = async () => {
+    if (stepsRef.current.length === 0 || exportingWav) return;
+    setExportingWav(true);
+    setError(null);
+    try {
+      const gains = new Map<number, number>();
+      for (const tr of staffTracks) {
+        if (!tr.visible || tr.muted) {
+          gains.set(tr.staffKey, 0);
+        } else if (emphasizedStaffKey !== null) {
+          gains.set(tr.staffKey, tr.staffKey === emphasizedStaffKey ? 1.0 : 0.34);
+        } else {
+          gains.set(tr.staffKey, 1.0);
+        }
+      }
+      const wavBlob = await renderPracticeWavBlob(stepsRef.current, bpm, gains, {
+        metronome: metronomeOn,
+        beatsPerMeasure: beatsPerMeasureRef.current,
+      });
+      const emphName =
+        emphasizedStaffKey !== null
+          ? staffTracks.find((t) => t.staffKey === emphasizedStaffKey)?.label.replace(/[^\w\däöüÄÖÜß-]+/g, '_')
+          : null;
+      triggerBlobDownload(wavBlob, `${title}${emphName ? `_${emphName}` : ''}_UebeAudio.wav`);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Übe-Audio konnte nicht exportiert werden.');
+    } finally {
+      setExportingWav(false);
+    }
+  };
+
+  const handleEmphasizeTrack = (staffKey: number) => {
+    const next = emphasizedStaffKey === staffKey ? null : staffKey;
+    setEmphasizedStaffKey(next);
+    if (next !== null) {
+      // Ensure accompaniment tracks are audible when emphasizing one solo part
+      const anyHidden = staffTracks.some((t) => !t.visible);
+      const unmuted = staffTracks.map((t) => ({ ...t, visible: true, muted: false }));
+      setStaffTracks(unmuted);
+      if (anyHidden) applyStaffVisibilityToOsmd(unmuted);
     }
   };
 
@@ -878,14 +1182,22 @@ export const ScorePreview: React.FC<ScorePreviewProps> = ({
     if (lStart !== null && lEnd !== null && idx > lEnd) {
       idx = lStart;
       stepIndexRef.current = idx;
+      lastMetronomeBeatRef.current = -1;
       moveOsmdCursorToStep(idx);
+      if (tempoRampOnRef.current && bpmRef.current < 200) {
+        setBpm((prev) => Math.min(200, prev + 5));
+      }
     }
 
     if (idx >= steps.length) {
       if (lStart !== null) {
         idx = lStart;
         stepIndexRef.current = idx;
+        lastMetronomeBeatRef.current = -1;
         moveOsmdCursorToStep(idx);
+        if (tempoRampOnRef.current && bpmRef.current < 200) {
+          setBpm((prev) => Math.min(200, prev + 5));
+        }
       } else {
         stopPlayback(true);
         return;
@@ -896,6 +1208,14 @@ export const ScorePreview: React.FC<ScorePreviewProps> = ({
     setCurrentStepIdx(idx);
     setCurrentBeat(current.beat);
     setCurrentMeasure(current.measureNumber);
+
+    const beatInt = Math.floor(current.beat + 0.001);
+    if (metronomeOnRef.current && beatInt > lastMetronomeBeatRef.current) {
+      lastMetronomeBeatRef.current = beatInt;
+      playMetronomeClick(beatInt % Math.max(1, beatsPerMeasureRef.current) === 0);
+    } else if (!metronomeOnRef.current) {
+      lastMetronomeBeatRef.current = beatInt;
+    }
 
     if (current.notes.length > 0) {
       triggerStepNotes(current.notes);
@@ -936,7 +1256,7 @@ export const ScorePreview: React.FC<ScorePreviewProps> = ({
     timerRef.current = window.setTimeout(() => {
       scheduleNextStep();
     }, delayMs);
-  }, [moveOsmdCursorToStep, stopPlayback]);
+  }, [moveOsmdCursorToStep, playMetronomeClick, stopPlayback]);
 
   /** Jump cursor & playback position directly to any step index! */
   const seekToStep = useCallback(
@@ -949,6 +1269,7 @@ export const ScorePreview: React.FC<ScorePreviewProps> = ({
         clearTimer();
         stopAllSound();
       }
+      lastMetronomeBeatRef.current = -1;
       stepIndexRef.current = clamped;
       setCurrentStepIdx(clamped);
       setCurrentBeat(steps[clamped].beat);
@@ -963,6 +1284,15 @@ export const ScorePreview: React.FC<ScorePreviewProps> = ({
     },
     [moveOsmdCursorToStep, scheduleNextStep]
   );
+
+  const seekToMeasure = (targetMeasure: number) => {
+    const steps = stepsRef.current;
+    if (steps.length === 0) return;
+    const clampedM = Math.max(1, Math.min(totalMeasures || 999, targetMeasure));
+    const idx = steps.findIndex((s) => s.measureNumber >= clampedM);
+    seekToStep(idx >= 0 ? idx : steps.length - 1);
+    setShowMeasureJump(false);
+  };
 
   /** Click/tap directly on the rendered MusicXML score to move the playback cursor! */
   const handleScoreClick = (e: React.MouseEvent<HTMLDivElement>) => {
@@ -1059,9 +1389,10 @@ export const ScorePreview: React.FC<ScorePreviewProps> = ({
     setLoopEnabled(false);
   };
 
-  const handlePlayPause = async () => {
-    if (isPlaying) {
+  const handlePlayPause = useCallback(async () => {
+    if (isPlaying || countInBeat !== null) {
       clearTimer();
+      lastMetronomeBeatRef.current = -1;
       playingRef.current = false;
       setIsPlaying(false);
       setIsPaused(true);
@@ -1094,10 +1425,198 @@ export const ScorePreview: React.FC<ScorePreviewProps> = ({
       moveOsmdCursorToStep(0);
     }
 
+    lastMetronomeBeatRef.current = -1;
+    if (countInOn) {
+      const totalCount = Math.max(2, beatsPerMeasureRef.current);
+      let beat = 1;
+      setCountInBeat(1);
+      playMetronomeClick(true);
+      const stepMs = Math.round((60 / bpmRef.current) * 1000);
+      const tickCountIn = () => {
+        beat += 1;
+        if (beat <= totalCount) {
+          setCountInBeat(beat);
+          playMetronomeClick(false);
+          countInTimerRef.current = window.setTimeout(tickCountIn, stepMs);
+        } else {
+          countInTimerRef.current = null;
+          setCountInBeat(null);
+          playingRef.current = true;
+          setIsPlaying(true);
+          setIsPaused(false);
+          scheduleNextStep();
+        }
+      };
+      countInTimerRef.current = window.setTimeout(tickCountIn, stepMs);
+      return;
+    }
+
     playingRef.current = true;
     setIsPlaying(true);
     setIsPaused(false);
     scheduleNextStep();
+  }, [
+    countInBeat,
+    countInOn,
+    displayMode,
+    instrument,
+    isPaused,
+    isPlaying,
+    moveOsmdCursorToStep,
+    playMetronomeClick,
+    scheduleNextStep,
+  ]);
+
+  // Bluetooth foot pedal & keyboard navigation (PageUp/PageDown/Arrows + Space)
+  useEffect(() => {
+    const onKeyDown = (e: KeyboardEvent) => {
+      const target = e.target as HTMLElement | null;
+      if (
+        target &&
+        (target.tagName === 'INPUT' ||
+          target.tagName === 'TEXTAREA' ||
+          target.tagName === 'SELECT' ||
+          target.isContentEditable)
+      ) {
+        return;
+      }
+      if (e.key === 'ArrowRight' || e.key === 'PageDown') {
+        e.preventDefault();
+        if (displayMode === 'scan' && originalPages.length > 1) {
+          setScanPageIdx((i) => Math.min(originalPages.length - 1, i + 1));
+        } else if (scoreScrollRef.current) {
+          const el = scoreScrollRef.current;
+          el.scrollBy({ top: Math.round(el.clientHeight * 0.78), behavior: 'smooth' });
+        }
+      } else if (e.key === 'ArrowLeft' || e.key === 'PageUp') {
+        e.preventDefault();
+        if (displayMode === 'scan' && originalPages.length > 1) {
+          setScanPageIdx((i) => Math.max(0, i - 1));
+        } else if (scoreScrollRef.current) {
+          const el = scoreScrollRef.current;
+          el.scrollBy({ top: -Math.round(el.clientHeight * 0.78), behavior: 'smooth' });
+        }
+      } else if (e.key === ' ' && musicXmlUrl && displayMode !== 'scan') {
+        e.preventDefault();
+        void handlePlayPause();
+      }
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [displayMode, handlePlayPause, musicXmlUrl, originalPages.length]);
+
+  // Sync 1-Click OMR Measure Notes when editor is open
+  useEffect(() => {
+    if (!showNoteFix || !rawXmlRef.current) {
+      setFixNotes([]);
+      return;
+    }
+    const list = listMeasureNotesFromXml(rawXmlRef.current, fixMeasure);
+    setFixNotes(list);
+    if (selectedNoteIdx !== null && selectedNoteIdx >= list.length) {
+      setSelectedNoteIdx(list.length > 0 ? 0 : null);
+    }
+  }, [showNoteFix, fixMeasure, musicXmlUrl, cacheKey]);
+
+  const handleApplyNoteFix = async (action: MeasureNoteEditAction) => {
+    if (!rawXmlRef.current || selectedNoteIdx === null || !onSaveMusicXml || savingFix) return;
+    setSavingFix(true);
+    try {
+      const updatedXml = editMeasureNoteInXml(
+        rawXmlRef.current,
+        fixMeasure,
+        selectedNoteIdx,
+        action
+      );
+      rawXmlRef.current = updatedXml;
+      setFixNotes(listMeasureNotesFromXml(updatedXml, fixMeasure));
+      await onSaveMusicXml(updatedXml);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Notenkorrektur fehlgeschlagen.');
+    } finally {
+      setSavingFix(false);
+    }
+  };
+
+  // Pointer drawing handlers for normalized 0..1000 annotation overlay
+  const toNormPoint = (e: React.PointerEvent<SVGSVGElement>): [number, number] => {
+    const rect = e.currentTarget.getBoundingClientRect();
+    const x = Math.max(0, Math.min(1000, ((e.clientX - rect.left) / Math.max(1, rect.width)) * 1000));
+    const y = Math.max(0, Math.min(1000, ((e.clientY - rect.top) / Math.max(1, rect.height)) * 1000));
+    return [Math.round(x * 10) / 10, Math.round(y * 10) / 10];
+  };
+
+  const eraseNearbyStrokes = (pt: [number, number]) => {
+    const [px, py] = pt;
+    setAnnotations((prev) => {
+      const next = prev.filter(
+        (st) => !st.points.some(([x, y]) => Math.hypot(x - px, y - py) < 22)
+      );
+      if (next.length !== prev.length && projectId) {
+        forscoreStore.saveAnnotations(projectId, next);
+      }
+      return next;
+    });
+  };
+
+  const handleDrawPointerDown = (e: React.PointerEvent<SVGSVGElement>) => {
+    if (drawTool === 'off') return;
+    e.stopPropagation();
+    e.preventDefault();
+    const pt = toNormPoint(e);
+    if (drawTool === 'eraser') {
+      drawingPointerIdRef.current = e.pointerId;
+      e.currentTarget.setPointerCapture(e.pointerId);
+      eraseNearbyStrokes(pt);
+      return;
+    }
+    const styleMap = {
+      red: { color: '#ef4444', width: 3.2, opacity: 0.92 },
+      blue: { color: '#38bdf8', width: 3.2, opacity: 0.92 },
+      highlight: { color: '#facc15', width: 13, opacity: 0.34 },
+    } as const;
+    const st = styleMap[drawTool];
+    drawingPointerIdRef.current = e.pointerId;
+    e.currentTarget.setPointerCapture(e.pointerId);
+    setActiveStroke({
+      id: `st-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 6)}`,
+      color: st.color,
+      width: st.width,
+      opacity: st.opacity,
+      points: [pt],
+    });
+  };
+
+  const handleDrawPointerMove = (e: React.PointerEvent<SVGSVGElement>) => {
+    if (drawingPointerIdRef.current !== e.pointerId || drawTool === 'off') return;
+    e.preventDefault();
+    const pt = toNormPoint(e);
+    if (drawTool === 'eraser') {
+      eraseNearbyStrokes(pt);
+      return;
+    }
+    setActiveStroke((prev) => (prev ? { ...prev, points: [...prev.points, pt] } : null));
+  };
+
+  const handleDrawPointerUp = (e: React.PointerEvent<SVGSVGElement>) => {
+    if (drawingPointerIdRef.current !== e.pointerId) return;
+    drawingPointerIdRef.current = null;
+    try {
+      e.currentTarget.releasePointerCapture(e.pointerId);
+    } catch {
+      // ignore
+    }
+    if (activeStroke) {
+      const finalized = activeStroke;
+      setActiveStroke(null);
+      if (finalized.points.length >= 1) {
+        setAnnotations((prev) => {
+          const next = [...prev, finalized];
+          if (projectId) forscoreStore.saveAnnotations(projectId, next);
+          return next;
+        });
+      }
+    }
   };
 
   const handleInstrumentChange = async (newInst: InstrumentId) => {
@@ -1267,6 +1786,18 @@ export const ScorePreview: React.FC<ScorePreviewProps> = ({
               </button>
             </div>
 
+            {projectId && (
+              <button
+                type="button"
+                className={`btn btn-secondary btn-xs ${drawTool !== 'off' ? 'active-chip' : ''}`}
+                onClick={() => setDrawTool((t) => (t === 'off' ? 'red' : 'off'))}
+                title="Fingersätze, Atemzeichen & Markierungen ins Blatt zeichnen"
+              >
+                <PenTool size={14} />
+                {annotations.length > 0 && <span className="tiny">{annotations.length}</span>}
+              </button>
+            )}
+
             {/* Fullscreen Button (works for BOTH Notensatz & Original-Vorlage!) */}
             <button
               className="btn btn-secondary btn-xs"
@@ -1284,19 +1815,25 @@ export const ScorePreview: React.FC<ScorePreviewProps> = ({
           <div className="audio-bar">
             <div className="row gap-1">
               <button
-                className={`btn ${isPlaying ? 'btn-secondary' : 'btn-primary'} btn-xs`}
+                className={`btn ${isPlaying || countInBeat !== null ? 'btn-secondary' : 'btn-primary'} btn-xs`}
                 onClick={() => void handlePlayPause()}
                 disabled={audioLoading || loading || stepCount === 0}
-                title={isPlaying ? 'Pause' : 'Abspielen'}
+                title={isPlaying || countInBeat !== null ? 'Pause' : 'Abspielen'}
               >
                 {audioLoading ? (
                   <Loader2 size={15} className="spin" />
-                ) : isPlaying ? (
+                ) : isPlaying || countInBeat !== null ? (
                   <Pause size={15} />
                 ) : (
                   <Play size={15} />
                 )}
-                <span className="hide-xs">{isPlaying ? 'Pause' : 'Play'}</span>
+                <span className="hide-xs">
+                  {countInBeat !== null
+                    ? `Vorz. ${countInBeat}`
+                    : isPlaying
+                      ? 'Pause'
+                      : 'Play'}
+                </span>
               </button>
 
               <button
@@ -1339,11 +1876,50 @@ export const ScorePreview: React.FC<ScorePreviewProps> = ({
                   aria-label="Abspielposition versetzen"
                 />
               </div>
-              <span className="tiny muted audio-time">
-                T.{currentMeasure}
-                {totalMeasures > 0 ? `/${totalMeasures}` : ''} · {formatTime(elapsedSec)}
-                <span className="hide-xs">/{totalSec > 0 ? formatTime(totalSec) : '--:--'}</span>
-              </span>
+              {showMeasureJump ? (
+                <form
+                  className="measure-jump-form"
+                  onSubmit={(e) => {
+                    e.preventDefault();
+                    seekToMeasure(parseInt(measureJumpInput, 10) || 1);
+                  }}
+                >
+                  <input
+                    type="number"
+                    min={1}
+                    max={Math.max(1, totalMeasures)}
+                    value={measureJumpInput}
+                    onChange={(e) => setMeasureJumpInput(e.target.value)}
+                    autoFocus
+                    aria-label="Ziel-Takt"
+                  />
+                  <button type="submit" className="ab-btn set">
+                    Los
+                  </button>
+                  <button
+                    type="button"
+                    className="ab-btn"
+                    onClick={() => setShowMeasureJump(false)}
+                  >
+                    <X size={11} />
+                  </button>
+                </form>
+              ) : (
+                <button
+                  type="button"
+                  className="tiny muted audio-time measure-jump-btn"
+                  onClick={() => {
+                    setMeasureJumpInput(String(currentMeasure));
+                    setShowMeasureJump(true);
+                  }}
+                  disabled={totalMeasures === 0}
+                  title="Direkt zu einem Takt springen"
+                >
+                  T.{currentMeasure}
+                  {totalMeasures > 0 ? `/${totalMeasures}` : ''} · {formatTime(elapsedSec)}
+                  <span className="hide-xs">/{totalSec > 0 ? formatTime(totalSec) : '--:--'}</span>
+                </button>
+              )}
             </div>
 
             {/* Compact A-B Practice Loop Controls */}
@@ -1375,6 +1951,14 @@ export const ScorePreview: React.FC<ScorePreviewProps> = ({
                     title={loopEnabled ? 'Schleife deaktivieren' : 'A–B Schleife aktivieren'}
                   >
                     <Repeat size={12} />
+                  </button>
+                  <button
+                    type="button"
+                    className={`ab-btn ${tempoRampOn ? 'loop-on' : ''}`}
+                    onClick={() => setTempoRampOn((v) => !v)}
+                    title="Auto-Tempo-Trainer: Steigert Tempo je Loop-Durchgang um +5 BPM"
+                  >
+                    <TrendingUp size={12} />
                   </button>
                   <button
                     type="button"
@@ -1413,23 +1997,54 @@ export const ScorePreview: React.FC<ScorePreviewProps> = ({
               </button>
             )}
 
-            {/* Toggle BPM / Instrument / Export drawer on mobile, inline on wide desktop */}
+            {onSaveMusicXml && (
+              <button
+                type="button"
+                className={`btn btn-secondary btn-xs ${showNoteFix ? 'active-chip' : ''}`}
+                onClick={() => {
+                  const next = !showNoteFix;
+                  if (next) {
+                    setFixMeasure(currentMeasure);
+                    setSelectedNoteIdx(0);
+                    setShowAudioSettings(false);
+                    setShowVoiceMixer(false);
+                  }
+                  setShowNoteFix(next);
+                }}
+                title="Erkannte Noten im Takt schnell per Tipp korrigieren"
+              >
+                <Wrench size={13} />
+                <span className="hide-xs tiny">Korrektur</span>
+              </button>
+            )}
+
+            {/* Toggle BPM / Instrument / Transposition / Proben / Export drawer */}
             <button
               type="button"
-              className={`btn btn-secondary btn-xs ${showAudioSettings ? 'active-chip' : ''}`}
+              className={`btn btn-secondary btn-xs ${
+                showAudioSettings || transposeSemitones !== 0 || tunerActive || metronomeOn || countInOn
+                  ? 'active-chip'
+                  : ''
+              }`}
               onClick={() => {
                 setShowAudioSettings((v) => !v);
                 setShowVoiceMixer(false);
+                setShowNoteFix(false);
               }}
-              title="Tempo (BPM), Instrument & Export"
+              title="Tempo, Transposition, Metronom, Stimmton, Instrument & Export"
             >
               <SlidersHorizontal size={13} />
-              <span className="tiny">{bpm}</span>
+              <span className="tiny">
+                {bpm}
+                {transposeSemitones !== 0
+                  ? ` · ${transposeSemitones > 0 ? `+${transposeSemitones}` : transposeSemitones}`
+                  : ''}
+              </span>
             </button>
           </div>
         )}
 
-        {/* Collapsible Voice / Hand Mixer (Hide, Mute, Solo per staff) */}
+        {/* Collapsible Voice / Hand Mixer (Hide, Mute, Solo, Emphasize, XML Part Export, Practice WAV) */}
         {musicXmlUrl && displayMode !== 'scan' && showVoiceMixer && staffTracks.length >= 2 && (
           <div className="voice-mixer-drawer">
             <div className="voice-mixer-list">
@@ -1440,6 +2055,7 @@ export const ScorePreview: React.FC<ScorePreviewProps> = ({
                   tr.visible &&
                   !tr.muted &&
                   staffTracks.every((x) => x.staffKey === tr.staffKey || x.muted || !x.visible);
+                const isEmph = emphasizedStaffKey === tr.staffKey;
                 return (
                   <div
                     key={tr.staffKey}
@@ -1482,24 +2098,54 @@ export const ScorePreview: React.FC<ScorePreviewProps> = ({
                     >
                       S
                     </button>
+                    <button
+                      type="button"
+                      className={`voice-pill-btn ${isEmph ? 'emph-on' : ''}`}
+                      onClick={() => handleEmphasizeTrack(tr.staffKey)}
+                      title={`${tr.label} laut hervorheben, übrige Stimmen leise als Begleitung`}
+                    >
+                      <Star size={12} fill={isEmph ? 'currentColor' : 'none'} />
+                    </button>
+                    <button
+                      type="button"
+                      className="voice-pill-btn"
+                      onClick={() => handleDownloadPartXml(tr)}
+                      title={`Stimmen-Auszug (${tr.label}) als MusicXML herunterladen`}
+                    >
+                      <Download size={12} />
+                    </button>
                   </div>
                 );
               })}
             </div>
-            {staffTracks.some((t) => !t.visible || t.muted) && (
+            <div className="row gap-1">
               <button
                 type="button"
                 className="btn btn-secondary btn-xs"
-                onClick={handleResetTracks}
-                title="Alle Stimmen wieder einblenden & einschalten"
+                disabled={exportingWav || stepCount === 0}
+                onClick={() => void handleExportPracticeWav()}
+                title="Aktuellen Stimmen-Mix als Übe-Audio (.wav) für Proben zu Hause herunterladen"
               >
-                Alle an
+                <FileAudio size={13} /> {exportingWav ? 'Rendere…' : 'Übe-WAV'}
               </button>
-            )}
+              {(staffTracks.some((t) => !t.visible || t.muted) || emphasizedStaffKey !== null) && (
+                <button
+                  type="button"
+                  className="btn btn-secondary btn-xs"
+                  onClick={() => {
+                    setEmphasizedStaffKey(null);
+                    handleResetTracks();
+                  }}
+                  title="Alle Stimmen wieder einblenden & einschalten"
+                >
+                  Alle an
+                </button>
+              )}
+            </div>
           </div>
         )}
 
-        {/* Collapsible Row 3: BPM Slider, 17 Instruments & MusicXML/MIDI Downloads */}
+        {/* Collapsible Row 3: BPM, Transposition, Metronom/Vorzähler, Stimmton, Instrument & Export */}
         {musicXmlUrl && displayMode !== 'scan' && showAudioSettings && (
           <div className="audio-settings-drawer">
             <label className="audio-control" title="Tempo live in BPM steuern">
@@ -1514,6 +2160,85 @@ export const ScorePreview: React.FC<ScorePreviewProps> = ({
                 onChange={(e) => setBpm(parseInt(e.target.value, 10))}
               />
             </label>
+
+            <div className="transpose-group" title="Transposition auf Knopfdruck (Halbtöne)">
+              <span className="tiny muted">Transp.</span>
+              <button
+                type="button"
+                className="ab-btn"
+                onClick={() => applyTranspose(transposeSemitones - 1)}
+                title="1 Halbton tiefer"
+              >
+                −
+              </button>
+              <span className="tiny" style={{ minWidth: 34, textAlign: 'center', fontWeight: 700 }}>
+                {transposeSemitones > 0 ? `+${transposeSemitones}` : transposeSemitones}
+              </span>
+              <button
+                type="button"
+                className="ab-btn"
+                onClick={() => applyTranspose(transposeSemitones + 1)}
+                title="1 Halbton höher"
+              >
+                +
+              </button>
+              {[
+                { label: 'C', val: 0 },
+                { label: 'Bb', val: 2 },
+                { label: 'Eb', val: -3 },
+                { label: 'F', val: 7 },
+              ].map((p) => (
+                <button
+                  key={p.label}
+                  type="button"
+                  className={`ab-btn ${transposeSemitones === p.val ? 'set' : ''}`}
+                  onClick={() => applyTranspose(p.val)}
+                  title={`${p.label}-Stimmung (${p.val >= 0 ? `+${p.val}` : p.val} Halbtöne)`}
+                >
+                  {p.label}
+                </button>
+              ))}
+            </div>
+
+            <div className="row gap-1 wrap">
+              <button
+                type="button"
+                className={`btn btn-secondary btn-xs ${metronomeOn ? 'active-chip' : ''}`}
+                onClick={() => setMetronomeOn((v) => !v)}
+                title="Metronom-Klick beim Abspielen"
+              >
+                <Timer size={13} /> Metronom
+              </button>
+              <button
+                type="button"
+                className={`btn btn-secondary btn-xs ${countInOn ? 'active-chip' : ''}`}
+                onClick={() => setCountInOn((v) => !v)}
+                title="1 Takt Vorzähler vor Start"
+              >
+                Vorzähler
+              </button>
+            </div>
+
+            <div className="tuner-group" title="Stimmton A (Orchester / Blasorchester)">
+              <button
+                type="button"
+                className={`btn btn-secondary btn-xs ${tunerActive ? 'active-chip' : ''}`}
+                onClick={() => toggleTuner()}
+              >
+                <Radio size={13} /> A {tunerHz} Hz
+              </button>
+              {([440, 442, 443] as const).map((hz) => (
+                <button
+                  key={hz}
+                  type="button"
+                  className={`ab-btn ${tunerHz === hz ? 'set' : ''}`}
+                  onClick={() => toggleTuner(hz)}
+                  title={`Stimmton auf ${hz} Hz setzen`}
+                >
+                  {hz}
+                </button>
+              ))}
+            </div>
 
             <select
               className="audio-select"
@@ -1533,6 +2258,15 @@ export const ScorePreview: React.FC<ScorePreviewProps> = ({
             </select>
 
             <div className="row gap-1">
+              <button
+                type="button"
+                className="btn btn-secondary btn-xs"
+                disabled={exportingWav || stepCount === 0}
+                onClick={() => void handleExportPracticeWav()}
+                title="Aktuellen Mix als Übe-Audio (.wav) herunterladen"
+              >
+                <FileAudio size={13} /> {exportingWav ? '…' : 'WAV'}
+              </button>
               <a
                 className="btn btn-secondary btn-xs"
                 href={musicXmlUrl}
@@ -1551,6 +2285,195 @@ export const ScorePreview: React.FC<ScorePreviewProps> = ({
                   <Download size={13} /> MIDI
                 </a>
               )}
+            </div>
+          </div>
+        )}
+
+        {/* 1-Click OMR Measure Note Correction Drawer */}
+        {musicXmlUrl && displayMode !== 'scan' && showNoteFix && onSaveMusicXml && (
+          <div className="note-fix-drawer">
+            <div className="row between wrap gap-1">
+              <div className="row gap-1">
+                <button
+                  type="button"
+                  className="btn-icon"
+                  disabled={fixMeasure <= 1 || savingFix}
+                  onClick={() => {
+                    setFixMeasure((m) => Math.max(1, m - 1));
+                    setSelectedNoteIdx(0);
+                  }}
+                >
+                  <ChevronLeft size={14} />
+                </button>
+                <strong className="tiny">
+                  Takt {fixMeasure}/{Math.max(1, totalMeasures)}
+                </strong>
+                <button
+                  type="button"
+                  className="btn-icon"
+                  disabled={fixMeasure >= Math.max(1, totalMeasures) || savingFix}
+                  onClick={() => {
+                    setFixMeasure((m) => Math.min(Math.max(1, totalMeasures), m + 1));
+                    setSelectedNoteIdx(0);
+                  }}
+                >
+                  <ChevronRight size={14} />
+                </button>
+              </div>
+              <span className="tiny muted">Note antippen → korrigieren</span>
+            </div>
+
+            {fixNotes.length === 0 ? (
+              <span className="tiny muted">Keine bearbeitbaren Noten in Takt {fixMeasure}.</span>
+            ) : (
+              <div className="note-chip-list">
+                {fixNotes.map((n) => (
+                  <button
+                    key={n.index}
+                    type="button"
+                    className={`note-chip ${selectedNoteIdx === n.index ? 'active' : ''}`}
+                    onClick={() => setSelectedNoteIdx(n.index)}
+                  >
+                    {n.staff > 1 ? `S${n.staff}:` : ''}
+                    {n.label}
+                  </button>
+                ))}
+              </div>
+            )}
+
+            {selectedNoteIdx !== null && fixNotes[selectedNoteIdx] && (
+              <div className="row gap-1 wrap">
+                <button
+                  type="button"
+                  className="ab-btn set"
+                  disabled={savingFix}
+                  onClick={() => void handleApplyNoteFix({ kind: 'shift', delta: -1 })}
+                >
+                  −1 HT
+                </button>
+                <button
+                  type="button"
+                  className="ab-btn set"
+                  disabled={savingFix}
+                  onClick={() => void handleApplyNoteFix({ kind: 'shift', delta: 1 })}
+                >
+                  +1 HT
+                </button>
+                <button
+                  type="button"
+                  className="ab-btn"
+                  disabled={savingFix}
+                  onClick={() => void handleApplyNoteFix({ kind: 'alter', alter: -1 })}
+                >
+                  ♭
+                </button>
+                <button
+                  type="button"
+                  className="ab-btn"
+                  disabled={savingFix}
+                  onClick={() => void handleApplyNoteFix({ kind: 'alter', alter: 0 })}
+                >
+                  ♮
+                </button>
+                <button
+                  type="button"
+                  className="ab-btn"
+                  disabled={savingFix}
+                  onClick={() => void handleApplyNoteFix({ kind: 'alter', alter: 1 })}
+                >
+                  ♯
+                </button>
+                {(['whole', 'half', 'quarter', 'eighth', '16th'] as const).map((nt, i) => (
+                  <button
+                    key={nt}
+                    type="button"
+                    className={`ab-btn ${fixNotes[selectedNoteIdx]?.type === nt ? 'set' : ''}`}
+                    disabled={savingFix}
+                    onClick={() => void handleApplyNoteFix({ kind: 'type', noteType: nt })}
+                  >
+                    {['1/1', '1/2', '1/4', '1/8', '1/16'][i]}
+                  </button>
+                ))}
+                <button
+                  type="button"
+                  className="ab-btn"
+                  disabled={savingFix}
+                  onClick={() => void handleApplyNoteFix({ kind: 'toRest' })}
+                  title="Note in Pause umwandeln"
+                >
+                  → Pause
+                </button>
+              </div>
+            )}
+          </div>
+        )}
+
+        {/* Stift-Annotation Toolbar */}
+        {drawTool !== 'off' && projectId && (
+          <div className="annotation-bar">
+            <div className="row gap-1 wrap">
+              <button
+                type="button"
+                className={`btn btn-secondary btn-xs ${drawTool === 'red' ? 'active-chip' : ''}`}
+                onClick={() => setDrawTool('red')}
+              >
+                <PenTool size={12} className="text-red" /> Rot
+              </button>
+              <button
+                type="button"
+                className={`btn btn-secondary btn-xs ${drawTool === 'blue' ? 'active-chip' : ''}`}
+                onClick={() => setDrawTool('blue')}
+              >
+                <PenTool size={12} className="text-sky" /> Blau
+              </button>
+              <button
+                type="button"
+                className={`btn btn-secondary btn-xs ${drawTool === 'highlight' ? 'active-chip' : ''}`}
+                onClick={() => setDrawTool('highlight')}
+              >
+                <Highlighter size={12} className="text-amber" /> Marker
+              </button>
+              <button
+                type="button"
+                className={`btn btn-secondary btn-xs ${drawTool === 'eraser' ? 'active-chip' : ''}`}
+                onClick={() => setDrawTool('eraser')}
+              >
+                <Eraser size={12} /> Radierer
+              </button>
+            </div>
+            <div className="row gap-1">
+              <button
+                type="button"
+                className="btn btn-secondary btn-xs"
+                disabled={annotations.length === 0}
+                onClick={() => {
+                  const next = annotations.slice(0, -1);
+                  setAnnotations(next);
+                  forscoreStore.saveAnnotations(projectId, next);
+                }}
+                title="Letzten Strich rückgängig"
+              >
+                <Undo2 size={12} />
+              </button>
+              <button
+                type="button"
+                className="btn btn-secondary btn-xs"
+                disabled={annotations.length === 0}
+                onClick={() => {
+                  setAnnotations([]);
+                  forscoreStore.clearAnnotations(projectId);
+                }}
+                title="Alle Annotationen löschen"
+              >
+                <Trash2 size={12} />
+              </button>
+              <button
+                type="button"
+                className="btn btn-primary btn-xs"
+                onClick={() => setDrawTool('off')}
+              >
+                Fertig
+              </button>
             </div>
           </div>
         )}
@@ -1582,19 +2505,50 @@ export const ScorePreview: React.FC<ScorePreviewProps> = ({
 
       {/* Main Sheet / Original Canvas (internally scrollable, chrome stays locked!) */}
       <div className={`stage-body ${displayMode === 'split' ? 'is-split' : ''}`}>
+        {countInBeat !== null && (
+          <div className="count-in-badge" role="status">
+            Vorzähler: {countInBeat} / {Math.max(2, beatsPerMeasureRef.current)}
+          </div>
+        )}
         {(displayMode === 'scan' || displayMode === 'split') && currentOriginalPage && (
           <div className="scan-canvas-wrap">
-            <img
-              src={currentOriginalPage.url}
-              alt={currentOriginalPage.filename}
-              className="scan-zoom-img"
-              style={{ width: `${Math.round(zoom * 100)}%` }}
-            />
+            <div className="score-surface-box">
+              <img
+                src={currentOriginalPage.url}
+                alt={currentOriginalPage.filename}
+                className="scan-zoom-img"
+                style={{ width: `${Math.round(zoom * 100)}%` }}
+              />
+              {displayMode === 'scan' && (annotations.length > 0 || drawTool !== 'off') && (
+                <svg
+                  className={`annotation-overlay ${drawTool !== 'off' ? 'drawing' : ''}`}
+                  viewBox="0 0 1000 1000"
+                  preserveAspectRatio="none"
+                  onPointerDown={handleDrawPointerDown}
+                  onPointerMove={handleDrawPointerMove}
+                  onPointerUp={handleDrawPointerUp}
+                  onPointerCancel={handleDrawPointerUp}
+                >
+                  {[...annotations, ...(activeStroke ? [activeStroke] : [])].map((st) => (
+                    <polyline
+                      key={st.id}
+                      fill="none"
+                      stroke={st.color}
+                      strokeWidth={st.width}
+                      strokeOpacity={st.opacity}
+                      strokeLinecap="round"
+                      strokeLinejoin="round"
+                      points={st.points.map(([x, y]) => `${x},${y}`).join(' ')}
+                    />
+                  ))}
+                </svg>
+              )}
+            </div>
           </div>
         )}
 
         {(displayMode === 'score' || displayMode === 'split') && (
-          <div className="score-canvas-wrap noble-paper">
+          <div ref={scoreScrollRef} className="score-canvas-wrap noble-paper">
             {loading && (
               <div className="score-overlay">
                 <Loader2 size={28} className="spin" />
@@ -1602,12 +2556,38 @@ export const ScorePreview: React.FC<ScorePreviewProps> = ({
               </div>
             )}
             {error && <div className="alert-error">{error}</div>}
-            <div
-              ref={containerRef}
-              className="osmd-container clickable-score"
-              onClick={handleScoreClick}
-              title="Auf einen Takt tippen, um den Abspielbalken dorthin zu setzen"
-            />
+            <div className="score-surface-box">
+              <div
+                ref={containerRef}
+                className="osmd-container clickable-score"
+                onClick={handleScoreClick}
+                title="Auf einen Takt tippen, um den Abspielbalken dorthin zu setzen"
+              />
+              {(annotations.length > 0 || drawTool !== 'off') && (
+                <svg
+                  className={`annotation-overlay ${drawTool !== 'off' ? 'drawing' : ''}`}
+                  viewBox="0 0 1000 1000"
+                  preserveAspectRatio="none"
+                  onPointerDown={handleDrawPointerDown}
+                  onPointerMove={handleDrawPointerMove}
+                  onPointerUp={handleDrawPointerUp}
+                  onPointerCancel={handleDrawPointerUp}
+                >
+                  {[...annotations, ...(activeStroke ? [activeStroke] : [])].map((st) => (
+                    <polyline
+                      key={st.id}
+                      fill="none"
+                      stroke={st.color}
+                      strokeWidth={st.width}
+                      strokeOpacity={st.opacity}
+                      strokeLinecap="round"
+                      strokeLinejoin="round"
+                      points={st.points.map(([x, y]) => `${x},${y}`).join(' ')}
+                    />
+                  ))}
+                </svg>
+              )}
+            </div>
           </div>
         )}
       </div>

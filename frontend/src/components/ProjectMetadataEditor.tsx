@@ -1,5 +1,5 @@
 import React, { useEffect, useMemo, useState } from 'react';
-import { Tag, User, Music, Plus, X, Check, Star, KeyRound, StickyNote } from 'lucide-react';
+import { Tag, User, Music, Plus, X, Check, Star, KeyRound, StickyNote, Users } from 'lucide-react';
 import type { LibraryTaxonomy, ProjectInfo } from '../types';
 
 const COMMON_KEYS = [
@@ -18,6 +18,7 @@ interface ProjectMetadataEditorProps {
     musical_key?: string;
     difficulty?: number;
     notes?: string;
+    voice_label?: string;
   }) => Promise<void>;
 }
 
@@ -30,6 +31,7 @@ export const ProjectMetadataEditor: React.FC<ProjectMetadataEditorProps> = ({
   const [artist, setArtist] = useState(project.artist);
   const [genre, setGenre] = useState(project.genre);
   const [musicalKey, setMusicalKey] = useState(project.musical_key ?? '');
+  const [voiceLabel, setVoiceLabel] = useState(project.voice_label ?? '');
   const [difficulty, setDifficulty] = useState(project.difficulty ?? 0);
   const [notes, setNotes] = useState(project.notes ?? '');
   const [tags, setTags] = useState<string[]>(project.tags);
@@ -41,6 +43,7 @@ export const ProjectMetadataEditor: React.FC<ProjectMetadataEditorProps> = ({
     setArtist(project.artist);
     setGenre(project.genre);
     setMusicalKey(project.musical_key ?? '');
+    setVoiceLabel(project.voice_label ?? '');
     setDifficulty(project.difficulty ?? 0);
     setNotes(project.notes ?? '');
     setTags(project.tags);
@@ -51,6 +54,7 @@ export const ProjectMetadataEditor: React.FC<ProjectMetadataEditorProps> = ({
     project.artist,
     project.genre,
     project.musical_key,
+    project.voice_label,
     project.difficulty,
     project.notes,
     project.tags,
@@ -61,6 +65,7 @@ export const ProjectMetadataEditor: React.FC<ProjectMetadataEditorProps> = ({
     artist.trim() !== project.artist ||
     genre.trim() !== project.genre ||
     musicalKey.trim() !== (project.musical_key ?? '') ||
+    voiceLabel.trim() !== (project.voice_label ?? '') ||
     difficulty !== (project.difficulty ?? 0) ||
     notes.trim() !== (project.notes ?? '') ||
     JSON.stringify(tags) !== JSON.stringify(project.tags);
@@ -113,6 +118,7 @@ export const ProjectMetadataEditor: React.FC<ProjectMetadataEditorProps> = ({
         artist: artist.trim(),
         genre: genre.trim(),
         musical_key: musicalKey.trim(),
+        voice_label: voiceLabel.trim(),
         difficulty,
         notes: notes.trim(),
         tags,
@@ -187,6 +193,18 @@ export const ProjectMetadataEditor: React.FC<ProjectMetadataEditorProps> = ({
               <option key={k} value={k} />
             ))}
           </datalist>
+        </label>
+
+        <label className="meta-field">
+          <span className="tiny muted row gap-1">
+            <Users size={12} /> Stimme / Besetzung
+          </span>
+          <input
+            type="text"
+            value={voiceLabel}
+            onChange={(e) => setVoiceLabel(e.target.value)}
+            placeholder="z. B. Dirigierpartitur, 1. Klarinette Bb, Sopran"
+          />
         </label>
 
         <div className="meta-field">

@@ -146,11 +146,13 @@ pub fn preprocess_sheet_to_gray_with_mode(
             }
         }
         // Repair 1px pen-skip micro-breaks only if image looks like faint pencil / noisy scan
-        if dark_anchor > 45.0 || uneven {
+        let mut cleaned = if dark_anchor > 45.0 || uneven {
             repair_broken_ink_strokes(&out)
         } else {
             out
-        }
+        };
+        whiten_dark_page_borders(&mut cleaned, &bg);
+        cleaned
     } else if uneven {
         let mut out = GrayImage::new(gw, gh);
         for y in 0..gh {
@@ -248,6 +250,146 @@ pub fn reinforce_handwriting_canvas(canvas: &GrayImage) -> GrayImage {
         }
     }
     out
+}
+
+/// Complementary handwriting canvas variant for Pass-2/3 TTA on heavy/bleeding quill ink
+/// or noisy yellowed scans: cleans pale smudges/bleed-through to pure white and applies a
+/// gentle morphological opening/thinning so dense 16th-note beams & noteheads stay distinct.
+pub fn crispen_handwriting_canvas(canvas: &GrayImage) -> GrayImage {
+    let (w, h) = canvas.dimensions();
+    if w < 3 || h < 3 {
+        return canvas.clone();
+    }
+    let mut out = GrayImage::new(w, h);
+    for y in 0..h {
+        for x in 0..w {
+            let c = canvas.get_pixel(x, y)[0];
+            if c >= 210 {
+                out.put_pixel(x, y, Luma([255]));
+                continue;
+            }
+            let mut max_nb = c;
+            if x > 0 && x + 1 < w && y > 0 && y + 1 < h {
+                // Use 2nd-brightest 4-neighbor so thin 1px staff lines survive while bloated blobs crisp up
+                let mut nbs = [
+                    canvas.get_pixel(x - 1, y)[0],
+                    canvas.get_pixel(x + 1, y)[0],
+                    canvas.get_pixel(x, y - 1)[0],
+                    canvas.get_pixel(x, y + 1)[0],
+                ];
+                nbs.sort_unstable();
+                max_nb = nbs[2];
+            }
+            let blended = (c as f32 * 0.78 + max_nb as f32 * 0.22).clamp(0.0, 255.0);
+            let val = (((blended - 8.0) * (255.0 / 212.0)).clamp(0.0, 255.0)) as u8;
+            out.put_pixel(x, y, Luma([val]));
+        }
+    }
+    out
+}
+
+/// Scans inward from all 4 image edges and whitens dark scanner beds, table edges, or book-edge
+/// shadows (`bg < 135`) before they reach Segnet, stopping cleanly as soon as genuine bright paper
+/// is reached.
+fn whiten_dark_page_borders(img: &mut GrayImage, bg: &GrayImage) {
+    let (w, h) = img.dimensions();
+    if w < 64 || h < 64 {
+        return;
+    }
+    let max_x_border = (w / 10).max(8);
+    let max_y_border = (h / 10).max(8);
+    let paper_thresh: u8 = 140;
+    let confirm_run: u32 = 10;
+
+    // Left & right edges per row
+    for y in 0..h {
+        // Left inward
+        let mut bright_run = 0u32;
+        let mut end_x = 0u32;
+        for x in 0..max_x_border {
+            if bg.get_pixel(x, y)[0] >= paper_thresh {
+                bright_run += 1;
+                if bright_run >= confirm_run {
+                    break;
+                }
+            } else {
+                bright_run = 0;
+                end_x = x + 1;
+            }
+        }
+        if end_x > 0 {
+            let pad = (end_x + 4).min(max_x_border);
+            for x in 0..pad {
+                img.put_pixel(x, y, Luma([255]));
+            }
+        }
+
+        // Right inward
+        let mut bright_run = 0u32;
+        let mut start_x = w;
+        for step in 0..max_x_border {
+            let x = w - 1 - step;
+            if bg.get_pixel(x, y)[0] >= paper_thresh {
+                bright_run += 1;
+                if bright_run >= confirm_run {
+                    break;
+                }
+            } else {
+                bright_run = 0;
+                start_x = x;
+            }
+        }
+        if start_x < w {
+            let pad_start = start_x.saturating_sub(4).max(w - max_x_border);
+            for x in pad_start..w {
+                img.put_pixel(x, y, Luma([255]));
+            }
+        }
+    }
+
+    // Top & bottom edges per column
+    for x in 0..w {
+        let mut bright_run = 0u32;
+        let mut end_y = 0u32;
+        for y in 0..max_y_border {
+            if bg.get_pixel(x, y)[0] >= paper_thresh {
+                bright_run += 1;
+                if bright_run >= confirm_run {
+                    break;
+                }
+            } else {
+                bright_run = 0;
+                end_y = y + 1;
+            }
+        }
+        if end_y > 0 {
+            let pad = (end_y + 4).min(max_y_border);
+            for y in 0..pad {
+                img.put_pixel(x, y, Luma([255]));
+            }
+        }
+
+        let mut bright_run = 0u32;
+        let mut start_y = h;
+        for step in 0..max_y_border {
+            let y = h - 1 - step;
+            if bg.get_pixel(x, y)[0] >= paper_thresh {
+                bright_run += 1;
+                if bright_run >= confirm_run {
+                    break;
+                }
+            } else {
+                bright_run = 0;
+                start_y = y;
+            }
+        }
+        if start_y < h {
+            let pad_start = start_y.saturating_sub(4).max(h - max_y_border);
+            for y in pad_start..h {
+                img.put_pixel(x, y, Luma([255]));
+            }
+        }
+    }
 }
 
 /// Fast separable O(W*H) local-maximum filter (morphological dilation) to erase dark ink

@@ -1,4 +1,4 @@
-mod omr;
+pub mod omr;
 
 use omr::{NativeCapabilities, NativeRecognizeResult};
 use tauri::AppHandle;

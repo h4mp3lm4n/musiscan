@@ -723,10 +723,20 @@ pub fn remove_duplicated_symbols(
     symbols: &[EncodedSymbol],
     cleanup_tuplets: bool,
 ) -> Vec<EncodedSymbol> {
+    remove_duplicated_symbols_with_mode(symbols, cleanup_tuplets, false)
+}
+
+pub fn remove_duplicated_symbols_with_mode(
+    symbols: &[EncodedSymbol],
+    cleanup_tuplets: bool,
+    force_two_staves: bool,
+) -> Vec<EncodedSymbol> {
     let mut chords = group_into_chords_raw(symbols);
     if cleanup_tuplets {
         chords = fix_over_eager_tuplets(chords);
-        chords = only_keep_lower_staff_if_clef(chords);
+        if !force_two_staves {
+            chords = only_keep_lower_staff_if_clef(chords);
+        }
     }
     chords = chords.into_iter().map(remove_duplicated_pitches).collect();
     chords = remove_redundant_signatures(chords);

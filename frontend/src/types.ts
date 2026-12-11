@@ -71,4 +71,13 @@ export interface ProjectInfo {
   musical_key?: string;
   difficulty?: number; // 0 = unset, 1..5
   notes?: string;
+  voice_label?: string;
+}
+
+export interface AnnotationStroke {
+  id: string;
+  color: string;
+  width: number;
+  opacity: number;
+  points: Array<[number, number]>; // normalized 0..1000
 }

@@ -35,6 +35,7 @@ export const CameraModal: React.FC<CameraModalProps> = ({
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
   const streamRef = useRef<MediaStream | null>(null);
   const cropImgRef = useRef<HTMLImageElement | null>(null);
+  const a4FrameRef = useRef<HTMLDivElement | null>(null);
 
   const [facingMode, setFacingMode] = useState<'environment' | 'user'>('environment');
   const [a4Orientation, setA4Orientation] = useState<'portrait' | 'landscape'>('portrait');
@@ -42,10 +43,14 @@ export const CameraModal: React.FC<CameraModalProps> = ({
   const [torchOn, setTorchOn] = useState(false);
   const [torchHint, setTorchHint] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
-  const [capturedBlob, setCapturedBlob] = useState<Blob | null>(null);
+  const [croppedBlob, setCroppedBlob] = useState<Blob | null>(null);
+  const [fullBlob, setFullBlob] = useState<Blob | null>(null);
+  const [useFrameCrop, setUseFrameCrop] = useState(true);
   const [capturedUrl, setCapturedUrl] = useState<string | null>(null);
   const [saving, setSaving] = useState(false);
   const [pagesAdded, setPagesAdded] = useState(initialPagesCount);
+
+  const activeBlob = useFrameCrop && croppedBlob ? croppedBlob : fullBlob;
 
   // Optional 4-point perspective crop state
   const [cropEnabled, setCropEnabled] = useState(false);
@@ -108,7 +113,7 @@ export const CameraModal: React.FC<CameraModalProps> = ({
       }
     };
 
-    if (!capturedUrl) {
+    if (!activeBlob) {
       startCamera();
     }
 
@@ -116,13 +121,19 @@ export const CameraModal: React.FC<CameraModalProps> = ({
       active = false;
       stopStream();
     };
-  }, [facingMode, capturedUrl]);
+  }, [facingMode, activeBlob]);
 
   useEffect(() => {
+    if (!activeBlob) {
+      setCapturedUrl(null);
+      return;
+    }
+    const url = URL.createObjectURL(activeBlob);
+    setCapturedUrl(url);
     return () => {
-      if (capturedUrl) URL.revokeObjectURL(capturedUrl);
+      URL.revokeObjectURL(url);
     };
-  }, [capturedUrl]);
+  }, [activeBlob]);
 
   const toggleTorch = async () => {
     const track = streamRef.current?.getVideoTracks()[0];
@@ -144,19 +155,62 @@ export const CameraModal: React.FC<CameraModalProps> = ({
     const video = videoRef.current;
     const canvas = canvasRef.current;
     if (!video || !canvas) return;
-    canvas.width = video.videoWidth || 1920;
-    canvas.height = video.videoHeight || 1080;
+    const vw = video.videoWidth || 1920;
+    const vh = video.videoHeight || 1080;
+    canvas.width = vw;
+    canvas.height = vh;
     const ctx = canvas.getContext('2d');
     if (!ctx) return;
-    ctx.drawImage(video, 0, 0, canvas.width, canvas.height);
+    ctx.drawImage(video, 0, 0, vw, vh);
+
+    const vRect = video.getBoundingClientRect();
+    const fRect = a4FrameRef.current?.getBoundingClientRect();
+
     canvas.toBlob(
-      (blob) => {
-        if (!blob) return;
-        setCapturedBlob(blob);
-        setCapturedUrl(URL.createObjectURL(blob));
-        setCorners(DEFAULT_CORNERS);
-        setCropEnabled(false);
-        stopStream();
+      (rawFullBlob) => {
+        if (!rawFullBlob) return;
+
+        const finishCapture = (nextCropped: Blob | null) => {
+          setFullBlob(rawFullBlob);
+          setCroppedBlob(nextCropped);
+          setUseFrameCrop(true);
+          setCorners(DEFAULT_CORNERS);
+          setCropEnabled(false);
+          stopStream();
+        };
+
+        if (fRect && vRect.width > 0 && vRect.height > 0 && fRect.width > 20 && fRect.height > 20) {
+          // Exact object-fit: cover mapping from displayed video rect to native sensor pixels + 2% bleed
+          const scale = Math.max(vRect.width / vw, vRect.height / vh);
+          const offsetX = (vw * scale - vRect.width) / 2;
+          const offsetY = (vh * scale - vRect.height) / 2;
+          const rawX = (fRect.left - vRect.left + offsetX) / scale;
+          const rawY = (fRect.top - vRect.top + offsetY) / scale;
+          const rawW = fRect.width / scale;
+          const rawH = fRect.height / scale;
+
+          const sx = Math.max(0, Math.floor(rawX - rawW * 0.02));
+          const sy = Math.max(0, Math.floor(rawY - rawH * 0.02));
+          const sw = Math.min(vw - sx, Math.ceil(rawW * 1.04));
+          const sh = Math.min(vh - sy, Math.ceil(rawH * 1.04));
+
+          if (sw >= 64 && sh >= 64) {
+            const cropCanvas = document.createElement('canvas');
+            cropCanvas.width = sw;
+            cropCanvas.height = sh;
+            const cCtx = cropCanvas.getContext('2d');
+            if (cCtx) {
+              cCtx.drawImage(canvas, sx, sy, sw, sh, 0, 0, sw, sh);
+              cropCanvas.toBlob(
+                (frameBlob) => finishCapture(frameBlob),
+                'image/jpeg',
+                0.94
+              );
+              return;
+            }
+          }
+        }
+        finishCapture(null);
       },
       'image/jpeg',
       0.94
@@ -164,9 +218,9 @@ export const CameraModal: React.FC<CameraModalProps> = ({
   };
 
   const retake = () => {
-    if (capturedUrl) URL.revokeObjectURL(capturedUrl);
-    setCapturedBlob(null);
-    setCapturedUrl(null);
+    setCroppedBlob(null);
+    setFullBlob(null);
+    setUseFrameCrop(true);
     setCropEnabled(false);
     setCorners(DEFAULT_CORNERS);
   };
@@ -187,12 +241,12 @@ export const CameraModal: React.FC<CameraModalProps> = ({
   };
 
   const confirmAndAdd = async (continueShooting: boolean) => {
-    if (!capturedBlob) return;
+    if (!activeBlob) return;
     setSaving(true);
     try {
       const finalBlob = cropEnabled
-        ? await warpPerspectiveBlob(capturedBlob, corners)
-        : capturedBlob;
+        ? await warpPerspectiveBlob(activeBlob, corners)
+        : activeBlob;
 
       const ts = new Date().toISOString().replace(/[:.]/g, '-').slice(0, 19);
       const file = new File([finalBlob], `Kamera_Scan_${ts}.jpg`, {
@@ -324,7 +378,7 @@ export const CameraModal: React.FC<CameraModalProps> = ({
             <video ref={videoRef} autoPlay playsInline muted className="camera-video-lg" />
             {/* Sheet Alignment Frame with 3x3 Gridlines (no obstructive text banner) */}
             <div className="a4-guide-backdrop" aria-hidden="true">
-              <div className={`a4-frame ${a4Orientation}`}>
+              <div ref={a4FrameRef} className={`a4-frame ${a4Orientation}`}>
                 <span className="a4-corner tl" />
                 <span className="a4-corner tr" />
                 <span className="a4-corner bl" />
@@ -373,6 +427,20 @@ export const CameraModal: React.FC<CameraModalProps> = ({
         ) : (
           <div className="row between wrap gap-2" style={{ width: '100%' }}>
             <div className="row gap-1">
+              {croppedBlob && fullBlob && (
+                <button
+                  type="button"
+                  className={`btn btn-xs ${useFrameCrop ? 'btn-primary' : 'btn-secondary'}`}
+                  onClick={() => {
+                    setUseFrameCrop((v) => !v);
+                    setCorners(DEFAULT_CORNERS);
+                  }}
+                  disabled={saving}
+                  title="Zwischen automatisch zugeschnittenem A4-Rahmen und Gesamtbild wechseln"
+                >
+                  {useFrameCrop ? 'Rahmen aktiv' : 'Gesamtbild'}
+                </button>
+              )}
               <button
                 type="button"
                 className={`btn btn-xs ${cropEnabled ? 'btn-primary' : 'btn-secondary'}`}

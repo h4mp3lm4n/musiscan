@@ -24,7 +24,7 @@ const DB_NAME = 'musiscan_local_v1';
 const DB_VERSION = 1;
 const STORE_PROJECTS = 'projects';
 const STORE_BLOBS = 'blobs';
-const SEEDED_FLAG = 'musiscan_demo_seeded_v7';
+const SEEDED_FLAG = 'musiscan_demo_seeded_v8';
 
 const DEFAULT_GENRES = [
   'Klassik',
@@ -737,4 +737,55 @@ export const localStore = {
   getPageMidiUrl: (projectId: string, pageId: string) => getBlobUrl(`mid:${projectId}:${pageId}`),
   getMergedMusicXmlUrl: (projectId: string) => getBlobUrl(`merged_xml:${projectId}`),
   getMergedMidiUrl: (projectId: string) => getBlobUrl(`merged_mid:${projectId}`),
+
+  async getMergedMusicXmlText(projectId: string): Promise<string | null> {
+    const blob = await idbGet<Blob>(STORE_BLOBS, `merged_xml:${projectId}`);
+    return blob ? await blob.text() : null;
+  },
+
+  async updateProjectMusicXml(projectId: string, xmlText: string): Promise<ProjectInfo> {
+    const project = await idbGet<ProjectInfo>(STORE_PROJECTS, projectId);
+    if (!project) throw new Error('Projekt nicht gefunden.');
+
+    const mXmlKey = `merged_xml:${projectId}`;
+    const mMidKey = `merged_mid:${projectId}`;
+    invalidateBlobUrl(mXmlKey);
+    invalidateBlobUrl(mMidKey);
+
+    const xmlBlob = new Blob([xmlText], { type: 'application/vnd.recordare.musicxml+xml' });
+    await idbPut(STORE_BLOBS, xmlBlob, mXmlKey);
+
+    if (project.pages.length === 1) {
+      const pXmlKey = `xml:${projectId}:${project.pages[0].id}`;
+      invalidateBlobUrl(pXmlKey);
+      await idbPut(STORE_BLOBS, xmlBlob, pXmlKey);
+    }
+
+    const midiBlob = await musicXmlToMidiInBrowser(xmlText);
+    if (midiBlob) {
+      await idbPut(STORE_BLOBS, midiBlob, mMidKey);
+    }
+
+    const stats = analyzeMusicXmlString(xmlText);
+    project.has_merged_musicxml = true;
+    project.has_merged_midi = !!midiBlob;
+    project.total_measures = stats.measureCount;
+    project.total_notes = stats.noteCount;
+    project.updated_at = new Date().toISOString();
+    await idbPut(STORE_PROJECTS, project);
+    return project;
+  },
+
+  async importMusicXmlText(
+    xmlText: string,
+    meta: { name: string; artist?: string; genre?: string; tags?: string[] }
+  ): Promise<ProjectInfo> {
+    const proj = await this.createProject(meta.name, {
+      artist: meta.artist,
+      genre: meta.genre,
+      tags: meta.tags,
+      source_type: 'import',
+    });
+    return this.updateProjectMusicXml(proj.id, xmlText);
+  },
 };

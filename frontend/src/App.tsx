@@ -37,10 +37,12 @@ import {
   ListMusic,
   LayoutGrid,
   List,
+  Download,
 } from 'lucide-react';
 import { api, getBackendOrigin, setBackendOrigin } from './api';
 import { localStore } from './browser/localStore';
 import { forscoreStore } from './browser/forscoreStore';
+import { parseSetlistBundle, serializeSetlistBundle } from './browser/scoreTools';
 import { isTauriNative, type OmrCvProgress } from './native/tauriBridge';
 import { CameraModal } from './components/CameraModal';
 import { ProjectMetadataEditor } from './components/ProjectMetadataEditor';
@@ -131,10 +133,194 @@ export const App: React.FC = () => {
   const [errorBanner, setErrorBanner] = useState<string | null>(null);
   const [isDragging, setIsDragging] = useState(false);
   const [installPrompt, setInstallPrompt] = useState<BeforeInstallPromptEvent | null>(null);
+  const [exitHintVisible, setExitHintVisible] = useState(false);
 
   const newScanFileInputRef = useRef<HTMLInputElement | null>(null);
   const appendFileInputRef = useRef<HTMLInputElement | null>(null);
   const importInputRef = useRef<HTMLInputElement | null>(null);
+  const bundleImportInputRef = useRef<HTMLInputElement | null>(null);
+  const exitArmedUntilRef = useRef<number>(0);
+  const exitHintTimerRef = useRef<number | null>(null);
+  const browserExitingRef = useRef<boolean>(false);
+  const backStateRef = useRef({
+    activeTab,
+    cameraMode,
+    lightboxPageIdx,
+    deleteConfirmProject,
+    isDeletingProject,
+    setlistModalProjectId,
+    showProjectPicker,
+    showServerSettings,
+  });
+
+  useEffect(() => {
+    backStateRef.current = {
+      activeTab,
+      cameraMode,
+      lightboxPageIdx,
+      deleteConfirmProject,
+      isDeletingProject,
+      setlistModalProjectId,
+      showProjectPicker,
+      showServerSettings,
+    };
+  }, [
+    activeTab,
+    cameraMode,
+    lightboxPageIdx,
+    deleteConfirmProject,
+    isDeletingProject,
+    setlistModalProjectId,
+    showProjectPicker,
+    showServerSettings,
+  ]);
+
+  const clearExitHint = useCallback(() => {
+    exitArmedUntilRef.current = 0;
+    setExitHintVisible(false);
+    if (exitHintTimerRef.current !== null) {
+      window.clearTimeout(exitHintTimerRef.current);
+      exitHintTimerRef.current = null;
+    }
+  }, []);
+
+  useEffect(() => {
+    if (activeTab !== 'library') {
+      clearExitHint();
+    }
+  }, [activeTab, clearExitHint]);
+
+  useEffect(() => {
+    return () => {
+      if (exitHintTimerRef.current !== null) {
+        window.clearTimeout(exitHintTimerRef.current);
+        exitHintTimerRef.current = null;
+      }
+    };
+  }, []);
+
+  const handleBackAction = useCallback(
+    (source: 'tauri' | 'browser'): 'handled' | 'exit' => {
+      const s = backStateRef.current;
+      if (s.cameraMode !== null) {
+        setCameraMode(null);
+        clearExitHint();
+        return 'handled';
+      }
+      if (s.lightboxPageIdx !== null) {
+        setLightboxPageIdx(null);
+        clearExitHint();
+        return 'handled';
+      }
+      if (s.deleteConfirmProject !== null) {
+        if (!s.isDeletingProject) {
+          setDeleteConfirmProject(null);
+          clearExitHint();
+        }
+        return 'handled';
+      }
+      if (s.setlistModalProjectId !== null) {
+        setSetlistModalProjectId(null);
+        clearExitHint();
+        return 'handled';
+      }
+      if (s.showProjectPicker) {
+        setShowProjectPicker(false);
+        clearExitHint();
+        return 'handled';
+      }
+      if (s.showServerSettings) {
+        setShowServerSettings(false);
+        clearExitHint();
+        return 'handled';
+      }
+      if (typeof document !== 'undefined' && document.fullscreenElement) {
+        void document.exitFullscreen().catch(() => {});
+        clearExitHint();
+        return 'handled';
+      }
+
+      if (s.activeTab !== 'library') {
+        setActiveTab('library');
+        clearExitHint();
+        return 'handled';
+      }
+
+      const now = Date.now();
+      if (now < exitArmedUntilRef.current) {
+        clearExitHint();
+        if (source === 'tauri') {
+          void import('@tauri-apps/api/app')
+            .then(({ exit }) => exit(0))
+            .catch(() => {});
+        }
+        return 'exit';
+      }
+
+      exitArmedUntilRef.current = now + 2200;
+      setExitHintVisible(true);
+      if (exitHintTimerRef.current !== null) {
+        window.clearTimeout(exitHintTimerRef.current);
+      }
+      exitHintTimerRef.current = window.setTimeout(() => {
+        exitArmedUntilRef.current = 0;
+        setExitHintVisible(false);
+        exitHintTimerRef.current = null;
+      }, 2200);
+      return 'handled';
+    },
+    [clearExitHint]
+  );
+
+  useEffect(() => {
+    if (!isTauriNative()) return;
+    let disposed = false;
+    let unregister: (() => Promise<void>) | null = null;
+
+    void import('@tauri-apps/api/app')
+      .then(({ onBackButtonPress }) =>
+        onBackButtonPress(() => {
+          handleBackAction('tauri');
+        })
+      )
+      .then((listener) => {
+        if (disposed) {
+          void listener.unregister();
+        } else {
+          unregister = () => listener.unregister();
+        }
+      })
+      .catch(() => {});
+
+    return () => {
+      disposed = true;
+      if (unregister) {
+        void unregister();
+      }
+    };
+  }, [handleBackAction]);
+
+  useEffect(() => {
+    if (isTauriNative() || typeof window === 'undefined') return;
+    const state = window.history.state as { musiscanBackGuard?: boolean } | null;
+    if (!state?.musiscanBackGuard) {
+      window.history.pushState({ musiscanBackGuard: true }, '');
+    }
+
+    const onPopState = () => {
+      if (browserExitingRef.current) return;
+      const res = handleBackAction('browser');
+      if (res === 'exit') {
+        browserExitingRef.current = true;
+        window.history.back();
+      } else {
+        window.history.pushState({ musiscanBackGuard: true }, '');
+      }
+    };
+
+    window.addEventListener('popstate', onPopState);
+    return () => window.removeEventListener('popstate', onPopState);
+  }, [handleBackAction]);
 
   useEffect(() => {
     if (typeof navigator !== 'undefined' && /Android/i.test(navigator.userAgent)) {
@@ -322,6 +508,110 @@ export const App: React.FC = () => {
     if (!target) return;
     setActiveSetlistId(sl.id);
     openProjectIn(target, 'practice');
+  };
+
+  const handleSaveCorrectedMusicXml = async (xmlText: string) => {
+    if (!activeProject || backendConnected) return;
+    const updated = await localStore.updateProjectMusicXml(activeProject.id, xmlText);
+    syncProject(updated);
+  };
+
+  const handleExportSetlistBundle = async (sl: SetlistInfo) => {
+    const slProjs = sl.project_ids
+      .map((id) => projects.find((p) => p.id === id))
+      .filter((p): p is ProjectInfo => !!p);
+    if (slProjs.length === 0) return;
+    setErrorBanner(null);
+    try {
+      const items = await Promise.all(
+        slProjs.map(async (p) => {
+          const musicxml = backendConnected
+            ? p.has_merged_musicxml
+              ? await api.fetchText(api.mergedMusicXmlUrl(p.id)).catch(() => null)
+              : null
+            : await localStore.getMergedMusicXmlText(p.id);
+          return {
+            name: p.name,
+            artist: p.artist,
+            genre: p.genre,
+            tags: p.tags,
+            musical_key: p.musical_key,
+            difficulty: p.difficulty,
+            notes: p.notes,
+            voice_label: p.voice_label,
+            annotations: forscoreStore.getAnnotations(p.id),
+            musicxml,
+          };
+        })
+      );
+      const json = serializeSetlistBundle({
+        format: 'musiscan-bundle',
+        version: 1,
+        exported_at: new Date().toISOString(),
+        setlist_name: sl.name,
+        items,
+      });
+      const blob = new Blob([json], { type: 'application/json' });
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement('a');
+      a.href = url;
+      a.download = `${sl.name.replace(/[^\w\däöüÄÖÜß-]+/g, '_')}.musiscan.json`;
+      document.body.appendChild(a);
+      a.click();
+      a.remove();
+      window.setTimeout(() => URL.revokeObjectURL(url), 1000);
+    } catch (err) {
+      setErrorBanner(err instanceof Error ? err.message : 'Konzertmappe konnte nicht exportiert werden.');
+    }
+  };
+
+  const handleImportSetlistBundle = async (file: File) => {
+    setErrorBanner(null);
+    setBusyMessage('Importiere Konzertmappe…');
+    try {
+      const text = await file.text();
+      const bundle = parseSetlistBundle(text);
+      const importedIds: string[] = [];
+      for (const item of bundle.items) {
+        const existing = projects.find(
+          (p) =>
+            p.name.toLowerCase() === item.name.toLowerCase() &&
+            p.artist.toLowerCase() === (item.artist || '').toLowerCase() &&
+            (p.voice_label || '').toLowerCase() === (item.voice_label || '').toLowerCase()
+        );
+        let targetId: string | null = existing?.id ?? null;
+        if (!targetId && item.musicxml) {
+          const created = await localStore.importMusicXmlText(item.musicxml, {
+            name: item.name,
+            artist: item.artist,
+            genre: item.genre,
+            tags: item.tags,
+          });
+          targetId = created.id;
+        }
+        if (targetId) {
+          forscoreStore.saveProjectMeta(targetId, {
+            musical_key: item.musical_key,
+            difficulty: item.difficulty,
+            notes: item.notes,
+            voice_label: item.voice_label,
+          });
+          if (Array.isArray(item.annotations) && item.annotations.length > 0) {
+            forscoreStore.saveAnnotations(targetId, item.annotations);
+          }
+          importedIds.push(targetId);
+        }
+      }
+      setSetlists(forscoreStore.upsertSetlist(bundle.setlist_name, importedIds));
+      const all = await localStore.listProjects();
+      setProjects(forscoreStore.enrichProjects(all));
+      setGroupBy('setlist');
+      void refreshTaxonomy(backendConnected);
+    } catch (err) {
+      setErrorBanner(err instanceof Error ? err.message : 'Konzertmappe konnte nicht importiert werden.');
+    } finally {
+      setBusyMessage(null);
+    }
   };
 
   const handleInstallPwa = async () => {
@@ -1069,17 +1359,38 @@ export const App: React.FC = () => {
                       Wie in forScore: Stücke zu Programmen bündeln und nahtlos nacheinander üben.
                     </p>
                   </div>
-                  <form onSubmit={handleCreateSetlist} className="new-project-form">
+                  <div className="row gap-2 wrap">
+                    <form onSubmit={handleCreateSetlist} className="new-project-form">
+                      <input
+                        type="text"
+                        placeholder="Neue Setlist (z. B. Konzert)…"
+                        value={newSetlistName}
+                        onChange={(e) => setNewSetlistName(e.target.value)}
+                      />
+                      <button type="submit" className="btn btn-primary btn-sm">
+                        <Plus size={14} /> Anlegen
+                      </button>
+                    </form>
                     <input
-                      type="text"
-                      placeholder="Neue Setlist (z. B. Konzert)…"
-                      value={newSetlistName}
-                      onChange={(e) => setNewSetlistName(e.target.value)}
+                      ref={bundleImportInputRef}
+                      type="file"
+                      accept=".json,.musiscan.json"
+                      style={{ display: 'none' }}
+                      onChange={(e) => {
+                        const f = e.target.files?.[0];
+                        e.target.value = '';
+                        if (f) void handleImportSetlistBundle(f);
+                      }}
                     />
-                    <button type="submit" className="btn btn-primary btn-sm">
-                      <Plus size={14} /> Anlegen
+                    <button
+                      type="button"
+                      className="btn btn-secondary btn-sm"
+                      onClick={() => bundleImportInputRef.current?.click()}
+                      title="Geteilte Konzertmappe (.musiscan.json) importieren"
+                    >
+                      <Upload size={14} /> Mappe importieren
                     </button>
-                  </form>
+                  </div>
                 </div>
 
                 <div className="setlist-stack">
@@ -1096,6 +1407,14 @@ export const App: React.FC = () => {
                             <span className="badge badge-pending">{slProjs.length} Stücke</span>
                           </div>
                           <div className="row gap-1">
+                            <button
+                              className="btn btn-secondary btn-xs"
+                              disabled={slProjs.length === 0}
+                              onClick={() => void handleExportSetlistBundle(sl)}
+                              title="Komplette Konzertmappe als .musiscan.json teilen/sichern"
+                            >
+                              <Download size={13} /> Exportieren
+                            </button>
                             <button
                               className="btn btn-primary btn-xs"
                               disabled={slProjs.length === 0}
@@ -1252,6 +1571,9 @@ export const App: React.FC = () => {
                             >
                               <div className="row gap-1" style={{ minWidth: 0 }}>
                                 <strong className="truncate">{proj.name}</strong>
+                                {proj.voice_label && (
+                                  <span className="mini-voice">{proj.voice_label}</span>
+                                )}
                                 {proj.musical_key && (
                                   <span className="mini-key">{proj.musical_key}</span>
                                 )}
@@ -1840,11 +2162,12 @@ export const App: React.FC = () => {
                 project={activeProject}
                 taxonomy={taxonomy}
                 onSave={async (patch) => {
-                  const { musical_key, difficulty, notes, ...basePatch } = patch;
+                  const { musical_key, difficulty, notes, voice_label, ...basePatch } = patch;
                   forscoreStore.saveProjectMeta(activeProject.id, {
                     musical_key,
                     difficulty,
                     notes,
+                    voice_label,
                   });
                   const updated = backendConnected
                     ? await api.updateProject(activeProject.id, basePatch)
@@ -1863,6 +2186,7 @@ export const App: React.FC = () => {
         <main className="practice-shell">
           {activeProject && (activeUrls.mergedXml || originalPages.length > 0) ? (
             <ScorePreview
+              projectId={activeProject.id}
               title={
                 activeProject.artist
                   ? `${activeProject.name} – ${activeProject.artist}`
@@ -1875,6 +2199,7 @@ export const App: React.FC = () => {
               canSwitchProject={projects.length > 1}
               onOpenProjectPicker={() => setShowProjectPicker(true)}
               onOpenDetails={() => setActiveTab('detail')}
+              onSaveMusicXml={!backendConnected ? handleSaveCorrectedMusicXml : undefined}
               setlistNav={
                 activeSetlist && activeSetlistIndex >= 0
                   ? {
@@ -2149,6 +2474,12 @@ export const App: React.FC = () => {
           }
           onClose={() => setCameraMode(null)}
         />
+      )}
+
+      {exitHintVisible && (
+        <div className="exit-toast" role="status" aria-live="polite">
+          Erneut Zurück drücken, um MusiScan zu schließen
+        </div>
       )}
     </div>
   );

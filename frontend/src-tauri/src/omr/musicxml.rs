@@ -2,8 +2,8 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 
 use super::tempo::DetectedTempo;
 use super::vocab::{
-    gcd, group_into_chords_raw, is_lower_position, lcm, remove_duplicated_symbols, EncodedSymbol,
-    Rational, EMPTY, NONOTE,
+    gcd, group_into_chords_raw, is_lower_position, lcm, remove_duplicated_symbols_with_mode,
+    EncodedSymbol, Rational, EMPTY, NONOTE,
 };
 
 #[derive(Debug, Clone)]
@@ -1767,12 +1767,55 @@ fn add_or_merge_barline(
 /// Sanitizes common handwriting-specific decoder artifacts before MusicXML assembly:
 /// - Snaps impossible ink-speck micro-durations (`note_64`, `note_128`, `rest_64`, `rest_128`)
 ///   cleanly into `note_16` / `rest_16` so playback stays smooth and readable.
+/// - Promotes musically impossible quarter/half/whole grace notes (`note_4G`, `note_2G`, `note_1G`)
+///   and dense consecutive grace-note runs (>= 2 in a row) back to normal notes (handwritten small
+///   noteheads are frequently misclassified as zero-duration grace notes!).
 /// - Normalizes hand-drawn `4/4` time signatures misread as `timeSignature/2` (`2/2`)
 ///   when the piece is written in quarter/eighth notes rather than alla-breve half/whole notes.
 pub fn sanitize_handwriting_symbols(symbols: &mut [EncodedSymbol]) {
     let mut quarter_or_shorter = 0usize;
     let mut half_or_longer = 0usize;
-    for s in symbols.iter_mut() {
+
+    // 1. Detect runs of >= 2 consecutive grace notes (not counting `chord` separators)
+    let mut grace_indices: Vec<usize> = Vec::new();
+    for (i, s) in symbols.iter().enumerate() {
+        if s.rhythm.starts_with("note_") && s.rhythm.contains('G') {
+            grace_indices.push(i);
+        }
+    }
+    let mut promote_grace = vec![false; symbols.len()];
+    let mut run_start = 0usize;
+    while run_start < grace_indices.len() {
+        let mut run_end = run_start;
+        while run_end + 1 < grace_indices.len() {
+            let a = grace_indices[run_end];
+            let b = grace_indices[run_end + 1];
+            let only_chords_between = ((a + 1)..b).all(|k| symbols[k].rhythm == "chord");
+            if only_chords_between {
+                run_end += 1;
+            } else {
+                break;
+            }
+        }
+        // Promote runs of >= 2 consecutive grace notes (e.g. misread beamed 8ths/16ths)
+        if run_end > run_start {
+            for &idx in &grace_indices[run_start..=run_end] {
+                promote_grace[idx] = true;
+            }
+        }
+        run_start = run_end + 1;
+    }
+
+    for (i, s) in symbols.iter_mut().enumerate() {
+        // Impossible quarter/half/whole grace notes or consecutive grace runs -> normal notes
+        if s.rhythm.starts_with("note_") && s.rhythm.contains('G') {
+            let is_long_grace = s.rhythm.starts_with("note_4G")
+                || s.rhythm.starts_with("note_2G")
+                || s.rhythm.starts_with("note_1G");
+            if is_long_grace || promote_grace[i] {
+                s.rhythm = s.rhythm.replace('G', "");
+            }
+        }
         if s.rhythm.starts_with("note_64") || s.rhythm.starts_with("note_128") {
             s.rhythm = "note_16".into();
         } else if s.rhythm.starts_with("rest_64") || s.rhythm.starts_with("rest_128") {
@@ -1792,6 +1835,188 @@ pub fn sanitize_handwriting_symbols(symbols: &mut [EncodedSymbol]) {
             if s.rhythm == "timeSignature/2" {
                 s.rhythm = "timeSignature/4".into();
             }
+        }
+    }
+}
+
+/// Page-wide handwriting musical consensus (runs BEFORE `remove_duplicated_symbols` so all
+/// system-start clefs & key signatures are still present):
+/// 1. Suppresses spurious mid-system clef flips (e.g. a 1-measure bass clef hallucinated in the
+///    middle of a soprano vocal line) and aligns outlier system-start clefs on single-staff parts.
+/// 2. Enforces section-aware key-signature consensus across systems (fixes e.g. system 4 of
+///    Salam al Bey hallucinating 1 sharp while systems 1-3 agree on 2 flats, while preserving
+///    genuine movement modulations after repeat/double barline + time-signature change!).
+fn normalize_handwriting_page_symbols(symbols: &mut Vec<EncodedSymbol>, has_two_staves: bool) {
+    // Split into system index ranges delimited by `newline`
+    let mut sys_ranges: Vec<(usize, usize)> = Vec::new();
+    let mut start = 0usize;
+    for (i, s) in symbols.iter().enumerate() {
+        if s.rhythm == "newline" {
+            if i > start {
+                sys_ranges.push((start, i));
+            }
+            start = i + 1;
+        }
+    }
+    if start < symbols.len() {
+        sys_ranges.push((start, symbols.len()));
+    }
+    if sys_ranges.is_empty() {
+        return;
+    }
+
+    // 1. Single-staff clef consensus & spurious mid-system clef removal
+    if !has_two_staves {
+        let mut clef_votes: HashMap<String, usize> = HashMap::new();
+        for (si, &(s0, s1)) in sys_ranges.iter().enumerate() {
+            for idx in s0..s1 {
+                let sym = &symbols[idx];
+                if sym.is_note_or_rest() {
+                    break;
+                }
+                if sym.rhythm.starts_with("clef_") && !sym.rhythm.starts_with("clef_C") {
+                    // System 0 gets weight 2 because historical manuscripts often only draw the clef on line 1
+                    let w = if si == 0 { 2 } else { 1 };
+                    *clef_votes.entry(sym.rhythm.clone()).or_insert(0) += w;
+                    break;
+                }
+            }
+        }
+        if let Some((dom_clef, _)) = clef_votes.into_iter().max_by_key(|(_, c)| *c) {
+            let mut drop_mask = vec![false; symbols.len()];
+            for &(s0, s1) in &sys_ranges {
+                let mut seen_note = false;
+                for idx in s0..s1 {
+                    let sym = &mut symbols[idx];
+                    if sym.is_note_or_rest() {
+                        seen_note = true;
+                        continue;
+                    }
+                    if sym.rhythm.starts_with("clef_") {
+                        if seen_note && sym.rhythm != dom_clef {
+                            // Spurious mid-system clef flip on a single-staff handwritten voice -> drop!
+                            drop_mask[idx] = true;
+                        } else if !seen_note && sym.rhythm.starts_with("clef_C") {
+                            sym.rhythm = dom_clef.clone();
+                        }
+                    }
+                }
+            }
+            if drop_mask.iter().any(|&d| d) {
+                let mut kept = Vec::with_capacity(symbols.len());
+                for (i, s) in symbols.drain(..).enumerate() {
+                    if !drop_mask[i] {
+                        kept.push(s);
+                    }
+                }
+                *symbols = kept;
+                // Recompute sys_ranges after draining
+                sys_ranges.clear();
+                let mut st = 0usize;
+                for (i, s) in symbols.iter().enumerate() {
+                    if s.rhythm == "newline" {
+                        if i > st {
+                            sys_ranges.push((st, i));
+                        }
+                        st = i + 1;
+                    }
+                }
+                if st < symbols.len() {
+                    sys_ranges.push((st, symbols.len()));
+                }
+            }
+        }
+    }
+
+    // 2. Conservative outlier-only key-signature consensus across systems:
+    //    Fixes isolated 1-system misreads (e.g. Salam al Bey sys 4 reading +1 instead of -2,
+    //    Styrienne sys 1 reading +1 while sys 2 & 3 read +2, or Liceu alternating 1/0/1/0)
+    //    WITHOUT ever overwriting genuine 2+ consecutive-system modulations (e.g. Quadrille
+    //    changing from D major (+2) on systems 1-3 to G major (+1) on systems 4-5)!
+    if sys_ranges.len() >= 3 {
+        let n_sys = sys_ranges.len();
+        let mut sys_keys: Vec<(Option<usize>, i32, bool)> = Vec::with_capacity(n_sys);
+        for &(s0, s1) in &sys_ranges {
+            let mut found: Option<(usize, i32)> = None;
+            let mut has_ts = false;
+            for idx in s0..s1 {
+                let sym = &symbols[idx];
+                if sym.is_note_or_rest() {
+                    break;
+                }
+                if sym.rhythm.starts_with("timeSignature/") {
+                    has_ts = true;
+                }
+                if found.is_none() {
+                    if let Some(fstr) = sym.rhythm.strip_prefix("keySignature_") {
+                        if let Ok(f) = fstr.parse::<i32>() {
+                            found = Some((idx, f));
+                        }
+                    }
+                }
+            }
+            let (kidx, kval) = match found {
+                Some((i, f)) => (Some(i), f),
+                None => (None, 0),
+            };
+            sys_keys.push((kidx, kval, has_ts));
+        }
+
+        // First: fix isolated interior 1-system glitches where prev == next != cur (no new time sig)
+        for i in 1..(n_sys - 1) {
+            if let (Some(idx), cur_k, false) = sys_keys[i] {
+                let prev_k = sys_keys[i - 1].1;
+                let next_k = sys_keys[i + 1].1;
+                if prev_k == next_k && cur_k != prev_k {
+                    symbols[idx].rhythm = format!("keySignature_{prev_k}");
+                    sys_keys[i].1 = prev_k;
+                }
+            }
+        }
+        // Second: fix System 0 if Systems 1 & 2 agree on a key (and System 1 has no new time sig)
+        if let (Some(idx0), k0, _) = sys_keys[0] {
+            if sys_keys[1].1 == sys_keys[2].1 && !sys_keys[1].2 && k0 != sys_keys[1].1 {
+                let target = sys_keys[1].1;
+                symbols[idx0].rhythm = format!("keySignature_{target}");
+                sys_keys[0].1 = target;
+            }
+        }
+        // Third: fix last system if the two preceding systems agree and last has no new time sig
+        let last = n_sys - 1;
+        if let (Some(idx_l), kl, false) = sys_keys[last] {
+            if sys_keys[last - 1].1 == sys_keys[last - 2].1 && kl != sys_keys[last - 1].1 {
+                let target = sys_keys[last - 1].1;
+                symbols[idx_l].rhythm = format!("keySignature_{target}");
+                sys_keys[last].1 = target;
+            }
+        }
+
+        // Also drop stray mid-system key-signature hallucinations (occurring after notes started,
+        // without an immediately preceding double/repeat barline).
+        let mut drop_mid_key = vec![false; symbols.len()];
+        for &(s0, s1) in &sys_ranges {
+            let mut seen_note = false;
+            for idx in s0..s1 {
+                if symbols[idx].is_note_or_rest() {
+                    seen_note = true;
+                } else if seen_note && symbols[idx].rhythm.starts_with("keySignature_") {
+                    let after_double = idx > s0
+                        && (symbols[idx - 1].rhythm == "doubleBarline"
+                            || symbols[idx - 1].rhythm == "repeatEnd");
+                    if !after_double {
+                        drop_mid_key[idx] = true;
+                    }
+                }
+            }
+        }
+        if drop_mid_key.iter().any(|&d| d) {
+            let mut kept = Vec::with_capacity(symbols.len());
+            for (i, s) in symbols.drain(..).enumerate() {
+                if !drop_mid_key[i] {
+                    kept.push(s);
+                }
+            }
+            *symbols = kept;
         }
     }
 }
@@ -1833,7 +2058,19 @@ pub fn generate_musicxml_with_context(
     detected_tempo: Option<&DetectedTempo>,
     system_bar_counts: &[usize],
 ) -> String {
-    let built = build_part_measures(raw_symbols, system_bar_counts, None, None);
+    generate_musicxml_with_mode(raw_symbols, title, detected_tempo, system_bar_counts, false)
+}
+
+/// Mode-aware MusicXML 4.0 generator (when `handwriting == true`, enables page-wide clef/key
+/// consensus, spurious grace-note cleanup, and handwriting meter normalization).
+pub fn generate_musicxml_with_mode(
+    raw_symbols: &[EncodedSymbol],
+    title: &str,
+    detected_tempo: Option<&DetectedTempo>,
+    system_bar_counts: &[usize],
+    handwriting: bool,
+) -> String {
+    let built = build_part_measures(raw_symbols, system_bar_counts, None, None, handwriting);
     let (part_name, inst_sound, midi_prog) = if built.has_two_staves {
         ("Piano", "keyboard.piano", 1)
     } else {
@@ -1874,8 +2111,17 @@ pub fn generate_multipart_musicxml(
     title: &str,
     detected_tempo: Option<&DetectedTempo>,
 ) -> String {
+    generate_multipart_musicxml_with_mode(parts, title, detected_tempo, false)
+}
+
+pub fn generate_multipart_musicxml_with_mode(
+    parts: &[MultiPartInput],
+    title: &str,
+    detected_tempo: Option<&DetectedTempo>,
+    handwriting: bool,
+) -> String {
     if parts.is_empty() {
-        return generate_musicxml_with_context(&[], title, detected_tempo, &[]);
+        return generate_musicxml_with_mode(&[], title, detected_tempo, &[], handwriting);
     }
     let num_parts = parts.len();
     let num_systems = parts.iter().map(|p| p.systems.len()).max().unwrap_or(0);
@@ -1914,6 +2160,7 @@ pub fn generate_multipart_musicxml(
         &part_streams[anchor_idx].1,
         None,
         Some(parts[anchor_idx].is_grandstaff),
+        handwriting,
     );
     let shared_meter = (anchor_probe.beats, anchor_probe.beat_type);
     let shared_key = anchor_probe.key_fifths;
@@ -1927,6 +2174,7 @@ pub fn generate_multipart_musicxml(
             vbars,
             Some(shared_meter),
             Some(p.is_grandstaff),
+            handwriting,
         );
         // Propagate key signature from anchor if a part's key was missed (e.g. lyrics/clefs)
         if bp.key_fifths.is_none() {
@@ -2126,13 +2374,17 @@ fn build_part_measures(
     system_bar_counts: &[usize],
     forced_meter: Option<(i64, u32)>,
     force_two_staves: Option<bool>,
+    handwriting: bool,
 ) -> BuiltPart {
     let mut normalized_raw = raw_symbols.to_vec();
     let has_two_staves = force_two_staves
         .unwrap_or_else(|| normalized_raw.iter().any(|s| is_lower_position(&s.position)));
     // Must run BEFORE remove_duplicated_symbols, which strips repeated clefs on systems 2..N!
     normalize_grandstaff_clefs(&mut normalized_raw, has_two_staves);
-    let cleaned = remove_duplicated_symbols(&normalized_raw, true);
+    if handwriting {
+        normalize_handwriting_page_symbols(&mut normalized_raw, has_two_staves);
+    }
+    let cleaned = remove_duplicated_symbols_with_mode(&normalized_raw, true, has_two_staves);
 
     let raw_groups = group_into_chords_raw(&cleaned);
     let sorted_groups: Vec<SymbolChord> = raw_groups
@@ -2401,7 +2653,7 @@ fn build_part_measures(
             }
         } else if let Some(denom_str) = rhythm.strip_prefix("timeSignature/") {
             if let Ok(denom) = denom_str.parse::<u32>() {
-                let (beats, use_denom) = if let Some((fb, fbt)) = forced_meter {
+                let (mut beats, mut use_denom) = if let Some((fb, fbt)) = forced_meter {
                     if time_sig_idx == 0 {
                         (fb, fbt)
                     } else {
@@ -2418,6 +2670,16 @@ fn build_part_measures(
                         .unwrap_or(Rational::ONE);
                     (round_beats(nominator, denom as i64), denom)
                 };
+                if handwriting {
+                    // Normalize uncommon handwritten /8 misreads (4/8 -> 2/4, 8/8 -> 4/4)
+                    if use_denom == 8 && beats == 4 {
+                        beats = 2;
+                        use_denom = 4;
+                    } else if use_denom == 8 && beats == 8 {
+                        beats = 4;
+                        use_denom = 4;
+                    }
+                }
                 time_sig_idx += 1;
                 active_beats = beats;
                 active_beat_type = use_denom;
@@ -2439,6 +2701,12 @@ fn build_part_measures(
                 last_attr_idx = Some(idx);
             }
         } else if rhythm.starts_with("voltaStart") {
+            if handwriting && !has_any_repeat_end {
+                // In handwriting, cursive words/slurs above the staff often trigger phantom volta
+                // brackets even when there are zero repeat signs on the entire page -> ignore!
+                last_attr_idx = prev_attr;
+                continue;
+            }
             let cur_m_num = (measures.len() + 1) as isize;
             if cur_m_num == last_volta_measure + 1 {
                 volta_number += 1;

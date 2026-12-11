@@ -56,6 +56,30 @@ impl HomrTransformer {
         canvas: &GrayImage,
         is_grandstaff: bool,
     ) -> Result<Vec<EncodedSymbol>, String> {
+        let (syms, _conf) =
+            self.predict_system_with_confidence(canvas, is_grandstaff, None, false)?;
+        Ok(syms)
+    }
+
+    /// Confidence-aware & clef-guided variant of `predict_system`:
+    /// - Returns `(decoded_symbols, mean_token_confidence)` in `0.0..=1.0` directly from the
+    ///   decoder logits (zero extra ONNX runs!).
+    /// - When `clef_hint` is `Some(target_clef)` on a single-staff system (e.g. `"clef_G2"` for
+    ///   a clefless continuation line or right half of a split wide system), guides step 0 to
+    ///   `target_clef` (unconditionally when `force_clef == true`, or when `r_prob < 0.92` otherwise)
+    ///   so the autoregressive KV-cache decodes all subsequent pitches in the true clef!
+    pub fn predict_system_with_confidence(
+        &mut self,
+        canvas: &GrayImage,
+        is_grandstaff: bool,
+        clef_hint: Option<&str>,
+        force_clef: bool,
+    ) -> Result<(Vec<EncodedSymbol>, f32), String> {
+        let hint_r_id: Option<usize> = if !is_grandstaff {
+            clef_hint.and_then(|c| self.vocab.rhythm.iter().position(|r| r == c))
+        } else {
+            None
+        };
         let h = TR_OMR_HEIGHT as usize;
         let w = TR_OMR_WIDTH as usize;
 
@@ -116,6 +140,8 @@ impl HomrTransformer {
 
         let mut decoded: Vec<EncodedSymbol> = Vec::new();
         let mut token_sigs: Vec<(usize, usize, usize)> = Vec::new();
+        let mut prob_sum: f64 = 0.0;
+        let mut prob_cnt: usize = 0;
 
         for step in 0..MAX_SEQ_LEN {
             let mut feed: Vec<(Cow<'static, str>, SessionInputValue<'_>)> =
@@ -167,11 +193,26 @@ impl HomrTransformer {
                 .run(SessionInputs::from(feed))
                 .map_err(|e| format!("Decoder Schritt {step} fehlgeschlagen: {e}"))?;
 
-            let r_id = argmax_last_dim(&outputs, "out_rhythms")?;
+            let (mut r_id, r_prob) = argmax_and_prob_last_dim(&outputs, "out_rhythms")?;
+            if step == 0 {
+                if let Some(target_r) = hint_r_id {
+                    let pred_is_clef = self
+                        .vocab
+                        .rhythm
+                        .get(r_id)
+                        .map(|s| s.starts_with("clef_"))
+                        .unwrap_or(false);
+                    // Guide step 0 to the page's established clef unconditionally on clefless
+                    // continuation lines (`force_clef`), or when prediction is uncertain!
+                    if r_id != target_r && (force_clef || !pred_is_clef || r_prob < 0.92) {
+                        r_id = target_r;
+                    }
+                }
+            }
             if r_id as i64 == EOS_TOKEN {
                 break;
             }
-            let p_id = argmax_last_dim(&outputs, "out_pitchs")?;
+            let (p_id, p_prob) = argmax_and_prob_last_dim(&outputs, "out_pitchs")?;
             let l_id = argmax_last_dim(&outputs, "out_lifts")?;
             let pos_id = argmax_last_dim(&outputs, "out_positions")?;
             let a_id = argmax_last_dim(&outputs, "out_articulations")?;
@@ -196,6 +237,13 @@ impl HomrTransformer {
 
             let sym = self.vocab.decode(r_id, p_id, l_id, pos_id, a_id, s_id);
             if sym.rhythm != "PAD" && sym.rhythm != "BOS" && sym.rhythm != "EOS" {
+                let step_prob = if sym.rhythm.starts_with("note") {
+                    (r_prob as f64) * 0.55 + (p_prob as f64) * 0.45
+                } else {
+                    r_prob as f64
+                };
+                prob_sum += step_prob;
+                prob_cnt += 1;
                 decoded.push(sym);
                 token_sigs.push((r_id, p_id, pos_id));
 
@@ -214,8 +262,43 @@ impl HomrTransformer {
             decoded.retain(|s| !is_lower_position(&s.position));
         }
 
-        Ok(decoded)
+        let mean_conf = if prob_cnt > 0 {
+            (prob_sum / prob_cnt as f64) as f32
+        } else {
+            0.0
+        };
+        Ok((decoded, mean_conf))
     }
+}
+
+fn argmax_and_prob_last_dim(
+    outputs: &ort::session::SessionOutputs<'_>,
+    name: &str,
+) -> Result<(usize, f32), String> {
+    let val = outputs
+        .get(name)
+        .ok_or_else(|| format!("Decoder Output '{name}' fehlt"))?;
+    let arr = val
+        .try_extract_array::<f32>()
+        .map_err(|e| format!("Output '{name}' Extraktion fehlgeschlagen: {e}"))?;
+    let mut best_idx = 0usize;
+    let mut best_val = f32::NEG_INFINITY;
+    for (idx, &v) in arr.iter().enumerate() {
+        if v > best_val {
+            best_val = v;
+            best_idx = idx;
+        }
+    }
+    let mut exp_sum = 0.0f64;
+    for &v in arr.iter() {
+        exp_sum += ((v - best_val) as f64).exp();
+    }
+    let prob = if exp_sum > 0.0 {
+        (1.0 / exp_sum) as f32
+    } else {
+        0.0
+    };
+    Ok((best_idx, prob))
 }
 
 fn argmax_last_dim(outputs: &ort::session::SessionOutputs<'_>, name: &str) -> Result<usize, String> {

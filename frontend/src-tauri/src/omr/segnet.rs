@@ -19,6 +19,10 @@ pub struct DetectedSystem {
     pub visual_bar_count: usize, // tilt-tolerant visual barlines detected across this system
     pub system_group: usize, // 0-based page system (row) index; simultaneous parts share system_group
     pub part_slot: usize,    // 0-based vertical part index within the system (e.g. 0=Vocal, 1=Piano)
+    pub chunk_idx: usize,    // 0-based horizontal split chunk within a wide handwritten system
+    pub total_chunks: usize, // total horizontal chunks for this system (1 = unsplit)
+    pub has_prepended_header: bool, // true when a clef/key strip was prepended onto this crop
+    pub has_left_clef: bool, // true when Segnet detected a visual clef at the left edge of this staff
 }
 
 pub struct ExtractedPageSystems {
@@ -908,6 +912,70 @@ pub fn extract_systems_from_segnet_with_mode(
         bridge_counts[k] = interior_barline_bridge_count(k, k + 1);
     }
 
+    // Handwriting guard: on a uniform single-staff instrumental/vocal manuscript (e.g. 6-12 evenly
+    // spaced staves with NO interior grand-staff barline bridges), a dark left page border or
+    // curved left margin can falsely trigger `left_links` on 1-2 pairs and invent phantom Grand Staves.
+    if handwriting && n_bands >= 4 {
+        let bridged_pairs = bridge_counts.iter().filter(|&&c| c >= 2).count();
+        if bridged_pairs == 0 {
+            let mut sorted_g = gaps.clone();
+            sorted_g.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+            let min_g = sorted_g.first().copied().unwrap_or(1.0).max(1.0);
+            let max_g = sorted_g.last().copied().unwrap_or(1.0);
+            let med_g = sorted_g[sorted_g.len() / 2].max(1.0);
+            let uniform_spacing = (max_g / min_g) < 1.65 || (med_g / max_g) > 0.74;
+            if uniform_spacing {
+                for l in &mut left_links {
+                    *l = false;
+                }
+            }
+        }
+    }
+
+    // Measures horizontal non-barline ink density (lyrics/text!) in the vertical middle of the
+    // gap between two adjacent staves. Vocal↔Piano gaps with lyrics have high density (0.12..0.45),
+    // whereas Piano RH↔LH gaps are mostly open whitespace (< 0.06).
+    let gap_lyrics_density = |idx_a: usize, idx_b: usize| -> f32 {
+        let cur = &bands[idx_a];
+        let nxt = &bands[idx_b];
+        let y0 = cur.y_bot;
+        let y1 = nxt.y_top;
+        if y1 <= y0 + 12 {
+            return 0.0;
+        }
+        let margin = ((y1 - y0) / 5).max(3);
+        let gy0 = y0 + margin;
+        let gy1 = y1.saturating_sub(margin);
+        if gy1 <= gy0 + 4 {
+            return 0.0;
+        }
+        let x0 = cur.x_min.max(nxt.x_min);
+        let x1 = cur.x_max.min(nxt.x_max);
+        if x1 <= x0 + 60 {
+            return 0.0;
+        }
+        let span_w = x1 - x0;
+        let sx0 = x0 + (span_w * 8) / 100;
+        let sx1 = x0 + (span_w * 92) / 100;
+        let band_h = (gy1 - gy0).max(1);
+        let mut lyric_cols = 0usize;
+        let mut total_cols = 0usize;
+        for x in (sx0..sx1).step_by(2) {
+            total_cols += 1;
+            let mut dark_rows = 0usize;
+            for y in gy0..gy1 {
+                if work_gray.get_pixel(x as u32, y as u32)[0] < 165 {
+                    dark_rows += 1;
+                }
+            }
+            // Lyrics occupy a horizontal slice (~15%..72% of gap height), NOT full 85%+ vertical barlines
+            if dark_rows >= 2 && dark_rows * 100 <= band_h * 75 {
+                lyric_cols += 1;
+            }
+        }
+        lyric_cols as f32 / total_cols.max(1) as f32
+    };
+
     // Group consecutive bands into page systems (rows of simultaneous staves)
     let mut raw_groups: Vec<Vec<usize>> = Vec::new();
     let any_explicit_link = left_links.iter().any(|&b| b) || bridge_counts.iter().any(|&c| c >= 2);
@@ -1004,6 +1072,67 @@ pub fn extract_systems_from_segnet_with_mode(
             }
         }
         raw_groups = split_groups;
+
+        // Guard 2: If a dark/textured left page edge welded 4+ staves of a solo handwritten
+        // manuscript into one giant multi-voice group (e.g. 6 staves of a 9-staff violin part),
+        // check whether this is a genuine orchestral/choir system (clefs on >= 65% of staves AND
+        // strong interior barline bridges on >= 50% of pairs). If not, split into solo staves!
+        let mut un_welded: Vec<Vec<usize>> = Vec::with_capacity(raw_groups.len() + 4);
+        for grp in raw_groups {
+            if grp.len() >= 4 {
+                let mut staves_with_clef = 0usize;
+                for &b_idx in &grp {
+                    let b = &bands[b_idx];
+                    let x_end = (b.x_min + ((b.x_max.saturating_sub(b.x_min)) * 16) / 100).min(w);
+                    let mut chits = 0usize;
+                    for y in b.y_top..=b.y_bot.min(h.saturating_sub(1)) {
+                        let row = y * w;
+                        for x in b.x_min..x_end {
+                            if clefs_mask[row + x] != 0 {
+                                chits += 1;
+                            }
+                        }
+                    }
+                    if chits >= 18 {
+                        staves_with_clef += 1;
+                    }
+                }
+                let strong_bridges = grp
+                    .windows(2)
+                    .filter(|w2| bridge_counts.get(w2[0]).copied().unwrap_or(0) >= 2)
+                    .count();
+                let pairs = grp.len().saturating_sub(1).max(1);
+                let genuine_multi =
+                    staves_with_clef * 100 >= grp.len() * 65 && strong_bridges * 2 >= pairs;
+                if !genuine_multi {
+                    for &idx in &grp {
+                        un_welded.push(vec![idx]);
+                    }
+                    continue;
+                }
+            }
+            un_welded.push(grp);
+        }
+        raw_groups = un_welded;
+
+        // Guard 3: Also guard against a single phantom 2-staff Grand Staff on an overwhelmingly single-staff
+        // handwritten manuscript (e.g. 7-8 single staves + 1 accidental pair with bridge_count <= 1
+        // caused by a tall barline/stem touching the next line): split that isolated pair back!
+        if raw_groups.len() >= 4 {
+            let single_cnt = raw_groups.iter().filter(|g| g.len() == 1).count();
+            if single_cnt * 4 >= raw_groups.len() * 3 {
+                let mut ungrouped: Vec<Vec<usize>> = Vec::with_capacity(raw_groups.len() + 2);
+                for grp in raw_groups {
+                    if grp.len() == 2 && bridge_counts.get(grp[0]).copied().unwrap_or(0) <= 1 {
+                        ungrouped.push(vec![grp[0]]);
+                        ungrouped.push(vec![grp[1]]);
+                    } else {
+                        ungrouped.push(grp);
+                    }
+                }
+                raw_groups = ungrouped;
+            }
+        }
     }
 
     // Drop tiny stray single-staff fragments (e.g. bottom-of-page range legends next to page numbers)
@@ -1057,10 +1186,24 @@ pub fn extract_systems_from_segnet_with_mode(
                 let b12 = bridge_counts.get(grp[1]).copied().unwrap_or(0);
                 let g01 = gaps.get(grp[0]).copied().unwrap_or(0.0);
                 let g12 = gaps.get(grp[1]).copied().unwrap_or(0.0);
-                if b12 > b01 || (b12 >= 1 && b01 == 0) {
+                let lyr01 = gap_lyrics_density(grp[0], grp[1]);
+                let lyr12 = gap_lyrics_density(grp[1], grp[2]);
+                if lyr01 > lyr12 + 0.045 {
+                    // Clear lyrics band between staff 0 and staff 1 -> Vocal/Solo + Piano Grand Staff!
+                    vec![false, true]
+                } else if b12 >= 1 && b01 == 0 {
                     vec![false, true] // Vocal/Solo + Piano (most common!)
-                } else if b01 > b12 || (b01 >= 1 && b12 == 0) {
+                } else if b01 >= 2 && b12 == 0 && lyr01 <= lyr12 + 0.02 {
                     vec![true, false] // Piano + Bass / Organ manuals + pedal
+                } else if b01 >= 1 && b12 >= 1 {
+                    // Continuous full-system barlines through all 3 staves (very common in handwritten
+                    // Vocal+Piano manuscripts): strongly prefer [Solo, Grand] unless upper pair is
+                    // dramatically tighter (< 65%) with zero lyrics!
+                    if g01 < g12 * 0.65 && lyr01 <= lyr12 + 0.01 {
+                        vec![true, false]
+                    } else {
+                        vec![false, true]
+                    }
                 } else if b01 == 0 && b12 == 0 {
                     if g12 <= refined_unit * 12.5 && g12 < g01 * 0.92 {
                         vec![false, true]
@@ -1069,7 +1212,7 @@ pub fn extract_systems_from_segnet_with_mode(
                     } else {
                         vec![false, false, false]
                     }
-                } else if g12 <= g01 {
+                } else if g12 <= g01 * 1.15 {
                     vec![false, true]
                 } else {
                     vec![true, false]
@@ -1157,8 +1300,18 @@ pub fn extract_systems_from_segnet_with_mode(
         .max_by_key(|t| t.len())
         .cloned();
 
-    // Flatten into concrete crop specs: (y_top, y_bot, x_min, x_max, is_grandstaff, system_group, part_slot)
-    let mut systems_raw: Vec<(usize, usize, usize, usize, bool, usize, usize)> = Vec::new();
+    // Flatten into concrete crop specs:
+    // (y_top, y_bot, x_min, x_max, is_grandstaff, system_group, part_slot, sub_bands)
+    let mut systems_raw: Vec<(
+        usize,
+        usize,
+        usize,
+        usize,
+        bool,
+        usize,
+        usize,
+        Vec<(usize, usize)>,
+    )> = Vec::new();
     for (sys_group_idx, (grp, tmpl)) in raw_groups.iter().zip(group_templates.iter()).enumerate() {
         let mut cursor = 0usize;
         for (slot_idx, &is_grand) in tmpl.iter().enumerate() {
@@ -1187,6 +1340,7 @@ pub fn extract_systems_from_segnet_with_mode(
                     true,
                     sys_group_idx,
                     assigned_slot,
+                    vec![(b0.y_top, b0.y_bot), (b1.y_top, b1.y_bot)],
                 ));
                 cursor += 2;
             } else if cursor < grp.len() {
@@ -1199,6 +1353,7 @@ pub fn extract_systems_from_segnet_with_mode(
                     false,
                     sys_group_idx,
                     assigned_slot,
+                    vec![(b0.y_top, b0.y_bot)],
                 ));
                 cursor += 1;
             }
@@ -1208,11 +1363,17 @@ pub fn extract_systems_from_segnet_with_mode(
     // 4. Crop each system/part cleanly with homr margins and fit onto 1280x256 white canvas.
     //    For single-staff vocal/choir parts, use tighter bottom padding so lyrics below the staff
     //    do not bleed into the Transformer crop and create phantom notes!
+    let has_multi_part_layout = systems_raw.iter().any(|s| s.6 > 0);
+
     let mut out: Vec<DetectedSystem> = Vec::with_capacity(systems_raw.len());
-    for (idx, &(y_top, y_bot, x_min, x_max, is_grandstaff, system_group, part_slot)) in
+    for (idx, &(y_top, y_bot, x_min, x_max, is_grandstaff, system_group, part_slot, ref sub_bands)) in
         systems_raw.iter().enumerate()
     {
-        let pad_x = (refined_unit * 2.2).round() as usize;
+        let pad_x = if handwriting {
+            (refined_unit * 2.1).round() as usize
+        } else {
+            (refined_unit * 2.2).round() as usize
+        };
         let pad_y_top = if is_grandstaff {
             (refined_unit * 3.0).round() as usize
         } else {
@@ -1252,9 +1413,28 @@ pub fn extract_systems_from_segnet_with_mode(
             continue;
         }
 
-        let raw_crop =
+        let mut raw_crop =
             image::imageops::crop_imm(&work_gray, cx0 as u32, cy0 as u32, crop_w, crop_h)
                 .to_image();
+        let is_vocal_above_piano = handwriting && has_multi_part_layout && !is_grandstaff;
+        if handwriting {
+            clean_handwriting_crop_margins(
+                &mut raw_crop,
+                &staff_mask,
+                &notehead_mask,
+                &clefs_mask,
+                &conn_mask,
+                w,
+                cx0,
+                cy0,
+                x_min,
+                x_max,
+                y_top,
+                y_bot,
+                refined_unit,
+                is_vocal_above_piano,
+            );
+        }
         let cropped = if handwriting {
             straighten_curved_system(
                 &raw_crop,
@@ -1263,21 +1443,41 @@ pub fn extract_systems_from_segnet_with_mode(
                 h,
                 cx0,
                 cy0,
-                y_top,
-                y_bot,
+                sub_bands,
                 refined_unit,
             )
         } else {
             raw_crop
         };
-        let canvas = fit_on_tromr_canvas(&cropped);
+
+        // Check whether Segnet sees a drawn clef/key signature near the left of this staff.
+        // Clefless continuation staves on historical manuscripts get `has_left_clef = false`,
+        // which signals the Transformer decoder to lock onto the part's established clef!
+        let sy0_rel = y_top.saturating_sub(cy0).min((crop_h as usize).saturating_sub(1));
+        let sy1_rel = y_bot.saturating_sub(cy0).min((crop_h as usize).saturating_sub(1));
+        let (has_left_clef, _left_header_w) = detect_left_clef_header(
+            &clefs_mask,
+            &notehead_mask,
+            w,
+            cx0,
+            cy0,
+            crop_w as usize,
+            sy0_rel,
+            sy1_rel,
+            refined_unit,
+        );
+
         let wf = w.max(1) as f32;
         let hf = h.max(1) as f32;
         let visual_bar_count = if is_grandstaff {
             count_visual_grandstaff_barlines(&work_gray, &conn_mask, y_top, y_bot, x_min, x_max)
+        } else if handwriting {
+            count_visual_single_staff_barlines(&work_gray, &conn_mask, y_top, y_bot, x_min, x_max)
         } else {
             0
         };
+
+        let canvas = fit_on_tromr_canvas(&cropped);
         out.push(DetectedSystem {
             canvas_gray: canvas,
             is_grandstaff,
@@ -1290,6 +1490,10 @@ pub fn extract_systems_from_segnet_with_mode(
             visual_bar_count,
             system_group,
             part_slot,
+            chunk_idx: 0,
+            total_chunks: 1,
+            has_prepended_header: false,
+            has_left_clef,
         });
     }
 
@@ -1300,7 +1504,7 @@ pub fn extract_systems_from_segnet_with_mode(
     // Detect printed tempo word (e.g. Allegretto / Vivace) & metronome (e.g. ♩ = 140) above System 1
     let detected_tempo = systems_raw
         .first()
-        .and_then(|&(y_top, _y_bot, x_min, x_max, _, _, _)| {
+        .and_then(|&(y_top, _y_bot, x_min, x_max, _, _, _, _)| {
             detect_tempo_above_first_system(&work_gray, y_top, x_min, x_max, refined_unit)
         });
 
@@ -1549,8 +1753,9 @@ fn fit_on_tromr_canvas(crop: &GrayImage) -> GrayImage {
 }
 
 /// Piecewise vertical de-warping for wavy, drooping, or locally-sloped handwritten staves:
-/// tracks the staff-line vertical center across 16 horizontal strips, smooths out jitter,
-/// and shifts each column vertically via bilinear interpolation so the staff runs dead-straight.
+/// tracks each sub-staff's vertical center independently relative to its own median Y across
+/// 16 horizontal strips (avoiding grand-staff centroid jumps when one staff has fewer mask pixels!),
+/// smooths out jitter, and shifts each column vertically via bilinear interpolation.
 #[allow(clippy::too_many_arguments)]
 fn straighten_curved_system(
     crop: &GrayImage,
@@ -1559,81 +1764,97 @@ fn straighten_curved_system(
     page_h: usize,
     cx0: usize,
     cy0: usize,
-    staff_y_top: usize,
-    staff_y_bot: usize,
+    sub_bands: &[(usize, usize)],
     refined_unit: f32,
 ) -> GrayImage {
     let (cw, ch) = crop.dimensions();
     let wi = cw as usize;
     let hi = ch as usize;
-    if wi < 120 || hi < 24 {
+    if wi < 120 || hi < 24 || sub_bands.is_empty() {
         return crop.clone();
     }
 
     const STRIPS: usize = 16;
     let strip_w = (wi / STRIPS).max(1);
-    let band_y0 = staff_y_top.saturating_sub(refined_unit.round() as usize).max(cy0);
-    let band_y1 = (staff_y_bot + refined_unit.round() as usize)
-        .min(cy0 + hi)
-        .min(page_h);
-    if band_y1 <= band_y0 + 6 {
-        return crop.clone();
-    }
+    let pad = (refined_unit * 0.9).round() as usize;
 
-    let mut centers: Vec<Option<f32>> = vec![None; STRIPS];
-    for s in 0..STRIPS {
-        let sx0 = cx0 + s * strip_w;
-        let sx1 = (if s + 1 == STRIPS {
-            cx0 + wi
-        } else {
-            sx0 + strip_w
-        })
-        .min(page_w);
-        let mut y_sum = 0.0f64;
-        let mut cnt = 0u64;
-        for y in band_y0..band_y1 {
-            let row = y * page_w;
-            for x in sx0..sx1 {
-                if staff_mask[row + x] != 0 {
-                    y_sum += y as f64;
-                    cnt += 1;
-                }
-            }
-        }
-        if cnt >= 25 {
-            centers[s] = Some((y_sum / cnt as f64) as f32);
-        }
-    }
-
-    let valid_vals: Vec<f32> = centers.iter().filter_map(|&v| v).collect();
-    if valid_vals.len() < 6 {
-        return crop.clone();
-    }
-    let mut sorted = valid_vals.clone();
-    sorted.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
-    let median_y = sorted[sorted.len() / 2];
-
-    // Interpolate missing strips linearly and clamp outlier offsets
+    // Compute relative offset curve for each sub-staff independently, then average
+    let mut sum_off = vec![0.0f32; STRIPS];
+    let mut cnt_off = vec![0u32; STRIPS];
     let max_shift = (refined_unit * 1.6).clamp(8.0, 42.0);
-    let mut offsets = vec![0.0f32; STRIPS];
-    for s in 0..STRIPS {
-        let raw_y = if let Some(v) = centers[s] {
-            v
-        } else {
-            let left = (0..s).rev().find_map(|i| centers[i].map(|v| (i, v)));
-            let right = ((s + 1)..STRIPS).find_map(|i| centers[i].map(|v| (i, v)));
-            match (left, right) {
-                (Some((li, lv)), Some((ri, rv))) => {
-                    let t = (s - li) as f32 / (ri - li) as f32;
-                    lv + t * (rv - lv)
+
+    for &(sb_top, sb_bot) in sub_bands {
+        let band_y0 = sb_top.saturating_sub(pad).max(cy0);
+        let band_y1 = (sb_bot + pad).min(cy0 + hi).min(page_h);
+        if band_y1 <= band_y0 + 6 {
+            continue;
+        }
+        let mut centers: Vec<Option<f32>> = vec![None; STRIPS];
+        for s in 0..STRIPS {
+            let sx0 = cx0 + s * strip_w;
+            let sx1 = (if s + 1 == STRIPS {
+                cx0 + wi
+            } else {
+                sx0 + strip_w
+            })
+            .min(page_w);
+            let mut y_sum = 0.0f64;
+            let mut cnt = 0u64;
+            for y in band_y0..band_y1 {
+                let row = y * page_w;
+                for x in sx0..sx1 {
+                    if staff_mask[row + x] != 0 {
+                        y_sum += y as f64;
+                        cnt += 1;
+                    }
                 }
-                (Some((_, lv)), None) => lv,
-                (None, Some((_, rv))) => rv,
-                (None, None) => median_y,
             }
-        };
-        offsets[s] = (raw_y - median_y).clamp(-max_shift, max_shift);
+            if cnt >= 18 {
+                centers[s] = Some((y_sum / cnt as f64) as f32);
+            }
+        }
+        let valid_vals: Vec<f32> = centers.iter().filter_map(|&v| v).collect();
+        if valid_vals.len() < 6 {
+            continue;
+        }
+        let mut sorted = valid_vals;
+        sorted.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+        let median_y = sorted[sorted.len() / 2];
+
+        for s in 0..STRIPS {
+            let raw_y = if let Some(v) = centers[s] {
+                v
+            } else {
+                let left = (0..s).rev().find_map(|i| centers[i].map(|v| (i, v)));
+                let right = ((s + 1)..STRIPS).find_map(|i| centers[i].map(|v| (i, v)));
+                match (left, right) {
+                    (Some((li, lv)), Some((ri, rv))) => {
+                        let t = (s - li) as f32 / (ri - li) as f32;
+                        lv + t * (rv - lv)
+                    }
+                    (Some((_, lv)), None) => lv,
+                    (None, Some((_, rv)),) => rv,
+                    (None, None) => median_y,
+                }
+            };
+            let delta = (raw_y - median_y).clamp(-max_shift, max_shift);
+            sum_off[s] += delta;
+            cnt_off[s] += 1;
+        }
     }
+
+    if cnt_off.iter().all(|&c| c == 0) {
+        return crop.clone();
+    }
+    let mut offsets: Vec<f32> = (0..STRIPS)
+        .map(|s| {
+            if cnt_off[s] > 0 {
+                sum_off[s] / cnt_off[s] as f32
+            } else {
+                0.0
+            }
+        })
+        .collect();
 
     // 2 passes of 3-tap smoothing so curvature correction is silky-smooth with zero stair-stepping
     for _ in 0..2 {
@@ -1675,4 +1896,268 @@ fn straighten_curved_system(
         }
     }
     dst
+}
+
+/// Cleans outer horizontal margins (dark photo edges/sleeves/book spines) and disconnected
+/// non-music title/lyric bands in the outer vertical padding of a handwritten system crop
+/// using Segnet's own pixel masks, while preserving every ledger-line note and stem.
+#[allow(clippy::too_many_arguments)]
+fn clean_handwriting_crop_margins(
+    crop: &mut GrayImage,
+    staff_mask: &[u8],
+    notehead_mask: &[u8],
+    clefs_mask: &[u8],
+    conn_mask: &[u8],
+    page_w: usize,
+    cx0: usize,
+    cy0: usize,
+    x_min: usize,
+    x_max: usize,
+    y_top: usize,
+    y_bot: usize,
+    refined_unit: f32,
+    tight_vocal_lyrics: bool,
+) {
+    let (cw, ch) = crop.dimensions();
+    let wi = cw as usize;
+    let hi = ch as usize;
+    if wi < 40 || hi < 20 {
+        return;
+    }
+
+    // 1. Clean right/left outer margin artifacts strictly beyond [x_min - 0.9u .. x_max + 0.8u]
+    //    when those columns have no Segnet music masks (erases dark table/sleeve/book edges and
+    //    cursive margin labels like "Piano" / "chant" without touching actual music!).
+    let safe_l = x_min.saturating_sub((refined_unit * 0.9).round() as usize).saturating_sub(cx0);
+    let safe_r = (x_max + (refined_unit * 0.8).round() as usize).saturating_sub(cx0).min(wi);
+
+    for x in 0..safe_l.min(wi) {
+        let px = cx0 + x;
+        let mut music_px = 0usize;
+        for y in 0..hi {
+            let idx = (cy0 + y) * page_w + px;
+            if staff_mask[idx] != 0 || notehead_mask[idx] != 0 || clefs_mask[idx] != 0 {
+                music_px += 1;
+            }
+        }
+        if music_px < 3 {
+            for y in 0..hi {
+                crop.put_pixel(x as u32, y as u32, Luma([255]));
+            }
+        }
+    }
+    for x in safe_r..wi {
+        let px = cx0 + x;
+        let mut music_px = 0usize;
+        for y in 0..hi {
+            let idx = (cy0 + y) * page_w + px;
+            if staff_mask[idx] != 0 || notehead_mask[idx] != 0 || clefs_mask[idx] != 0 {
+                music_px += 1;
+            }
+        }
+        if music_px < 3 {
+            for y in 0..hi {
+                crop.put_pixel(x as u32, y as u32, Luma([255]));
+            }
+        }
+    }
+
+    // 2. Clean disconnected title / lyric rows in the outer top (> 1.45*unit above y_top)
+    //    and outer bottom (> 1.45*unit below y_bot) padding zones whenever Segnet sees no noteheads
+    //    or clefs there and the row sits beyond a clean gap from the staff.
+    let top_staff_rel = y_top.saturating_sub(cy0);
+    let bot_staff_rel = y_bot.saturating_sub(cy0).min(hi.saturating_sub(1));
+    let safe_pad = (refined_unit * 1.45).round().max(10.0) as usize;
+
+    // Top outer zone: erase clipped cursive titles ("Silver crown...", "Spring") at very top of crop
+    if top_staff_rel > safe_pad {
+        let outer_top = top_staff_rel - safe_pad;
+        for y in 0..outer_top {
+            let py = cy0 + y;
+            let row = py * page_w;
+            let mut seg_music = 0usize;
+            for x in 0..wi {
+                let idx = row + cx0 + x;
+                if notehead_mask[idx] != 0 || clefs_mask[idx] != 0 {
+                    seg_music += 1;
+                }
+            }
+            if seg_music <= 4 {
+                // Only erase pixels that are NOT part of a Segnet stem/symbol
+                for x in 0..wi {
+                    let idx = row + cx0 + x;
+                    if conn_mask[idx] == 0 && notehead_mask[idx] == 0 && clefs_mask[idx] == 0 {
+                        crop.put_pixel(x as u32, y as u32, Luma([255]));
+                    }
+                }
+            }
+        }
+    }
+
+    // Bottom outer zone: erase lyrics lines below bottom staff line if Segnet sees no noteheads.
+    // On Vocal+Piano scores (`tight_vocal_lyrics`), lyrics sit right under the vocal staff
+    // (~0.65 * unit below line 1) and must be cleaned so cursive words don't become fake low notes!
+    let bot_safe_pad = if tight_vocal_lyrics {
+        (refined_unit * 0.65).round().max(5.0) as usize
+    } else {
+        safe_pad
+    };
+    if bot_staff_rel + bot_safe_pad < hi {
+        let outer_bot = bot_staff_rel + bot_safe_pad;
+        for y in outer_bot..hi {
+            let py = cy0 + y;
+            let row = py * page_w;
+            let mut seg_music = 0usize;
+            for x in 0..wi {
+                let idx = row + cx0 + x;
+                if notehead_mask[idx] != 0 || clefs_mask[idx] != 0 {
+                    seg_music += 1;
+                }
+            }
+            if seg_music <= 4 || tight_vocal_lyrics {
+                for x in 0..wi {
+                    let idx = row + cx0 + x;
+                    if conn_mask[idx] == 0 && notehead_mask[idx] == 0 && clefs_mask[idx] == 0 {
+                        crop.put_pixel(x as u32, y as u32, Luma([255]));
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Detects whether Segnet sees a drawn clef/key signature near the left of a staff crop
+/// (stopping before any real noteheads!) and returns `(has_left_clef, header_end_x)`.
+#[allow(clippy::too_many_arguments)]
+fn detect_left_clef_header(
+    clefs_mask: &[u8],
+    notehead_mask: &[u8],
+    page_w: usize,
+    cx0: usize,
+    cy0: usize,
+    crop_w: usize,
+    sy0_rel: usize,
+    sy1_rel: usize,
+    refined_unit: f32,
+) -> (bool, usize) {
+    let search_max_x = ((crop_w * 16) / 100).min(crop_w);
+    let mut clef_start_x: Option<usize> = None;
+    let mut clef_end_x = 0usize;
+    let mut clef_hits = 0usize;
+    let mut note_hits_seen = 0usize;
+    for x in 0..search_max_x {
+        let px = cx0 + x;
+        let mut col_clef = 0usize;
+        let mut col_note = 0usize;
+        for y in sy0_rel..=sy1_rel {
+            let idx = (cy0 + y) * page_w + px;
+            if clefs_mask.get(idx).copied().unwrap_or(0) != 0 {
+                col_clef += 1;
+            }
+            if notehead_mask.get(idx).copied().unwrap_or(0) != 0 {
+                col_note += 1;
+            }
+        }
+        // Stop scanning once actual notes begin (so we never treat a mid-line accidental as a clef!)
+        if col_note >= 4 {
+            note_hits_seen += col_note;
+            if note_hits_seen >= 24 {
+                break;
+            }
+        }
+        if col_clef >= 2 {
+            if clef_start_x.is_none() {
+                clef_start_x = Some(x);
+            }
+            clef_hits += col_clef;
+            clef_end_x = x;
+        }
+    }
+    let start_x = clef_start_x.unwrap_or(0);
+    let span = clef_end_x.saturating_sub(start_x);
+    let has_clef = clef_hits >= 18 && span >= (refined_unit * 0.9) as usize;
+    let header_end = if has_clef {
+        (clef_end_x + (refined_unit * 0.7).round() as usize).min(search_max_x)
+    } else {
+        0
+    };
+    (has_clef, header_end)
+}
+
+/// Counts interior vertical barlines on a single handwritten staff for rhythm/meter guidance.
+fn count_visual_single_staff_barlines(
+    gray: &GrayImage,
+    conn_mask: &[u8],
+    y_top: usize,
+    y_bot: usize,
+    x_min: usize,
+    x_max: usize,
+) -> usize {
+    let (w, h) = gray.dimensions();
+    let wi = w as usize;
+    let hi = h as usize;
+    let y0 = y_top.min(hi.saturating_sub(1));
+    let y1 = y_bot.min(hi.saturating_sub(1));
+    let x0 = x_min.min(wi.saturating_sub(1));
+    let x1 = (x_max + 4).min(wi.saturating_sub(1));
+    if y1 <= y0 + 16 || x1 <= x0 + 80 {
+        return 0;
+    }
+    let span_w = x1 - x0;
+    let staff_h = y1 - y0;
+    let win = 3usize;
+    let start_dx = (span_w * 8) / 100;
+    let mut hits: Vec<usize> = Vec::new();
+
+    for dx in start_dx..span_w {
+        let cx = x0 + dx;
+        let lx = cx.saturating_sub(win).max(x0);
+        let rx = (cx + win).min(x1);
+        let mut covered = 0usize;
+        let mut total = 0usize;
+        for y in y0..=y1 {
+            total += 1;
+            let row = y * wi;
+            let mut dark = false;
+            for x in lx..=rx {
+                if conn_mask.get(row + x).copied().unwrap_or(0) != 0
+                    || gray.get_pixel(x as u32, y as u32)[0] < 165
+                {
+                    dark = true;
+                    break;
+                }
+            }
+            if dark {
+                covered += 1;
+            }
+        }
+        // Require full 5-line vertical coverage AND ensure it's not a wide chord/notehead cluster
+        if total > 0 && covered * 100 >= total * 88 {
+            let mid_y = (y0 + y1) / 2;
+            let mut wide = 0usize;
+            for x in cx.saturating_sub(6).max(x0)..=(cx + 6).min(x1) {
+                if gray.get_pixel(x as u32, mid_y as u32)[0] < 165 {
+                    wide += 1;
+                }
+            }
+            if wide <= 5 && staff_h >= 18 {
+                hits.push(dx);
+            }
+        }
+    }
+
+    let min_gap = (span_w / 26).max(24);
+    let mut clusters = 0usize;
+    let mut last_x: Option<usize> = None;
+    for dx in hits {
+        if last_x.map(|lx| dx > lx + min_gap).unwrap_or(true) {
+            clusters += 1;
+        }
+        last_x = Some(dx);
+    }
+    if (1..=18).contains(&clusters) {
+        clusters
+    } else {
+        0
+    }
 }

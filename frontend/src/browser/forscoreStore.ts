@@ -1,13 +1,15 @@
-import type { ProjectInfo, SetlistInfo } from '../types';
+import type { AnnotationStroke, ProjectInfo, SetlistInfo } from '../types';
 
 const SETLISTS_KEY = 'musiscan_setlists_v1';
 const EXTRAS_KEY = 'musiscan_forscore_meta_v1';
+const ANNOTATIONS_KEY = 'musiscan_annotations_v1';
 
 export interface ProjectForScoreMeta {
   favorite?: boolean;
   musical_key?: string;
   difficulty?: number;
   notes?: string;
+  voice_label?: string;
 }
 
 function readJson<T>(key: string, fallback: T): T {
@@ -45,6 +47,7 @@ export const forscoreStore = {
         musical_key: m.musical_key ?? p.musical_key ?? '',
         difficulty: m.difficulty ?? p.difficulty ?? 0,
         notes: m.notes ?? p.notes ?? '',
+        voice_label: m.voice_label ?? p.voice_label ?? '',
       };
     });
   },
@@ -132,6 +135,11 @@ export const forscoreStore = {
       delete all[projectId];
       writeJson(EXTRAS_KEY, all);
     }
+    const allAnn = readJson<Record<string, AnnotationStroke[]>>(ANNOTATIONS_KEY, {});
+    if (projectId in allAnn) {
+      delete allAnn[projectId];
+      writeJson(ANNOTATIONS_KEY, allAnn);
+    }
     const now = new Date().toISOString().slice(0, 19);
     const list = this.listSetlists().map((s) =>
       s.project_ids.includes(projectId)
@@ -139,5 +147,40 @@ export const forscoreStore = {
         : s
     );
     return this.saveSetlists(list);
+  },
+
+  upsertSetlist(name: string, projectIds: string[]): SetlistInfo[] {
+    const clean = name.trim() || 'Importierte Mappe';
+    const now = new Date().toISOString().slice(0, 19);
+    const uniqueIds = Array.from(new Set(projectIds));
+    const list = this.listSetlists();
+    const next: SetlistInfo = {
+      id: `sl-${Date.now().toString(36)}`,
+      name: clean,
+      project_ids: uniqueIds,
+      created_at: now,
+      updated_at: now,
+    };
+    return this.saveSetlists([next, ...list]);
+  },
+
+  // ---- Per-project handwritten annotations (normalized 0..1000 SVG strokes) ----
+  getAnnotations(projectId: string): AnnotationStroke[] {
+    const all = readJson<Record<string, AnnotationStroke[]>>(ANNOTATIONS_KEY, {});
+    return Array.isArray(all[projectId]) ? all[projectId] : [];
+  },
+
+  saveAnnotations(projectId: string, strokes: AnnotationStroke[]): void {
+    const all = readJson<Record<string, AnnotationStroke[]>>(ANNOTATIONS_KEY, {});
+    all[projectId] = strokes;
+    writeJson(ANNOTATIONS_KEY, all);
+  },
+
+  clearAnnotations(projectId: string): void {
+    const all = readJson<Record<string, AnnotationStroke[]>>(ANNOTATIONS_KEY, {});
+    if (projectId in all) {
+      delete all[projectId];
+      writeJson(ANNOTATIONS_KEY, all);
+    }
   },
 };
