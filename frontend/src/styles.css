@@ -308,6 +308,8 @@ h1, h2, h3, p {
   display: flex;
   flex-direction: column;
   gap: 0.85rem;
+  min-width: 0;
+  max-width: 100%;
 }
 
 .card h2 {
@@ -328,7 +330,22 @@ h1, h2, h3, p {
   display: flex;
   align-items: center;
   gap: 0.5rem;
-  flex-wrap: nowrap;
+  width: 100%;
+  min-width: 0;
+}
+
+.library-search-box {
+  flex: 1 1 0;
+  min-width: 0;
+  width: 100%;
+}
+
+.library-filter-row {
+  display: flex;
+  align-items: center;
+  gap: 0.5rem;
+  flex: 0 0 auto;
+  min-width: 0;
 }
 
 .library-group-select {
@@ -339,7 +356,9 @@ h1, h2, h3, p {
   padding: 0.44rem 0.55rem;
   font-size: 0.82rem;
   font-weight: 500;
-  max-width: 155px;
+  flex: 0 1 auto;
+  min-width: 0;
+  max-width: 195px;
 }
 
 .library-toolbar {
@@ -2445,6 +2464,20 @@ h1, h2, h3, p {
   accent-color: var(--sky);
 }
 
+.deskew-guide-lines {
+  position: absolute;
+  inset: 0;
+  pointer-events: none;
+}
+
+.deskew-guide-lines span {
+  position: absolute;
+  left: 0;
+  right: 0;
+  height: 1px;
+  border-top: 1px dashed rgba(56, 189, 248, 0.55);
+}
+
 @keyframes exitToastIn {
   from {
     opacity: 0;
@@ -2453,6 +2486,24 @@ h1, h2, h3, p {
   to {
     opacity: 1;
     transform: translate(-50%, 0);
+  }
+}
+
+@media (max-width: 640px) {
+  .library-toolbar-compact {
+    flex-direction: column;
+    align-items: stretch;
+    gap: 0.45rem;
+  }
+
+  .library-filter-row {
+    width: 100%;
+  }
+
+  .library-group-select {
+    flex: 1 1 0;
+    max-width: none;
+    width: 100%;
   }
 }
 

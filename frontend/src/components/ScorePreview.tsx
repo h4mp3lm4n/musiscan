@@ -169,6 +169,7 @@ interface ScorePreviewProps {
   onOpenProjectPicker?: () => void;
   onOpenDetails?: () => void;
   onSaveMusicXml?: (xmlText: string) => Promise<void>;
+  onEditOriginalPage?: (pageId: string) => void;
   setlistNav?: SetlistNavProps | null;
 }
 
@@ -271,6 +272,7 @@ export const ScorePreview: React.FC<ScorePreviewProps> = ({
   onOpenProjectPicker,
   onOpenDetails,
   onSaveMusicXml,
+  onEditOriginalPage,
   setlistNav = null,
 }) => {
   const stageRef = useRef<HTMLDivElement | null>(null);
@@ -2526,29 +2528,50 @@ export const ScorePreview: React.FC<ScorePreviewProps> = ({
           </div>
         )}
 
-        {/* Row 2 (Original Scan / PDF mode): Multi-page Pager */}
-        {displayMode === 'scan' && originalPages.length > 1 && (
-          <div className="audio-bar" style={{ justifyContent: 'center' }}>
-            <button
-              className="btn btn-secondary btn-xs"
-              disabled={scanPageIdx === 0}
-              onClick={() => setScanPageIdx((i) => Math.max(0, i - 1))}
-            >
-              <ChevronLeft size={14} /> Zurück
-            </button>
-            <span className="tiny muted">
-              Seite {scanPageIdx + 1} / {originalPages.length}
-              {currentOriginalPage ? ` · ${currentOriginalPage.filename}` : ''}
-            </span>
-            <button
-              className="btn btn-secondary btn-xs"
-              disabled={scanPageIdx >= originalPages.length - 1}
-              onClick={() => setScanPageIdx((i) => Math.min(originalPages.length - 1, i + 1))}
-            >
-              Weiter <ChevronRight size={14} />
-            </button>
-          </div>
-        )}
+        {/* Row 2 (Original Scan / PDF mode): Multi-page Pager & Retroactive Image Enhancement */}
+        {displayMode === 'scan' &&
+          (originalPages.length > 1 || (onEditOriginalPage && currentOriginalPage)) && (
+            <div className="audio-bar" style={{ justifyContent: 'space-between' }}>
+              <div className="row gap-1">
+                {originalPages.length > 1 && (
+                  <>
+                    <button
+                      className="btn btn-secondary btn-xs"
+                      disabled={scanPageIdx === 0}
+                      onClick={() => setScanPageIdx((i) => Math.max(0, i - 1))}
+                    >
+                      <ChevronLeft size={14} /> Zurück
+                    </button>
+                    <span className="tiny muted">
+                      S. {scanPageIdx + 1}/{originalPages.length}
+                    </span>
+                    <button
+                      className="btn btn-secondary btn-xs"
+                      disabled={scanPageIdx >= originalPages.length - 1}
+                      onClick={() =>
+                        setScanPageIdx((i) => Math.min(originalPages.length - 1, i + 1))
+                      }
+                    >
+                      Weiter <ChevronRight size={14} />
+                    </button>
+                  </>
+                )}
+                {originalPages.length <= 1 && currentOriginalPage && (
+                  <span className="tiny muted truncate">{currentOriginalPage.filename}</span>
+                )}
+              </div>
+              {onEditOriginalPage && currentOriginalPage && (
+                <button
+                  type="button"
+                  className="btn btn-secondary btn-xs"
+                  onClick={() => onEditOriginalPage(currentOriginalPage.id)}
+                  title="Vorlage nachträglich zuschneiden, entzerren, Schatten entfernen & Kontrast erhöhen"
+                >
+                  <SlidersHorizontal size={13} /> Bild optimieren
+                </button>
+              )}
+            </div>
+          )}
       </div>
 
       {/* Main Sheet / Original Canvas (internally scrollable, chrome stays locked!) */}

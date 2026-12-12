@@ -40,6 +40,8 @@ import {
   Download,
   Crop,
   Check,
+  SlidersHorizontal,
+  RotateCcw,
 } from 'lucide-react';
 import { api, getBackendOrigin, setBackendOrigin } from './api';
 import { localStore } from './browser/localStore';
@@ -150,6 +152,7 @@ export const App: React.FC = () => {
     enhance: DEFAULT_ENHANCE,
   });
   const [savingPageEdit, setSavingPageEdit] = useState(false);
+  const [editingPageHasBackup, setEditingPageHasBackup] = useState(false);
   const [showServerSettings, setShowServerSettings] = useState(false);
   const [backendUrlInput, setBackendUrlInput] = useState(getBackendOrigin());
   const [busyMessage, setBusyMessage] = useState<string | null>(null);
@@ -578,8 +581,10 @@ export const App: React.FC = () => {
       if (!blob) {
         throw new Error('Originalbild der Seite konnte nicht geladen werden.');
       }
+      const hasBackup = await localStore.hasOriginalPageBackup(activeProject.id, page.id);
+      setEditingPageHasBackup(hasBackup);
       setPageEditorState({
-        cropMode: 'rect',
+        cropMode: 'none',
         rect: DEFAULT_RECT_CROP,
         quad: DEFAULT_QUAD_CORNERS,
         enhance: DEFAULT_ENHANCE,
@@ -589,6 +594,39 @@ export const App: React.FC = () => {
       setErrorBanner(
         err instanceof Error ? err.message : 'Bildeditor konnte nicht geöffnet werden.'
       );
+    }
+  };
+
+  const handleRestoreOriginalPage = async () => {
+    if (!editingPage || savingPageEdit) return;
+    setSavingPageEdit(true);
+    setErrorBanner(null);
+    try {
+      const updated = await localStore.restoreOriginalPageImage(
+        editingPage.projectId,
+        editingPage.page.id
+      );
+      syncProject(updated);
+      const origBlob = await localStore.getPageImageBlob(
+        editingPage.projectId,
+        editingPage.page.id
+      );
+      if (origBlob) {
+        setEditingPage((prev) => (prev ? { ...prev, blob: origBlob } : null));
+      }
+      setEditingPageHasBackup(false);
+      setPageEditorState({
+        cropMode: 'none',
+        rect: DEFAULT_RECT_CROP,
+        quad: DEFAULT_QUAD_CORNERS,
+        enhance: DEFAULT_ENHANCE,
+      });
+    } catch (err) {
+      setErrorBanner(
+        err instanceof Error ? err.message : 'Originalbild konnte nicht wiederhergestellt werden.'
+      );
+    } finally {
+      setSavingPageEdit(false);
     }
   };
 
@@ -1391,50 +1429,52 @@ export const App: React.FC = () => {
               </div>
 
               <div className="library-toolbar-compact">
-                <div className="search-box" style={{ flex: '1 1 180px' }}>
+                <div className="search-box library-search-box">
                   <Search size={15} className="muted" />
                   <input
                     type="text"
-                    placeholder="Suchen…"
+                    placeholder="Stück, Komponist oder Tag suchen…"
                     value={searchQuery}
                     onChange={(e) => setSearchQuery(e.target.value)}
                   />
                 </div>
 
-                <select
-                  className="library-group-select"
-                  value={groupBy}
-                  onChange={(e) => setGroupBy(e.target.value as GroupByMode)}
-                  aria-label="Gruppierung und Filter"
-                >
-                  <option value="none">Alle Stücke</option>
-                  <option value="setlist">Setlists</option>
-                  <option value="favorites">★ Favoriten</option>
-                  <option value="artist">Nach Komponist</option>
-                  <option value="genre">Nach Art</option>
-                  <option value="tag">Nach Tags</option>
-                </select>
+                <div className="library-filter-row">
+                  <select
+                    className="library-group-select"
+                    value={groupBy}
+                    onChange={(e) => setGroupBy(e.target.value as GroupByMode)}
+                    aria-label="Sortieren und gruppieren"
+                  >
+                    <option value="none">Ansicht: Alle Stücke</option>
+                    <option value="setlist">Ansicht: Setlists</option>
+                    <option value="favorites">Ansicht: ★ Favoriten</option>
+                    <option value="artist">Gruppiert: Komponist</option>
+                    <option value="genre">Gruppiert: Art / Genre</option>
+                    <option value="tag">Gruppiert: Tags</option>
+                  </select>
 
-                {groupBy !== 'setlist' && (
-                  <div className="segmented" title="Ansicht wechseln">
-                    <button
-                      type="button"
-                      className={libraryLayout === 'list' ? 'active' : ''}
-                      onClick={() => setLibraryLayout('list')}
-                      title="Listenansicht"
-                    >
-                      <List size={14} />
-                    </button>
-                    <button
-                      type="button"
-                      className={libraryLayout === 'grid' ? 'active' : ''}
-                      onClick={() => setLibraryLayout('grid')}
-                      title="Kartenansicht"
-                    >
-                      <LayoutGrid size={14} />
-                    </button>
-                  </div>
-                )}
+                  {groupBy !== 'setlist' && (
+                    <div className="segmented" title="Ansicht wechseln">
+                      <button
+                        type="button"
+                        className={libraryLayout === 'list' ? 'active' : ''}
+                        onClick={() => setLibraryLayout('list')}
+                        title="Listenansicht"
+                      >
+                        <List size={14} />
+                      </button>
+                      <button
+                        type="button"
+                        className={libraryLayout === 'grid' ? 'active' : ''}
+                        onClick={() => setLibraryLayout('grid')}
+                        title="Kartenansicht"
+                      >
+                        <LayoutGrid size={14} />
+                      </button>
+                    </div>
+                  )}
+                </div>
               </div>
 
               {showNewProjectForm && (
@@ -2245,9 +2285,9 @@ export const App: React.FC = () => {
                                 className="btn btn-secondary btn-xs"
                                 disabled={!!busyMessage}
                                 onClick={() => void openPageImageEditor(page)}
-                                title="Bild nachträglich zuschneiden & Schatten/Kontrast anpassen"
+                                title="Bild nachträglich zuschneiden, entzerren, Schatten entfernen & Kontrast erhöhen"
                               >
-                                <Crop size={12} /> <span className="hide-xs">Zuschnitt</span>
+                                <SlidersHorizontal size={12} /> Bearbeiten
                               </button>
                             )}
                             <button
@@ -2319,6 +2359,14 @@ export const App: React.FC = () => {
               onOpenProjectPicker={() => setShowProjectPicker(true)}
               onOpenDetails={() => setActiveTab('detail')}
               onSaveMusicXml={!backendConnected ? handleSaveCorrectedMusicXml : undefined}
+              onEditOriginalPage={
+                !backendConnected
+                  ? (pageId) => {
+                      const p = activeProject.pages.find((x) => x.id === pageId);
+                      if (p) void openPageImageEditor(p);
+                    }
+                  : undefined
+              }
               setlistNav={
                 activeSetlist && activeSetlistIndex >= 0
                   ? {
@@ -2486,9 +2534,9 @@ export const App: React.FC = () => {
                     setLightboxPageIdx(null);
                     if (p) void openPageImageEditor(p);
                   }}
-                  title="Seite zuschneiden & optimieren"
+                  title="Seite zuschneiden, entzerren, Schatten entfernen & Kontrast anpassen"
                 >
-                  <Crop size={14} /> <span className="hide-xs">Zuschnitt</span>
+                  <SlidersHorizontal size={14} /> Bearbeiten
                 </button>
               )}
               <button
@@ -2541,23 +2589,38 @@ export const App: React.FC = () => {
             />
           </div>
 
-          <div className="camera-bottom-bar" style={{ justifyContent: 'flex-end', gap: '0.5rem' }}>
-            <button
-              type="button"
-              className="btn btn-secondary btn-sm"
-              disabled={savingPageEdit}
-              onClick={() => void savePageImageEdit(false)}
-            >
-              <Check size={15} /> {savingPageEdit ? 'Speichere…' : 'Nur speichern'}
-            </button>
-            <button
-              type="button"
-              className="btn btn-primary btn-sm"
-              disabled={savingPageEdit}
-              onClick={() => void savePageImageEdit(true)}
-            >
-              <RefreshCw size={15} /> Speichern &amp; neu scannen
-            </button>
+          <div className="camera-bottom-bar" style={{ justifyContent: 'space-between', flexWrap: 'wrap', gap: '0.5rem' }}>
+            <div>
+              {editingPageHasBackup && (
+                <button
+                  type="button"
+                  className="btn btn-secondary btn-xs"
+                  disabled={savingPageEdit}
+                  onClick={() => void handleRestoreOriginalPage()}
+                  title="Ursprüngliches ungeschnittenes Originalbild wiederherstellen"
+                >
+                  <RotateCcw size={13} /> Original
+                </button>
+              )}
+            </div>
+            <div className="row gap-1 wrap">
+              <button
+                type="button"
+                className="btn btn-secondary btn-sm"
+                disabled={savingPageEdit}
+                onClick={() => void savePageImageEdit(false)}
+              >
+                <Check size={15} /> {savingPageEdit ? 'Speichere…' : 'Nur speichern'}
+              </button>
+              <button
+                type="button"
+                className="btn btn-primary btn-sm"
+                disabled={savingPageEdit}
+                onClick={() => void savePageImageEdit(true)}
+              >
+                <RefreshCw size={15} /> Speichern &amp; neu scannen
+              </button>
+            </div>
           </div>
         </div>
       )}

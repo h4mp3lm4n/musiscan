@@ -496,7 +496,7 @@ export const localStore = {
     const project = await idbGet<ProjectInfo>(STORE_PROJECTS, projectId);
     if (project) {
       for (const p of project.pages) {
-        for (const prefix of ['img', 'xml', 'mid']) {
+        for (const prefix of ['img', 'orig_img', 'xml', 'mid']) {
           const k = `${prefix}:${projectId}:${p.id}`;
           invalidateBlobUrl(k);
           await idbDelete(STORE_BLOBS, k);
@@ -606,7 +606,7 @@ export const localStore = {
     project.pages = project.pages.filter((p) => p.id !== pageId);
     project.pages.forEach((p, idx) => (p.order = idx));
 
-    for (const prefix of ['img', 'xml', 'mid']) {
+    for (const prefix of ['img', 'orig_img', 'xml', 'mid']) {
       const k = `${prefix}:${projectId}:${pageId}`;
       invalidateBlobUrl(k);
       await idbDelete(STORE_BLOBS, k);
@@ -749,6 +749,15 @@ export const localStore = {
     if (!page) throw new Error('Seite nicht gefunden.');
 
     const key = `img:${projectId}:${pageId}`;
+    const origKey = `orig_img:${projectId}:${pageId}`;
+    const existingOrig = await idbGet<Blob>(STORE_BLOBS, origKey);
+    if (!existingOrig) {
+      const prevBlob = await idbGet<Blob>(STORE_BLOBS, key);
+      if (prevBlob) {
+        await idbPut(STORE_BLOBS, prevBlob, origKey);
+      }
+    }
+
     invalidateBlobUrl(key);
     await idbPut(STORE_BLOBS, newBlob, key);
 
@@ -759,6 +768,38 @@ export const localStore = {
       bmp.close();
     } catch {
       // ignore dimension update failure
+    }
+    project.updated_at = new Date().toISOString();
+    await idbPut(STORE_PROJECTS, project);
+    return project;
+  },
+
+  async hasOriginalPageBackup(projectId: string, pageId: string): Promise<boolean> {
+    return !!(await idbGet<Blob>(STORE_BLOBS, `orig_img:${projectId}:${pageId}`));
+  },
+
+  async restoreOriginalPageImage(projectId: string, pageId: string): Promise<ProjectInfo> {
+    const project = await idbGet<ProjectInfo>(STORE_PROJECTS, projectId);
+    if (!project) throw new Error('Projekt nicht gefunden.');
+    const page = project.pages.find((p) => p.id === pageId);
+    if (!page) throw new Error('Seite nicht gefunden.');
+
+    const origKey = `orig_img:${projectId}:${pageId}`;
+    const origBlob = await idbGet<Blob>(STORE_BLOBS, origKey);
+    if (!origBlob) throw new Error('Kein Originalbild-Backup vorhanden.');
+
+    const key = `img:${projectId}:${pageId}`;
+    invalidateBlobUrl(key);
+    await idbPut(STORE_BLOBS, origBlob, key);
+    await idbDelete(STORE_BLOBS, origKey);
+
+    try {
+      const bmp = await createImageBitmap(origBlob);
+      page.width = bmp.width;
+      page.height = bmp.height;
+      bmp.close();
+    } catch {
+      // ignore
     }
     project.updated_at = new Date().toISOString();
     await idbPut(STORE_PROJECTS, project);

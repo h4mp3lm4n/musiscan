@@ -1,10 +1,13 @@
 import React, { useEffect, useRef, useState } from 'react';
-import { Crop, RotateCcw, SlidersHorizontal, Sparkles } from 'lucide-react';
+import { Compass, Crop, RotateCcw, RotateCw, Scan, SlidersHorizontal, Sparkles } from 'lucide-react';
 import {
   DEFAULT_ENHANCE,
   DEFAULT_QUAD_CORNERS,
   DEFAULT_RECT_CROP,
+  detectSheetBoundsRect,
+  drawRotatedBitmap,
   enhanceCanvasInPlace,
+  estimateDeskewAngle,
   type CropMode,
   type ImageEnhanceSettings,
   type RectCrop,
@@ -47,6 +50,8 @@ export const ImageCropEnhanceEditor: React.FC<ImageCropEnhanceEditorProps> = ({
     () =>
       state.enhance.shadowRemoval > 0 ||
       state.enhance.contrast !== 0 ||
+      (state.enhance.sharpen ?? 0) > 0 ||
+      Math.abs(state.enhance.fineAngle ?? 0) > 0.05 ||
       state.enhance.grayscale
   );
 
@@ -74,22 +79,25 @@ export const ImageCropEnhanceEditor: React.FC<ImageCropEnhanceEditorProps> = ({
     };
   }, []);
 
-  // Re-render live preview canvas whenever source or enhancement settings change (briefly debounced)
+  // Re-render live preview canvas whenever source, rotation, deskew, or enhancement changes
   useEffect(() => {
     const bmp = decodedBitmapRef.current;
     const canvas = previewCanvasRef.current;
     if (!bmp || !canvas) return;
 
     const timer = window.setTimeout(() => {
+      const rot = state.enhance.rotateDeg ?? 0;
+      const fine = state.enhance.fineAngle ?? 0;
+      const swap = rot === 90 || rot === 270;
       const maxDim = 900;
       const scale = Math.min(1, maxDim / Math.max(bmp.width, bmp.height));
-      const pw = Math.max(32, Math.round(bmp.width * scale));
-      const ph = Math.max(32, Math.round(bmp.height * scale));
-      canvas.width = pw;
-      canvas.height = ph;
+      const baseW = Math.max(32, Math.round(bmp.width * scale));
+      const baseH = Math.max(32, Math.round(bmp.height * scale));
+      canvas.width = swap ? baseH : baseW;
+      canvas.height = swap ? baseW : baseH;
       const ctx = canvas.getContext('2d', { willReadFrequently: true });
       if (!ctx) return;
-      ctx.drawImage(bmp, 0, 0, pw, ph);
+      drawRotatedBitmap(ctx, bmp, canvas.width, canvas.height, baseW, baseH, rot, fine);
       enhanceCanvasInPlace(canvas, state.enhance);
     }, 35);
 
@@ -176,13 +184,34 @@ export const ImageCropEnhanceEditor: React.FC<ImageCropEnhanceEditorProps> = ({
     onChange({ ...state, enhance: { ...state.enhance, ...patch } });
   };
 
+  const handleAutoDeskew = () => {
+    const bmp = decodedBitmapRef.current;
+    if (!bmp) return;
+    const angle = estimateDeskewAngle(bmp, state.enhance.rotateDeg ?? 0);
+    setEnhance({ fineAngle: angle });
+    setShowEnhance(true);
+  };
+
+  const handleAutoBounds = () => {
+    const bmp = decodedBitmapRef.current;
+    if (!bmp) return;
+    const detected = detectSheetBoundsRect(bmp, state.enhance.rotateDeg ?? 0);
+    onChange({ ...state, cropMode: 'rect', rect: detected });
+  };
+
   const quadPointsStr = state.quad.map((c) => `${c.x * 100},${c.y * 100}`).join(' ');
   const rx = state.rect.x * 100;
   const ry = state.rect.y * 100;
   const rw = state.rect.w * 100;
   const rh = state.rect.h * 100;
+  const fineAngle = state.enhance.fineAngle ?? 0;
+  const sharpenVal = state.enhance.sharpen ?? 0;
   const hasEnhance =
-    state.enhance.shadowRemoval > 0 || state.enhance.contrast !== 0 || state.enhance.grayscale;
+    state.enhance.shadowRemoval > 0 ||
+    state.enhance.contrast !== 0 ||
+    sharpenVal > 0 ||
+    Math.abs(fineAngle) > 0.05 ||
+    state.enhance.grayscale;
 
   return (
     <div className="crop-enhance-wrap">
@@ -190,6 +219,15 @@ export const ImageCropEnhanceEditor: React.FC<ImageCropEnhanceEditorProps> = ({
       <div className="crop-stage-room">
         <div className="crop-stage">
           <canvas ref={previewCanvasRef} className="crop-preview-canvas" />
+
+          {/* Subtle horizontal leveling reference lines while straightening */}
+          {(Math.abs(fineAngle) > 0.05 || showEnhance) && state.cropMode === 'none' && (
+            <div className="deskew-guide-lines" aria-hidden="true">
+              <span style={{ top: '25%' }} />
+              <span style={{ top: '50%' }} />
+              <span style={{ top: '75%' }} />
+            </div>
+          )}
 
           {state.cropMode !== 'none' && (
             <div
@@ -202,7 +240,6 @@ export const ImageCropEnhanceEditor: React.FC<ImageCropEnhanceEditorProps> = ({
               {state.cropMode === 'rect' ? (
                 <>
                   <svg className="crop-svg" viewBox="0 0 100 100" preserveAspectRatio="none">
-                    {/* Dim surrounding area outside rectangle */}
                     <rect x="0" y="0" width="100" height={ry} fill="rgba(2, 6, 23, 0.55)" />
                     <rect
                       x="0"
@@ -230,7 +267,6 @@ export const ImageCropEnhanceEditor: React.FC<ImageCropEnhanceEditorProps> = ({
                       vectorEffect="non-scaling-stroke"
                     />
                   </svg>
-                  {/* Drag inside rectangle to move box */}
                   <div
                     className="crop-rect-move-area"
                     style={{ left: `${rx}%`, top: `${ry}%`, width: `${rw}%`, height: `${rh}%` }}
@@ -309,11 +345,11 @@ export const ImageCropEnhanceEditor: React.FC<ImageCropEnhanceEditorProps> = ({
         </div>
       </div>
 
-      {/* Compact Crop & Shadow/Contrast Toolbar */}
+      {/* Compact Crop, Deskew & Scanner Enhancement Toolbar */}
       <div className="enhance-panel">
         <div className="row between wrap gap-1">
-          <div className="row gap-1">
-            <div className="segmented" title="Zuschnitt-Modus wählen">
+          <div className="row gap-1 wrap">
+            <div className="segmented" title="Zuschnitt- & Perspektiv-Modus wählen">
               <button
                 type="button"
                 className={state.cropMode === 'none' ? 'active' : ''}
@@ -336,9 +372,43 @@ export const ImageCropEnhanceEditor: React.FC<ImageCropEnhanceEditorProps> = ({
                 onClick={() => onChange({ ...state, cropMode: 'quad' })}
                 disabled={disabled}
               >
-                4-Punkt
+                Perspektive
               </button>
             </div>
+            <button
+              type="button"
+              className="btn btn-secondary btn-xs"
+              disabled={disabled}
+              onClick={handleAutoBounds}
+              title="Blattränder automatisch erkennen"
+            >
+              <Scan size={12} /> Auto-Rand
+            </button>
+            <button
+              type="button"
+              className="btn btn-secondary btn-xs"
+              disabled={disabled}
+              onClick={() => {
+                const cur = state.enhance.rotateDeg ?? 0;
+                const next = ((cur + 90) % 360) as 0 | 90 | 180 | 270;
+                setEnhance({ rotateDeg: next });
+              }}
+              title="Bild um 90° im Uhrzeigersinn drehen"
+            >
+              <RotateCw size={13} />
+              {(state.enhance.rotateDeg ?? 0) > 0 && (
+                <span className="tiny">{state.enhance.rotateDeg}°</span>
+              )}
+            </button>
+            <button
+              type="button"
+              className={`btn btn-xs ${Math.abs(fineAngle) > 0.05 ? 'btn-primary' : 'btn-secondary'}`}
+              disabled={disabled}
+              onClick={handleAutoDeskew}
+              title="Notenlinien automatisch exakt begradigen"
+            >
+              <Compass size={12} /> Begradigen
+            </button>
             {state.cropMode !== 'none' && (
               <button
                 type="button"
@@ -351,74 +421,111 @@ export const ImageCropEnhanceEditor: React.FC<ImageCropEnhanceEditorProps> = ({
                     quad: DEFAULT_QUAD_CORNERS,
                   })
                 }
-                title="Zuschnitt zurücksetzen"
+                title="Rahmen zurücksetzen"
               >
                 <RotateCcw size={14} />
               </button>
             )}
           </div>
 
-          <button
-            type="button"
-            className={`btn btn-xs ${showEnhance || hasEnhance ? 'btn-primary' : 'btn-secondary'}`}
-            onClick={() => setShowEnhance((v) => !v)}
-            disabled={disabled}
-            title="Schatten entfernen & Kontrast anpassen"
-          >
-            <SlidersHorizontal size={13} />
-            <span>Schatten &amp; Kontrast</span>
-            {hasEnhance && (
-              <span className="tiny">
-                ({state.enhance.shadowRemoval}%/{state.enhance.contrast >= 0 ? '+' : ''}
-                {state.enhance.contrast})
-              </span>
-            )}
-          </button>
+          <div className="row gap-1 wrap">
+            <button
+              type="button"
+              className={`ab-btn ${!hasEnhance ? 'set' : ''}`}
+              disabled={disabled}
+              onClick={() =>
+                onChange({
+                  ...state,
+                  enhance: {
+                    ...DEFAULT_ENHANCE,
+                    rotateDeg: state.enhance.rotateDeg ?? 0,
+                  },
+                })
+              }
+            >
+              Original
+            </button>
+            <button
+              type="button"
+              className={`ab-btn ${
+                state.enhance.shadowRemoval === 45 &&
+                state.enhance.contrast === 15 &&
+                sharpenVal === 20 &&
+                !state.enhance.grayscale
+                  ? 'set'
+                  : ''
+              }`}
+              disabled={disabled}
+              onClick={() =>
+                setEnhance({
+                  shadowRemoval: 45,
+                  contrast: 15,
+                  sharpen: 20,
+                  grayscale: false,
+                })
+              }
+            >
+              Sanft
+            </button>
+            <button
+              type="button"
+              className={`ab-btn ${
+                state.enhance.shadowRemoval === 75 &&
+                state.enhance.contrast === 35 &&
+                sharpenVal === 45 &&
+                state.enhance.grayscale
+                  ? 'set'
+                  : ''
+              }`}
+              disabled={disabled}
+              onClick={() =>
+                setEnhance({
+                  shadowRemoval: 75,
+                  contrast: 35,
+                  sharpen: 45,
+                  grayscale: true,
+                })
+              }
+            >
+              <Sparkles size={11} /> Noten-Scan
+            </button>
+            <button
+              type="button"
+              className={`btn btn-xs ${showEnhance || hasEnhance ? 'btn-primary' : 'btn-secondary'}`}
+              onClick={() => setShowEnhance((v) => !v)}
+              disabled={disabled}
+              title="Begradigungs-, Schatten-, Kontrast- & Schärferegler ein-/ausblenden"
+            >
+              <SlidersHorizontal size={13} />
+              <span>Regler</span>
+            </button>
+          </div>
         </div>
 
         {showEnhance && (
           <div className="enhance-sliders">
-            <div className="row between wrap gap-1">
-              <div className="row gap-1 wrap">
+            <div className="enhance-slider-row">
+              <label className="tiny muted">
+                Begradigen ({fineAngle > 0 ? `+${fineAngle.toFixed(1)}` : fineAngle.toFixed(1)}°)
+              </label>
+              <input
+                type="range"
+                min={-10}
+                max={10}
+                step={0.2}
+                value={fineAngle}
+                disabled={disabled}
+                onChange={(e) => setEnhance({ fineAngle: parseFloat(e.target.value) })}
+              />
+              {Math.abs(fineAngle) >= 0.1 && (
                 <button
                   type="button"
                   className="ab-btn"
-                  onClick={() => onChange({ ...state, enhance: DEFAULT_ENHANCE })}
+                  onClick={() => setEnhance({ fineAngle: 0 })}
                 >
-                  Original
+                  0°
                 </button>
-                <button
-                  type="button"
-                  className="ab-btn"
-                  onClick={() =>
-                    onChange({
-                      ...state,
-                      enhance: { shadowRemoval: 45, contrast: 15, grayscale: false },
-                    })
-                  }
-                >
-                  Sanft
-                </button>
-                <button
-                  type="button"
-                  className="ab-btn set"
-                  onClick={() =>
-                    onChange({
-                      ...state,
-                      enhance: { shadowRemoval: 75, contrast: 35, grayscale: true },
-                    })
-                  }
-                >
-                  <Sparkles size={11} /> Noten-Scan
-                </button>
-              </div>
-              <button
-                type="button"
-                className={`ab-btn ${state.enhance.grayscale ? 'set' : ''}`}
-                onClick={() => setEnhance({ grayscale: !state.enhance.grayscale })}
-              >
-                S/W {state.enhance.grayscale ? 'AN' : 'AUS'}
-              </button>
+              )}
             </div>
 
             <div className="enhance-slider-row">
@@ -436,6 +543,14 @@ export const ImageCropEnhanceEditor: React.FC<ImageCropEnhanceEditorProps> = ({
                   setEnhance({ shadowRemoval: parseInt(e.target.value, 10) })
                 }
               />
+              <button
+                type="button"
+                className={`ab-btn ${state.enhance.grayscale ? 'set' : ''}`}
+                onClick={() => setEnhance({ grayscale: !state.enhance.grayscale })}
+                title="Schwarz-Weiß Modus"
+              >
+                S/W
+              </button>
             </div>
 
             <div className="enhance-slider-row">
@@ -451,6 +566,19 @@ export const ImageCropEnhanceEditor: React.FC<ImageCropEnhanceEditorProps> = ({
                 value={state.enhance.contrast}
                 disabled={disabled}
                 onChange={(e) => setEnhance({ contrast: parseInt(e.target.value, 10) })}
+              />
+            </div>
+
+            <div className="enhance-slider-row">
+              <label className="tiny muted">Schärfe ({sharpenVal}%)</label>
+              <input
+                type="range"
+                min={0}
+                max={100}
+                step={5}
+                value={sharpenVal}
+                disabled={disabled}
+                onChange={(e) => setEnhance({ sharpen: parseInt(e.target.value, 10) })}
               />
             </div>
           </div>
