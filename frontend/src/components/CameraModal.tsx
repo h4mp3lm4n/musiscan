@@ -4,27 +4,28 @@ import {
   RefreshCw,
   X,
   Check,
-  Crop,
-  RotateCcw,
   Zap,
   ZapOff,
   RectangleVertical,
   RectangleHorizontal,
 } from 'lucide-react';
-import { warpPerspectiveBlob, type Point2D } from '../utils/perspectiveWarp';
+import {
+  ImageCropEnhanceEditor,
+  type ImageCropEnhanceState,
+} from './ImageCropEnhanceEditor';
+import {
+  DEFAULT_QUAD_CORNERS,
+  DEFAULT_RECT_CROP,
+  loadSavedEnhanceSettings,
+  processPageImageBlob,
+  saveEnhanceSettings,
+} from '../utils/imageEnhance';
 
 interface CameraModalProps {
   onCapture: (file: File) => Promise<void> | void;
   onClose: () => void;
   initialPagesCount?: number;
 }
-
-const DEFAULT_CORNERS: [Point2D, Point2D, Point2D, Point2D] = [
-  { x: 0.08, y: 0.08 },
-  { x: 0.92, y: 0.08 },
-  { x: 0.92, y: 0.92 },
-  { x: 0.08, y: 0.92 },
-];
 
 export const CameraModal: React.FC<CameraModalProps> = ({
   onCapture,
@@ -34,7 +35,6 @@ export const CameraModal: React.FC<CameraModalProps> = ({
   const videoRef = useRef<HTMLVideoElement | null>(null);
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
   const streamRef = useRef<MediaStream | null>(null);
-  const cropImgRef = useRef<HTMLImageElement | null>(null);
   const a4FrameRef = useRef<HTMLDivElement | null>(null);
 
   const [facingMode, setFacingMode] = useState<'environment' | 'user'>('environment');
@@ -46,23 +46,23 @@ export const CameraModal: React.FC<CameraModalProps> = ({
   const [croppedBlob, setCroppedBlob] = useState<Blob | null>(null);
   const [fullBlob, setFullBlob] = useState<Blob | null>(null);
   const [useFrameCrop, setUseFrameCrop] = useState(true);
-  const [capturedUrl, setCapturedUrl] = useState<string | null>(null);
   const [saving, setSaving] = useState(false);
   const [pagesAdded, setPagesAdded] = useState(initialPagesCount);
 
-  const activeBlob = useFrameCrop && croppedBlob ? croppedBlob : fullBlob;
+  const [editorState, setEditorState] = useState<ImageCropEnhanceState>(() => ({
+    cropMode: 'none',
+    rect: DEFAULT_RECT_CROP,
+    quad: DEFAULT_QUAD_CORNERS,
+    enhance: loadSavedEnhanceSettings(),
+  }));
 
-  // Optional 4-point perspective crop state
-  const [cropEnabled, setCropEnabled] = useState(false);
-  const [corners, setCorners] = useState<[Point2D, Point2D, Point2D, Point2D]>(DEFAULT_CORNERS);
-  const [draggingIdx, setDraggingIdx] = useState<number | null>(null);
+  const activeBlob = useFrameCrop && croppedBlob ? croppedBlob : fullBlob;
 
   const stopStream = () => {
     if (streamRef.current) {
       const track = streamRef.current.getVideoTracks()[0];
       if (track) {
         try {
-          // Turn off torch cleanly before stopping track
           void track.applyConstraints({
             advanced: [{ torch: false } as MediaTrackConstraintSet],
           });
@@ -123,18 +123,6 @@ export const CameraModal: React.FC<CameraModalProps> = ({
     };
   }, [facingMode, activeBlob]);
 
-  useEffect(() => {
-    if (!activeBlob) {
-      setCapturedUrl(null);
-      return;
-    }
-    const url = URL.createObjectURL(activeBlob);
-    setCapturedUrl(url);
-    return () => {
-      URL.revokeObjectURL(url);
-    };
-  }, [activeBlob]);
-
   const toggleTorch = async () => {
     const track = streamRef.current?.getVideoTracks()[0];
     if (!track) return;
@@ -174,8 +162,12 @@ export const CameraModal: React.FC<CameraModalProps> = ({
           setFullBlob(rawFullBlob);
           setCroppedBlob(nextCropped);
           setUseFrameCrop(true);
-          setCorners(DEFAULT_CORNERS);
-          setCropEnabled(false);
+          setEditorState((prev) => ({
+            ...prev,
+            cropMode: 'none',
+            rect: DEFAULT_RECT_CROP,
+            quad: DEFAULT_QUAD_CORNERS,
+          }));
           stopStream();
         };
 
@@ -221,32 +213,20 @@ export const CameraModal: React.FC<CameraModalProps> = ({
     setCroppedBlob(null);
     setFullBlob(null);
     setUseFrameCrop(true);
-    setCropEnabled(false);
-    setCorners(DEFAULT_CORNERS);
-  };
-
-  const updateCornerFromPointer = (idx: number, clientX: number, clientY: number) => {
-    const imgEl = cropImgRef.current;
-    if (!imgEl) return;
-    const rect = imgEl.getBoundingClientRect();
-    if (rect.width <= 0 || rect.height <= 0) return;
-
-    const nx = Math.max(0.01, Math.min(0.99, (clientX - rect.left) / rect.width));
-    const ny = Math.max(0.01, Math.min(0.99, (clientY - rect.top) / rect.height));
-    setCorners((prev) => {
-      const next = [...prev] as [Point2D, Point2D, Point2D, Point2D];
-      next[idx] = { x: nx, y: ny };
-      return next;
-    });
+    setEditorState((prev) => ({
+      ...prev,
+      cropMode: 'none',
+      rect: DEFAULT_RECT_CROP,
+      quad: DEFAULT_QUAD_CORNERS,
+    }));
   };
 
   const confirmAndAdd = async (continueShooting: boolean) => {
     if (!activeBlob) return;
     setSaving(true);
     try {
-      const finalBlob = cropEnabled
-        ? await warpPerspectiveBlob(activeBlob, corners)
-        : activeBlob;
+      saveEnhanceSettings(editorState.enhance);
+      const finalBlob = await processPageImageBlob(activeBlob, editorState);
 
       const ts = new Date().toISOString().replace(/[:.]/g, '-').slice(0, 19);
       const file = new File([finalBlob], `Kamera_Scan_${ts}.jpg`, {
@@ -266,8 +246,6 @@ export const CameraModal: React.FC<CameraModalProps> = ({
     }
   };
 
-  const quadPointsStr = corners.map((c) => `${c.x * 100},${c.y * 100}`).join(' ');
-
   return (
     <div className="camera-fullscreen">
       {/* Top Camera Bar (safe below Android statusbar) */}
@@ -279,7 +257,7 @@ export const CameraModal: React.FC<CameraModalProps> = ({
         </div>
 
         <div className="row gap-1">
-          {!capturedUrl && torchSupported && (
+          {!activeBlob && torchSupported && (
             <button
               type="button"
               className={`btn btn-xs ${torchOn ? 'btn-primary' : 'btn-secondary'}`}
@@ -290,7 +268,7 @@ export const CameraModal: React.FC<CameraModalProps> = ({
               <span className="hide-xs">{torchOn ? 'Licht AN' : 'Licht'}</span>
             </button>
           )}
-          {!capturedUrl && (
+          {!activeBlob && (
             <button
               type="button"
               className="btn btn-secondary btn-xs"
@@ -320,63 +298,22 @@ export const CameraModal: React.FC<CameraModalProps> = ({
 
       {torchHint && <div className="camera-hint-banner">{torchHint}</div>}
 
-      {/* Large Fullscreen Camera Viewport with A4 Sheet Outline */}
+      {/* Large Fullscreen Camera Viewport with A4 Sheet Outline OR Crop/Enhance Stage */}
       <div className="camera-viewport-lg">
         {error ? (
           <div className="camera-error">
             <p>{error}</p>
           </div>
-        ) : capturedUrl ? (
-          <div className="crop-stage">
-            <img
-              ref={cropImgRef}
-              src={capturedUrl}
-              alt="Aufnahme-Vorschau"
-              className="crop-target-img-lg"
-              draggable={false}
-            />
-            {cropEnabled && (
-              <div
-                className="crop-overlay"
-                onPointerMove={(e) => {
-                  if (draggingIdx !== null) {
-                    e.preventDefault();
-                    updateCornerFromPointer(draggingIdx, e.clientX, e.clientY);
-                  }
-                }}
-                onPointerUp={() => setDraggingIdx(null)}
-                onPointerCancel={() => setDraggingIdx(null)}
-              >
-                <svg className="crop-svg" viewBox="0 0 100 100" preserveAspectRatio="none">
-                  <polygon
-                    points={quadPointsStr}
-                    fill="rgba(56, 189, 248, 0.14)"
-                    stroke="#38bdf8"
-                    strokeWidth="0.6"
-                    vectorEffect="non-scaling-stroke"
-                  />
-                </svg>
-                {corners.map((pt, idx) => (
-                  <div
-                    key={idx}
-                    className={`crop-handle ${draggingIdx === idx ? 'dragging' : ''}`}
-                    style={{ left: `${pt.x * 100}%`, top: `${pt.y * 100}%` }}
-                    onPointerDown={(e) => {
-                      e.preventDefault();
-                      (e.currentTarget as HTMLElement).setPointerCapture(e.pointerId);
-                      setDraggingIdx(idx);
-                    }}
-                  >
-                    <span>{idx + 1}</span>
-                  </div>
-                ))}
-              </div>
-            )}
-          </div>
+        ) : activeBlob ? (
+          <ImageCropEnhanceEditor
+            sourceBlob={activeBlob}
+            state={editorState}
+            onChange={setEditorState}
+            disabled={saving}
+          />
         ) : (
           <>
             <video ref={videoRef} autoPlay playsInline muted className="camera-video-lg" />
-            {/* Sheet Alignment Frame with 3x3 Gridlines (no obstructive text banner) */}
             <div className="a4-guide-backdrop" aria-hidden="true">
               <div ref={a4FrameRef} className={`a4-frame ${a4Orientation}`}>
                 <span className="a4-corner tl" />
@@ -398,7 +335,7 @@ export const CameraModal: React.FC<CameraModalProps> = ({
 
       {/* Bottom Shutter & Action Bar */}
       <div className="camera-bottom-bar">
-        {!capturedUrl ? (
+        {!activeBlob ? (
           <>
             <button
               type="button"
@@ -416,11 +353,7 @@ export const CameraModal: React.FC<CameraModalProps> = ({
             >
               <span className="shutter-inner" />
             </button>
-            <button
-              type="button"
-              className="btn btn-secondary btn-sm"
-              onClick={onClose}
-            >
+            <button type="button" className="btn btn-secondary btn-sm" onClick={onClose}>
               {pagesAdded > 0 ? `Fertig (${pagesAdded})` : 'Abbrechen'}
             </button>
           </>
@@ -433,7 +366,11 @@ export const CameraModal: React.FC<CameraModalProps> = ({
                   className={`btn btn-xs ${useFrameCrop ? 'btn-primary' : 'btn-secondary'}`}
                   onClick={() => {
                     setUseFrameCrop((v) => !v);
-                    setCorners(DEFAULT_CORNERS);
+                    setEditorState((prev) => ({
+                      ...prev,
+                      rect: DEFAULT_RECT_CROP,
+                      quad: DEFAULT_QUAD_CORNERS,
+                    }));
                   }}
                   disabled={saving}
                   title="Zwischen automatisch zugeschnittenem A4-Rahmen und Gesamtbild wechseln"
@@ -443,29 +380,11 @@ export const CameraModal: React.FC<CameraModalProps> = ({
               )}
               <button
                 type="button"
-                className={`btn btn-xs ${cropEnabled ? 'btn-primary' : 'btn-secondary'}`}
-                onClick={() => setCropEnabled((v) => !v)}
-                disabled={saving}
-              >
-                <Crop size={14} /> {cropEnabled ? '4-Punkt aktiv' : 'Zuschnitt'}
-              </button>
-              {cropEnabled && (
-                <button
-                  type="button"
-                  className="btn-icon"
-                  onClick={() => setCorners(DEFAULT_CORNERS)}
-                  title="Ecken zurücksetzen"
-                >
-                  <RotateCcw size={15} />
-                </button>
-              )}
-              <button
-                type="button"
                 className="btn btn-secondary btn-xs"
                 onClick={retake}
                 disabled={saving}
               >
-                Neu
+                Neu aufnehmen
               </button>
             </div>
 
@@ -484,7 +403,7 @@ export const CameraModal: React.FC<CameraModalProps> = ({
                 onClick={() => void confirmAndAdd(false)}
                 disabled={saving}
               >
-                <Check size={15} /> {cropEnabled ? 'Entzerren & fertig' : 'Fertig'}
+                <Check size={15} /> {saving ? 'Verarbeite…' : 'Fertig'}
               </button>
             </div>
           </div>

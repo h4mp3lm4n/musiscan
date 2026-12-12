@@ -30,6 +30,7 @@ body,
 #root {
   height: 100%;
   overflow: hidden;
+  touch-action: pan-x pan-y;
 }
 
 body {
@@ -318,6 +319,29 @@ h1, h2, h3, p {
 }
 
 /* Library View */
+.library-header-card {
+  gap: 0.65rem;
+  padding: 0.85rem 1rem;
+}
+
+.library-toolbar-compact {
+  display: flex;
+  align-items: center;
+  gap: 0.5rem;
+  flex-wrap: nowrap;
+}
+
+.library-group-select {
+  background: var(--bg);
+  color: var(--text);
+  border: 1px solid var(--border);
+  border-radius: 9px;
+  padding: 0.44rem 0.55rem;
+  font-size: 0.82rem;
+  font-weight: 500;
+  max-width: 155px;
+}
+
 .library-toolbar {
   display: flex;
   align-items: center;
@@ -563,12 +587,38 @@ h1, h2, h3, p {
   min-height: 0;
 }
 
+.scan-canvas-wrap.scan-fit {
+  padding: 0.25rem;
+  align-items: center;
+}
+
+.practice-stage.is-fullscreen .scan-canvas-wrap.scan-fit {
+  padding: 0;
+}
+
+.score-surface-box.scan-fit-box {
+  width: 100%;
+  height: 100%;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+}
+
 .scan-zoom-img {
   max-width: none;
   height: auto;
   border-radius: 6px;
   box-shadow: 0 8px 28px rgba(0, 0, 0, 0.45);
   background: #fff;
+}
+
+.scan-zoom-img.fit-full {
+  width: 100%;
+  height: 100%;
+  max-width: 100%;
+  max-height: 100%;
+  object-fit: contain;
+  border-radius: 2px;
 }
 
 .score-overlay {
@@ -973,6 +1023,20 @@ h1, h2, h3, p {
   padding: 0.75rem;
 }
 
+.lightbox-body.fit-full {
+  padding: 0;
+  align-items: center;
+}
+
+.lightbox-body img.lightbox-img-fit {
+  width: 100%;
+  height: 100%;
+  max-width: 100%;
+  max-height: 100%;
+  object-fit: contain;
+  border-radius: 0;
+}
+
 .lightbox-body img {
   height: auto;
   background: #fff;
@@ -1077,8 +1141,12 @@ h1, h2, h3, p {
 
 .pages-grid {
   display: grid;
-  grid-template-columns: repeat(auto-fill, minmax(195px, 1fr));
-  gap: 0.8rem;
+  grid-template-columns: repeat(auto-fill, minmax(230px, 1fr));
+  gap: 0.7rem;
+}
+
+.pages-grid.single-page {
+  grid-template-columns: 1fr;
 }
 
 .page-card {
@@ -1097,11 +1165,17 @@ h1, h2, h3, p {
 
 .page-thumb-wrap {
   position: relative;
-  height: 145px;
+  height: min(46vh, 380px);
   background: #020617;
   display: flex;
   align-items: center;
   justify-content: center;
+  padding: 2px;
+}
+
+.pages-grid.single-page .page-thumb-wrap {
+  height: min(64vh, 640px);
+  padding: 0;
 }
 
 .page-thumb {
@@ -2274,6 +2348,101 @@ h1, h2, h3, p {
 .voice-pill-btn.emph-on {
   color: var(--amber);
   background: rgba(251, 191, 36, 0.18);
+}
+
+.inline-suggest-row {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.32rem;
+  padding-top: 0.25rem;
+}
+
+.suggest-chip {
+  background: rgba(56, 189, 248, 0.12);
+  color: #bae6fd;
+  border: 1px solid rgba(56, 189, 248, 0.32);
+  border-radius: 999px;
+  padding: 0.16rem 0.55rem;
+  font-size: 0.74rem;
+  cursor: pointer;
+}
+
+.suggest-chip:hover {
+  background: rgba(56, 189, 248, 0.24);
+}
+
+.crop-enhance-wrap {
+  width: 100%;
+  height: 100%;
+  display: flex;
+  flex-direction: column;
+  min-height: 0;
+}
+
+/* Extra breathing room around preview so edge/corner crop handles are easy to grab */
+.crop-stage-room {
+  flex: 1;
+  min-height: 0;
+  padding: 24px 20px;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  overflow: hidden;
+}
+
+.crop-preview-canvas {
+  display: block;
+  max-width: 100%;
+  max-height: calc(100dvh - 285px);
+  width: auto;
+  height: auto;
+  border-radius: 4px;
+  pointer-events: none;
+}
+
+.crop-rect-move-area {
+  position: absolute;
+  cursor: move;
+  touch-action: none;
+}
+
+.crop-rect-dot {
+  width: 12px;
+  height: 12px;
+  border-radius: 999px;
+  background: #fff;
+  border: 2px solid #0284c7;
+}
+
+.enhance-panel {
+  flex-shrink: 0;
+  background: rgba(17, 24, 39, 0.96);
+  border-top: 1px solid var(--border);
+  padding: 0.5rem 0.85rem;
+  display: flex;
+  flex-direction: column;
+  gap: 0.45rem;
+}
+
+.enhance-sliders {
+  display: flex;
+  flex-direction: column;
+  gap: 0.35rem;
+}
+
+.enhance-slider-row {
+  display: flex;
+  align-items: center;
+  gap: 0.65rem;
+}
+
+.enhance-slider-row label {
+  min-width: 108px;
+}
+
+.enhance-slider-row input[type='range'] {
+  flex: 1;
+  accent-color: var(--sky);
 }
 
 @keyframes exitToastIn {

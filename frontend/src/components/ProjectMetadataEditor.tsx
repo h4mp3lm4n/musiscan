@@ -2,10 +2,9 @@ import React, { useEffect, useMemo, useState } from 'react';
 import { Tag, User, Music, Plus, X, Check, Star, KeyRound, StickyNote, Users } from 'lucide-react';
 import type { LibraryTaxonomy, ProjectInfo } from '../types';
 
-const COMMON_KEYS = [
-  'C-Dur', 'G-Dur', 'D-Dur', 'A-Dur', 'E-Dur', 'H-Dur', 'F-Dur', 'B-Dur', 'Es-Dur', 'As-Dur',
-  'a-Moll', 'e-Moll', 'h-Moll', 'fis-Moll', 'cis-Moll', 'd-Moll', 'g-Moll', 'c-Moll', 'f-Moll',
-];
+const DUR_KEYS = ['C-Dur', 'G-Dur', 'D-Dur', 'A-Dur', 'E-Dur', 'H-Dur', 'F-Dur', 'B-Dur', 'Es-Dur', 'As-Dur'];
+const MOLL_KEYS = ['a-Moll', 'e-Moll', 'h-Moll', 'fis-Moll', 'cis-Moll', 'd-Moll', 'g-Moll', 'c-Moll', 'f-Moll'];
+const ALL_KEYS = [...DUR_KEYS, ...MOLL_KEYS];
 
 interface ProjectMetadataEditorProps {
   project: ProjectInfo;
@@ -36,6 +35,7 @@ export const ProjectMetadataEditor: React.FC<ProjectMetadataEditorProps> = ({
   const [notes, setNotes] = useState(project.notes ?? '');
   const [tags, setTags] = useState<string[]>(project.tags);
   const [tagInput, setTagInput] = useState('');
+  const [focusedField, setFocusedField] = useState<'artist' | 'genre' | null>(null);
   const [saving, setSaving] = useState(false);
 
   useEffect(() => {
@@ -69,6 +69,22 @@ export const ProjectMetadataEditor: React.FC<ProjectMetadataEditorProps> = ({
     difficulty !== (project.difficulty ?? 0) ||
     notes.trim() !== (project.notes ?? '') ||
     JSON.stringify(tags) !== JSON.stringify(project.tags);
+
+  const matchingArtists = useMemo(() => {
+    if (focusedField !== 'artist') return [];
+    const q = artist.trim().toLowerCase();
+    return taxonomy.artists
+      .filter((a) => a.toLowerCase() !== q && (!q || a.toLowerCase().includes(q)))
+      .slice(0, 8);
+  }, [focusedField, artist, taxonomy.artists]);
+
+  const matchingGenres = useMemo(() => {
+    if (focusedField !== 'genre') return [];
+    const q = genre.trim().toLowerCase();
+    return taxonomy.genres
+      .filter((g) => g.toLowerCase() !== q && (!q || g.toLowerCase().includes(q)))
+      .slice(0, 8);
+  }, [focusedField, genre, taxonomy.genres]);
 
   const normalizedSelected = useMemo(() => new Set(tags.map((t) => t.toLowerCase())), [tags]);
 
@@ -141,58 +157,96 @@ export const ProjectMetadataEditor: React.FC<ProjectMetadataEditorProps> = ({
           />
         </label>
 
-        <label className="meta-field">
+        <div className="meta-field">
           <span className="tiny muted row gap-1">
             <User size={12} /> Komponist / Interpret
           </span>
           <input
             type="text"
-            list="musiscan-artists"
+            autoComplete="off"
             value={artist}
+            onFocus={() => setFocusedField('artist')}
+            onBlur={() => setFocusedField((f) => (f === 'artist' ? null : f))}
             onChange={(e) => setArtist(e.target.value)}
             placeholder="z. B. J. S. Bach, Ludovico Einaudi…"
           />
-          <datalist id="musiscan-artists">
-            {taxonomy.artists.map((a) => (
-              <option key={a} value={a} />
-            ))}
-          </datalist>
-        </label>
+          {matchingArtists.length > 0 && (
+            <div className="inline-suggest-row">
+              {matchingArtists.map((a) => (
+                <button
+                  key={a}
+                  type="button"
+                  className="suggest-chip"
+                  onMouseDown={(e) => {
+                    e.preventDefault();
+                    setArtist(a);
+                    setFocusedField(null);
+                  }}
+                >
+                  {a}
+                </button>
+              ))}
+            </div>
+          )}
+        </div>
 
-        <label className="meta-field">
+        <div className="meta-field">
           <span className="tiny muted row gap-1">
             <Music size={12} /> Genre / Art
           </span>
           <input
             type="text"
-            list="musiscan-genres"
+            autoComplete="off"
             value={genre}
+            onFocus={() => setFocusedField('genre')}
+            onBlur={() => setFocusedField((f) => (f === 'genre' ? null : f))}
             onChange={(e) => setGenre(e.target.value)}
             placeholder="z. B. Klassik, Pop, Jazz, Etüde…"
           />
-          <datalist id="musiscan-genres">
-            {taxonomy.genres.map((g) => (
-              <option key={g} value={g} />
-            ))}
-          </datalist>
-        </label>
+          {matchingGenres.length > 0 && (
+            <div className="inline-suggest-row">
+              {matchingGenres.map((g) => (
+                <button
+                  key={g}
+                  type="button"
+                  className="suggest-chip"
+                  onMouseDown={(e) => {
+                    e.preventDefault();
+                    setGenre(g);
+                    setFocusedField(null);
+                  }}
+                >
+                  {g}
+                </button>
+              ))}
+            </div>
+          )}
+        </div>
 
         <label className="meta-field">
           <span className="tiny muted row gap-1">
             <KeyRound size={12} /> Tonart
           </span>
-          <input
-            type="text"
-            list="musiscan-keys"
-            value={musicalKey}
-            onChange={(e) => setMusicalKey(e.target.value)}
-            placeholder="z. B. e-Moll, C-Dur…"
-          />
-          <datalist id="musiscan-keys">
-            {COMMON_KEYS.map((k) => (
-              <option key={k} value={k} />
-            ))}
-          </datalist>
+          <select value={musicalKey} onChange={(e) => setMusicalKey(e.target.value)}>
+            <option value="">— Keine Angabe —</option>
+            {musicalKey && !ALL_KEYS.includes(musicalKey) && (
+              <option value={musicalKey}>{musicalKey}</option>
+            )}
+            <optgroup label="Dur">
+              {DUR_KEYS.map((k) => (
+                <option key={k} value={k}>
+                  {k}
+                </option>
+              ))}
+            </optgroup>
+            <optgroup label="Moll">
+              {MOLL_KEYS.map((k) => (
+                <option key={k} value={k}>
+                  {k}
+                </option>
+              ))}
+            </optgroup>
+          </select>
         </label>
 
         <label className="meta-field">

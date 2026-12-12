@@ -738,6 +738,33 @@ export const localStore = {
   getMergedMusicXmlUrl: (projectId: string) => getBlobUrl(`merged_xml:${projectId}`),
   getMergedMidiUrl: (projectId: string) => getBlobUrl(`merged_mid:${projectId}`),
 
+  async getPageImageBlob(projectId: string, pageId: string): Promise<Blob | null> {
+    return (await idbGet<Blob>(STORE_BLOBS, `img:${projectId}:${pageId}`)) ?? null;
+  },
+
+  async replacePageImage(projectId: string, pageId: string, newBlob: Blob): Promise<ProjectInfo> {
+    const project = await idbGet<ProjectInfo>(STORE_PROJECTS, projectId);
+    if (!project) throw new Error('Projekt nicht gefunden.');
+    const page = project.pages.find((p) => p.id === pageId);
+    if (!page) throw new Error('Seite nicht gefunden.');
+
+    const key = `img:${projectId}:${pageId}`;
+    invalidateBlobUrl(key);
+    await idbPut(STORE_BLOBS, newBlob, key);
+
+    try {
+      const bmp = await createImageBitmap(newBlob);
+      page.width = bmp.width;
+      page.height = bmp.height;
+      bmp.close();
+    } catch {
+      // ignore dimension update failure
+    }
+    project.updated_at = new Date().toISOString();
+    await idbPut(STORE_PROJECTS, project);
+    return project;
+  },
+
   async getMergedMusicXmlText(projectId: string): Promise<string | null> {
     const blob = await idbGet<Blob>(STORE_BLOBS, `merged_xml:${projectId}`);
     return blob ? await blob.text() : null;

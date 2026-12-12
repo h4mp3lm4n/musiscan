@@ -38,6 +38,8 @@ import {
   LayoutGrid,
   List,
   Download,
+  Crop,
+  Check,
 } from 'lucide-react';
 import { api, getBackendOrigin, setBackendOrigin } from './api';
 import { localStore } from './browser/localStore';
@@ -45,9 +47,20 @@ import { forscoreStore } from './browser/forscoreStore';
 import { parseSetlistBundle, serializeSetlistBundle } from './browser/scoreTools';
 import { isTauriNative, type OmrCvProgress } from './native/tauriBridge';
 import { CameraModal } from './components/CameraModal';
+import {
+  ImageCropEnhanceEditor,
+  type ImageCropEnhanceState,
+} from './components/ImageCropEnhanceEditor';
 import { ProjectMetadataEditor } from './components/ProjectMetadataEditor';
 import { ScorePreview, type OriginalPageAsset } from './components/ScorePreview';
 import { ScanProgressOverlay, type LiveCvState } from './components/ScanProgressOverlay';
+import {
+  DEFAULT_ENHANCE,
+  DEFAULT_QUAD_CORNERS,
+  DEFAULT_RECT_CROP,
+  processPageImageBlob,
+} from './utils/imageEnhance';
+import { usePinchZoom } from './utils/usePinchZoom';
 import type {
   EngineMode,
   GroupByMode,
@@ -124,6 +137,19 @@ export const App: React.FC = () => {
   const [showProjectPicker, setShowProjectPicker] = useState(false);
   const [lightboxPageIdx, setLightboxPageIdx] = useState<number | null>(null);
   const [lightboxZoom, setLightboxZoom] = useState(1.0);
+  const [showNewProjectForm, setShowNewProjectForm] = useState(false);
+  const [editingPage, setEditingPage] = useState<{
+    projectId: string;
+    page: PageInfo;
+    blob: Blob;
+  } | null>(null);
+  const [pageEditorState, setPageEditorState] = useState<ImageCropEnhanceState>({
+    cropMode: 'rect',
+    rect: DEFAULT_RECT_CROP,
+    quad: DEFAULT_QUAD_CORNERS,
+    enhance: DEFAULT_ENHANCE,
+  });
+  const [savingPageEdit, setSavingPageEdit] = useState(false);
   const [showServerSettings, setShowServerSettings] = useState(false);
   const [backendUrlInput, setBackendUrlInput] = useState(getBackendOrigin());
   const [busyMessage, setBusyMessage] = useState<string | null>(null);
@@ -139,12 +165,25 @@ export const App: React.FC = () => {
   const appendFileInputRef = useRef<HTMLInputElement | null>(null);
   const importInputRef = useRef<HTMLInputElement | null>(null);
   const bundleImportInputRef = useRef<HTMLInputElement | null>(null);
+  const lightboxBodyRef = useRef<HTMLDivElement | null>(null);
+
+  usePinchZoom({
+    ref: lightboxBodyRef,
+    zoom: lightboxZoom,
+    min: 0.6,
+    max: 3.5,
+    enabled: lightboxPageIdx !== null,
+    onZoomChange: setLightboxZoom,
+    rebindKey: lightboxPageIdx !== null,
+  });
   const exitArmedUntilRef = useRef<number>(0);
   const exitHintTimerRef = useRef<number | null>(null);
   const browserExitingRef = useRef<boolean>(false);
   const backStateRef = useRef({
     activeTab,
     cameraMode,
+    editingPage,
+    savingPageEdit,
     lightboxPageIdx,
     deleteConfirmProject,
     isDeletingProject,
@@ -157,6 +196,8 @@ export const App: React.FC = () => {
     backStateRef.current = {
       activeTab,
       cameraMode,
+      editingPage,
+      savingPageEdit,
       lightboxPageIdx,
       deleteConfirmProject,
       isDeletingProject,
@@ -167,6 +208,8 @@ export const App: React.FC = () => {
   }, [
     activeTab,
     cameraMode,
+    editingPage,
+    savingPageEdit,
     lightboxPageIdx,
     deleteConfirmProject,
     isDeletingProject,
@@ -205,6 +248,13 @@ export const App: React.FC = () => {
       if (s.cameraMode !== null) {
         setCameraMode(null);
         clearExitHint();
+        return 'handled';
+      }
+      if (s.editingPage !== null) {
+        if (!s.savingPageEdit) {
+          setEditingPage(null);
+          clearExitHint();
+        }
         return 'handled';
       }
       if (s.lightboxPageIdx !== null) {
@@ -514,6 +564,58 @@ export const App: React.FC = () => {
     if (!activeProject || backendConnected) return;
     const updated = await localStore.updateProjectMusicXml(activeProject.id, xmlText);
     syncProject(updated);
+  };
+
+  const openPageImageEditor = async (page: PageInfo) => {
+    if (!activeProject || backendConnected) return;
+    setErrorBanner(null);
+    try {
+      let blob = await localStore.getPageImageBlob(activeProject.id, page.id);
+      if (!blob && pageImageUrls[page.id]) {
+        const res = await fetch(pageImageUrls[page.id]);
+        blob = await res.blob();
+      }
+      if (!blob) {
+        throw new Error('Originalbild der Seite konnte nicht geladen werden.');
+      }
+      setPageEditorState({
+        cropMode: 'rect',
+        rect: DEFAULT_RECT_CROP,
+        quad: DEFAULT_QUAD_CORNERS,
+        enhance: DEFAULT_ENHANCE,
+      });
+      setEditingPage({ projectId: activeProject.id, page, blob });
+    } catch (err) {
+      setErrorBanner(
+        err instanceof Error ? err.message : 'Bildeditor konnte nicht geöffnet werden.'
+      );
+    }
+  };
+
+  const savePageImageEdit = async (reRecognize: boolean) => {
+    if (!editingPage || savingPageEdit) return;
+    setSavingPageEdit(true);
+    setErrorBanner(null);
+    try {
+      const nextBlob = await processPageImageBlob(editingPage.blob, pageEditorState);
+      const updated = await localStore.replacePageImage(
+        editingPage.projectId,
+        editingPage.page.id,
+        nextBlob
+      );
+      syncProject(updated);
+      const updatedPage = updated.pages.find((p) => p.id === editingPage.page.id);
+      setEditingPage(null);
+      if (reRecognize && updatedPage) {
+        await handleRecognizeSingle(updatedPage);
+      }
+    } catch (err) {
+      setErrorBanner(
+        err instanceof Error ? err.message : 'Zugeschnittenes Bild konnte nicht gespeichert werden.'
+      );
+    } finally {
+      setSavingPageEdit(false);
+    }
   };
 
   const handleExportSetlistBundle = async (sl: SetlistInfo) => {
@@ -1239,30 +1341,36 @@ export const App: React.FC = () => {
       {activeTab === 'library' && (
         <main className="view-scroll">
           <div className="view-container">
-            <section className="card">
+            <section className="card library-header-card">
               <div className="row between wrap gap-2">
-                <div>
-                  <h2>Noten-Bibliothek</h2>
-                  <p className="muted small">
-                    Alle gescannten &amp; importierten Stücke geordnet nach Interpret, Art oder Tags.
-                  </p>
+                <div className="row gap-2">
+                  <h2>Bibliothek</h2>
+                  <span className="badge badge-pending">{projects.length}</span>
                 </div>
                 <div className="row gap-1 wrap">
                   <button
-                    className="btn btn-primary btn-sm"
+                    className="btn btn-primary btn-xs"
                     onClick={() => setActiveTab('scan')}
                   >
-                    <ScanLine size={15} /> Neuer Scan
+                    <ScanLine size={14} /> Neuer Scan
                   </button>
                   <button
-                    className="btn btn-secondary btn-sm"
+                    className="btn btn-secondary btn-xs"
                     onClick={() => importInputRef.current?.click()}
                   >
-                    <Upload size={15} /> Import
+                    <Upload size={14} /> Import
+                  </button>
+                  <button
+                    type="button"
+                    className={`btn btn-secondary btn-xs ${showNewProjectForm ? 'active-chip' : ''}`}
+                    onClick={() => setShowNewProjectForm((v) => !v)}
+                    title="Leeres Projekt anlegen"
+                  >
+                    <FolderPlus size={14} /> <span className="hide-xs">Leer</span>
                   </button>
                   {!backendConnected && (
                     <button
-                      className="btn btn-secondary btn-sm"
+                      className="btn btn-secondary btn-xs"
                       onClick={async () => {
                         setBusyMessage('Demo-Vorlagen werden wiederhergestellt…');
                         try {
@@ -1276,44 +1384,36 @@ export const App: React.FC = () => {
                       }}
                       title="Alle Demo-Vorlagen zurücksetzen"
                     >
-                      <RefreshCw size={14} /> <span className="hide-xs">Demos</span>
+                      <RefreshCw size={13} />
                     </button>
                   )}
                 </div>
               </div>
 
-              <div className="library-toolbar">
-                <div className="search-box" style={{ flex: '1 1 200px' }}>
+              <div className="library-toolbar-compact">
+                <div className="search-box" style={{ flex: '1 1 180px' }}>
                   <Search size={15} className="muted" />
                   <input
                     type="text"
-                    placeholder="Stück, Interpret, Art oder Tag suchen…"
+                    placeholder="Suchen…"
                     value={searchQuery}
                     onChange={(e) => setSearchQuery(e.target.value)}
                   />
                 </div>
 
-                <div className="group-tabs">
-                  {(
-                    [
-                      ['none', 'Alle'],
-                      ['setlist', 'Setlists'],
-                      ['favorites', '★ Favoriten'],
-                      ['artist', 'Komponist'],
-                      ['genre', 'Art'],
-                      ['tag', 'Tags'],
-                    ] as [GroupByMode, string][]
-                  ).map(([mode, label]) => (
-                    <button
-                      key={mode}
-                      type="button"
-                      className={groupBy === mode ? 'active' : ''}
-                      onClick={() => setGroupBy(mode)}
-                    >
-                      {label}
-                    </button>
-                  ))}
-                </div>
+                <select
+                  className="library-group-select"
+                  value={groupBy}
+                  onChange={(e) => setGroupBy(e.target.value as GroupByMode)}
+                  aria-label="Gruppierung und Filter"
+                >
+                  <option value="none">Alle Stücke</option>
+                  <option value="setlist">Setlists</option>
+                  <option value="favorites">★ Favoriten</option>
+                  <option value="artist">Nach Komponist</option>
+                  <option value="genre">Nach Art</option>
+                  <option value="tag">Nach Tags</option>
+                </select>
 
                 {groupBy !== 'setlist' && (
                   <div className="segmented" title="Ansicht wechseln">
@@ -1321,7 +1421,7 @@ export const App: React.FC = () => {
                       type="button"
                       className={libraryLayout === 'list' ? 'active' : ''}
                       onClick={() => setLibraryLayout('list')}
-                      title="forScore-Listenansicht"
+                      title="Listenansicht"
                     >
                       <List size={14} />
                     </button>
@@ -1335,19 +1435,28 @@ export const App: React.FC = () => {
                     </button>
                   </div>
                 )}
+              </div>
 
-                <form onSubmit={handleCreateProject} className="new-project-form">
+              {showNewProjectForm && (
+                <form
+                  onSubmit={(e) => {
+                    void handleCreateProject(e);
+                    setShowNewProjectForm(false);
+                  }}
+                  className="new-project-form"
+                >
                   <input
                     type="text"
-                    placeholder="Leeres Projekt anlegen…"
+                    placeholder="Name für neues leeres Projekt…"
                     value={newProjectName}
                     onChange={(e) => setNewProjectName(e.target.value)}
+                    autoFocus
                   />
-                  <button type="submit" className="btn btn-secondary btn-icon-only" title="Anlegen">
-                    <FolderPlus size={16} />
+                  <button type="submit" className="btn btn-primary btn-xs">
+                    <FolderPlus size={14} /> Anlegen
                   </button>
                 </form>
-              </div>
+              )}
             </section>
 
             {groupBy === 'setlist' ? (
@@ -1841,7 +1950,7 @@ export const App: React.FC = () => {
                   </div>
                 </div>
 
-                <div className="pages-grid">
+                <div className={`pages-grid ${stagedPages.length === 1 ? 'single-page' : ''}`}>
                   {stagedPages.map((sp, idx) => (
                     <div key={sp.id} className="page-card">
                       <div className="page-thumb-wrap">
@@ -2055,7 +2164,7 @@ export const App: React.FC = () => {
                   </div>
                 </div>
               ) : (
-                <div className="pages-grid">
+                <div className={`pages-grid ${activeProject.pages.length === 1 ? 'single-page' : ''}`}>
                   {activeProject.pages.map((page, index) => (
                     <div
                       key={page.id}
@@ -2131,6 +2240,16 @@ export const App: React.FC = () => {
                             </button>
                           </div>
                           <div className="row gap-1">
+                            {!backendConnected && (
+                              <button
+                                className="btn btn-secondary btn-xs"
+                                disabled={!!busyMessage}
+                                onClick={() => void openPageImageEditor(page)}
+                                title="Bild nachträglich zuschneiden & Schatten/Kontrast anpassen"
+                              >
+                                <Crop size={12} /> <span className="hide-xs">Zuschnitt</span>
+                              </button>
+                            )}
                             <button
                               className="btn btn-secondary btn-xs"
                               disabled={!!busyMessage || !activeEngineInfo?.available}
@@ -2359,6 +2478,19 @@ export const App: React.FC = () => {
                   </button>
                 </>
               )}
+              {!backendConnected && activeProject && (
+                <button
+                  className="btn btn-secondary btn-xs"
+                  onClick={() => {
+                    const p = activeProject.pages[lightboxPageIdx];
+                    setLightboxPageIdx(null);
+                    if (p) void openPageImageEditor(p);
+                  }}
+                  title="Seite zuschneiden & optimieren"
+                >
+                  <Crop size={14} /> <span className="hide-xs">Zuschnitt</span>
+                </button>
+              )}
               <button
                 className="btn btn-secondary btn-xs"
                 onClick={() => setLightboxPageIdx(null)}
@@ -2367,12 +2499,65 @@ export const App: React.FC = () => {
               </button>
             </div>
           </div>
-          <div className="lightbox-body">
+          <div ref={lightboxBodyRef} className={`lightbox-body ${lightboxZoom <= 1.01 ? 'fit-full' : ''}`}>
             <img
               src={originalPages[lightboxPageIdx].url}
               alt={originalPages[lightboxPageIdx].filename}
-              style={{ width: `${Math.round(lightboxZoom * 100)}%`, maxWidth: 'none' }}
+              className={lightboxZoom <= 1.01 ? 'lightbox-img-fit' : ''}
+              style={
+                lightboxZoom <= 1.01
+                  ? undefined
+                  : { width: `${Math.round(lightboxZoom * 100)}%`, maxWidth: 'none' }
+              }
             />
+          </div>
+        </div>
+      )}
+
+      {/* Retroactive Page Crop & Shadow/Contrast Editor Modal */}
+      {editingPage && (
+        <div className="camera-fullscreen">
+          <div className="camera-top-bar">
+            <div className="row gap-2" style={{ minWidth: 0 }}>
+              <Crop size={18} className="text-sky" />
+              <strong className="truncate">Bild zuschneiden · {editingPage.page.filename}</strong>
+            </div>
+            <button
+              type="button"
+              className="btn btn-secondary btn-xs"
+              disabled={savingPageEdit}
+              onClick={() => setEditingPage(null)}
+            >
+              <X size={16} /> Abbrechen
+            </button>
+          </div>
+
+          <div className="camera-viewport-lg">
+            <ImageCropEnhanceEditor
+              sourceBlob={editingPage.blob}
+              state={pageEditorState}
+              onChange={setPageEditorState}
+              disabled={savingPageEdit}
+            />
+          </div>
+
+          <div className="camera-bottom-bar" style={{ justifyContent: 'flex-end', gap: '0.5rem' }}>
+            <button
+              type="button"
+              className="btn btn-secondary btn-sm"
+              disabled={savingPageEdit}
+              onClick={() => void savePageImageEdit(false)}
+            >
+              <Check size={15} /> {savingPageEdit ? 'Speichere…' : 'Nur speichern'}
+            </button>
+            <button
+              type="button"
+              className="btn btn-primary btn-sm"
+              disabled={savingPageEdit}
+              onClick={() => void savePageImageEdit(true)}
+            >
+              <RefreshCw size={15} /> Speichern &amp; neu scannen
+            </button>
           </div>
         </div>
       )}

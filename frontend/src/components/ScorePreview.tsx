@@ -49,6 +49,7 @@ import {
   type EditableXmlNote,
   type MeasureNoteEditAction,
 } from '../browser/scoreTools';
+import { usePinchZoom } from '../utils/usePinchZoom';
 import type { AnnotationStroke } from '../types';
 
 type InstrumentId =
@@ -275,6 +276,7 @@ export const ScorePreview: React.FC<ScorePreviewProps> = ({
   const stageRef = useRef<HTMLDivElement | null>(null);
   const containerRef = useRef<HTMLDivElement | null>(null);
   const scoreScrollRef = useRef<HTMLDivElement | null>(null);
+  const scanScrollRef = useRef<HTMLDivElement | null>(null);
   const osmdRef = useRef<OpenSheetMusicDisplay | null>(null);
   const stepsRef = useRef<PlaybackStep[]>([]);
   const totalBeatsRef = useRef<number>(0);
@@ -316,6 +318,8 @@ export const ScorePreview: React.FC<ScorePreviewProps> = ({
   const audibleStaffKeysRef = useRef<Set<number>>(new Set());
   const [zoomMode, setZoomMode] = useState<'auto' | 'manual'>('auto');
   const [zoom, setZoom] = useState(() => computeSmartZoom(window.innerWidth));
+  const [scanZoom, setScanZoom] = useState(1.0);
+  const [liveScoreScale, setLiveScoreScale] = useState(1);
 
   // Transposition & Rehearsal studio states
   const [transposeSemitones, setTransposeSemitones] = useState(0);
@@ -334,6 +338,32 @@ export const ScorePreview: React.FC<ScorePreviewProps> = ({
 
   // Stift-Annotationen (normalized 0..1000)
   const [drawTool, setDrawTool] = useState<'off' | 'red' | 'blue' | 'highlight' | 'eraser'>('off');
+
+  usePinchZoom({
+    ref: scoreScrollRef,
+    zoom,
+    min: 0.4,
+    max: 1.8,
+    enabled: displayMode !== 'scan' && drawTool === 'off',
+    commitOnEnd: true,
+    onLiveScale: setLiveScoreScale,
+    onZoomChange: (nextZ) => {
+      setZoomMode('manual');
+      setZoom(nextZ);
+    },
+    rebindKey: `${displayMode}-${!!musicXmlUrl}`,
+  });
+
+  usePinchZoom({
+    ref: scanScrollRef,
+    zoom: scanZoom,
+    min: 0.6,
+    max: 3.0,
+    enabled: (displayMode === 'scan' || displayMode === 'split') && drawTool === 'off',
+    commitOnEnd: false,
+    onZoomChange: setScanZoom,
+    rebindKey: `${displayMode}-${hasOriginal}-${scanPageIdx}`,
+  });
   const [annotations, setAnnotations] = useState<AnnotationStroke[]>(() =>
     projectId ? forscoreStore.getAnnotations(projectId) : []
   );
@@ -1627,6 +1657,10 @@ export const ScorePreview: React.FC<ScorePreviewProps> = ({
   };
 
   const handleZoomSelect = (val: string) => {
+    if (displayMode === 'scan') {
+      setScanZoom(val === 'auto' ? 1.0 : Math.max(0.6, Math.min(2.8, parseFloat(val))));
+      return;
+    }
     if (val === 'auto') {
       setZoomMode('auto');
       const w = stageRef.current?.clientWidth || window.innerWidth;
@@ -1638,6 +1672,10 @@ export const ScorePreview: React.FC<ScorePreviewProps> = ({
   };
 
   const nudgeZoom = (delta: number) => {
+    if (displayMode === 'scan') {
+      setScanZoom((z) => Math.max(0.6, Math.min(2.8, +(z + delta).toFixed(2))));
+      return;
+    }
     setZoomMode('manual');
     setZoom((z) => Math.max(0.45, Math.min(1.8, +(z + delta).toFixed(2))));
   };
@@ -1770,11 +1808,21 @@ export const ScorePreview: React.FC<ScorePreviewProps> = ({
               </button>
               <select
                 className="zoom-select hide-xs"
-                value={zoomMode === 'auto' ? 'auto' : String(zoom)}
+                value={
+                  displayMode === 'scan'
+                    ? scanZoom <= 1.01
+                      ? 'auto'
+                      : String(scanZoom)
+                    : zoomMode === 'auto'
+                      ? 'auto'
+                      : String(zoom)
+                }
                 onChange={(e) => handleZoomSelect(e.target.value)}
                 title="Zoomstufe wählen"
               >
-                <option value="auto">Auto ({Math.round(zoom * 100)}%)</option>
+                <option value="auto">
+                  Auto ({Math.round((displayMode === 'scan' ? scanZoom : zoom) * 100)}%)
+                </option>
                 {ZOOM_PRESETS.map((p) => (
                   <option key={p} value={String(p)}>
                     {Math.round(p * 100)}%
@@ -2511,13 +2559,22 @@ export const ScorePreview: React.FC<ScorePreviewProps> = ({
           </div>
         )}
         {(displayMode === 'scan' || displayMode === 'split') && currentOriginalPage && (
-          <div className="scan-canvas-wrap">
-            <div className="score-surface-box">
+          <div
+            ref={scanScrollRef}
+            className={`scan-canvas-wrap ${displayMode === 'scan' && scanZoom <= 1.01 ? 'scan-fit' : ''}`}
+          >
+            <div
+              className={`score-surface-box ${displayMode === 'scan' && scanZoom <= 1.01 ? 'scan-fit-box' : ''}`}
+            >
               <img
                 src={currentOriginalPage.url}
                 alt={currentOriginalPage.filename}
-                className="scan-zoom-img"
-                style={{ width: `${Math.round(zoom * 100)}%` }}
+                className={`scan-zoom-img ${displayMode === 'scan' && scanZoom <= 1.01 ? 'fit-full' : ''}`}
+                style={
+                  displayMode === 'scan' && scanZoom <= 1.01
+                    ? undefined
+                    : { width: `${Math.round((displayMode === 'scan' ? scanZoom : zoom) * 100)}%` }
+                }
               />
               {displayMode === 'scan' && (annotations.length > 0 || drawTool !== 'off') && (
                 <svg
@@ -2556,7 +2613,14 @@ export const ScorePreview: React.FC<ScorePreviewProps> = ({
               </div>
             )}
             {error && <div className="alert-error">{error}</div>}
-            <div className="score-surface-box">
+            <div
+              className="score-surface-box"
+              style={
+                liveScoreScale !== 1
+                  ? { transform: `scale(${liveScoreScale})`, transformOrigin: 'top center' }
+                  : undefined
+              }
+            >
               <div
                 ref={containerRef}
                 className="osmd-container clickable-score"
