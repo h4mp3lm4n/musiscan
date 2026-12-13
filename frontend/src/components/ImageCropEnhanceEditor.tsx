@@ -51,6 +51,7 @@ export const ImageCropEnhanceEditor: React.FC<ImageCropEnhanceEditorProps> = ({
       state.enhance.shadowRemoval > 0 ||
       state.enhance.contrast !== 0 ||
       (state.enhance.sharpen ?? 0) > 0 ||
+      !!state.enhance.dewarp ||
       Math.abs(state.enhance.fineAngle ?? 0) > 0.05 ||
       state.enhance.grayscale
   );
@@ -210,6 +211,7 @@ export const ImageCropEnhanceEditor: React.FC<ImageCropEnhanceEditorProps> = ({
     state.enhance.shadowRemoval > 0 ||
     state.enhance.contrast !== 0 ||
     sharpenVal > 0 ||
+    !!state.enhance.dewarp ||
     Math.abs(fineAngle) > 0.05 ||
     state.enhance.grayscale;
 
@@ -408,6 +410,15 @@ export const ImageCropEnhanceEditor: React.FC<ImageCropEnhanceEditorProps> = ({
               title="Notenlinien automatisch exakt begradigen"
             >
               <Compass size={12} /> Begradigen
+            </button>
+            <button
+              type="button"
+              className={`btn btn-xs ${state.enhance.dewarp ? 'btn-primary' : 'btn-secondary'}`}
+              disabled={disabled}
+              onClick={() => setEnhance({ dewarp: !state.enhance.dewarp })}
+              title="Gekrümmte Buchseiten & gebogene Notenzeilen anhand der Notenlinien entzerren"
+            >
+              Wölbung
             </button>
             {state.cropMode !== 'none' && (
               <button

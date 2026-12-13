@@ -856,4 +856,53 @@ export const localStore = {
     });
     return this.updateProjectMusicXml(proj.id, xmlText);
   },
+
+  async importProjectPagesFromDataUrls(
+    projectId: string,
+    pages: Array<{ filename: string; dataUrl: string }>
+  ): Promise<ProjectInfo> {
+    const project = await idbGet<ProjectInfo>(STORE_PROJECTS, projectId);
+    if (!project) throw new Error('Projekt nicht gefunden.');
+
+    for (const p of pages) {
+      try {
+        const res = await fetch(p.dataUrl);
+        const blob = await res.blob();
+        const pageId = uid(8);
+        await idbPut(STORE_BLOBS, blob, `img:${projectId}:${pageId}`);
+        let width = 0;
+        let height = 0;
+        try {
+          const bmp = await createImageBitmap(blob);
+          width = bmp.width;
+          height = bmp.height;
+          bmp.close();
+        } catch {
+          // ignore
+        }
+        project.pages.push({
+          id: pageId,
+          filename: p.filename || `Seite_${project.pages.length + 1}.jpg`,
+          order: project.pages.length,
+          status: project.has_merged_musicxml ? 'done' : 'pending',
+          engine_used: null,
+          error_message: null,
+          duration_sec: null,
+          note_count: 0,
+          measure_count: 0,
+          has_musicxml: false,
+          has_midi: false,
+          width,
+          height,
+          created_at: new Date().toISOString().slice(0, 19),
+        });
+      } catch {
+        // skip unreadable archived page
+      }
+    }
+
+    project.updated_at = new Date().toISOString();
+    await idbPut(STORE_PROJECTS, project);
+    return project;
+  },
 };

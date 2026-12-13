@@ -1,8 +1,27 @@
-import type { AnnotationStroke, ProjectInfo, SetlistInfo } from '../types';
+import type {
+  AnnotationLayer,
+  AnnotationStamp,
+  AnnotationStroke,
+  ProjectInfo,
+  ScoreBookmark,
+  ScoreJumpLink,
+  SetlistInfo,
+} from '../types';
 
 const SETLISTS_KEY = 'musiscan_setlists_v1';
 const EXTRAS_KEY = 'musiscan_forscore_meta_v1';
 const ANNOTATIONS_KEY = 'musiscan_annotations_v1';
+const STAMPS_KEY = 'musiscan_stamps_v1';
+const LINKS_KEY = 'musiscan_links_v1';
+const BOOKMARKS_KEY = 'musiscan_bookmarks_v1';
+const LAYERS_KEY = 'musiscan_annotation_layers_v1';
+
+export const MAX_ANNOTATION_LAYERS = 6;
+
+export const DEFAULT_ANNOTATION_LAYERS: AnnotationLayer[] = [
+  { id: 1, name: 'Ebene 1', visible: true },
+  { id: 2, name: 'Ebene 2', visible: true },
+];
 
 export interface ProjectForScoreMeta {
   favorite?: boolean;
@@ -140,6 +159,13 @@ export const forscoreStore = {
       delete allAnn[projectId];
       writeJson(ANNOTATIONS_KEY, allAnn);
     }
+    for (const storeKey of [STAMPS_KEY, LINKS_KEY, BOOKMARKS_KEY, LAYERS_KEY]) {
+      const m = readJson<Record<string, unknown[]>>(storeKey, {});
+      if (projectId in m) {
+        delete m[projectId];
+        writeJson(storeKey, m);
+      }
+    }
     const now = new Date().toISOString().slice(0, 19);
     const list = this.listSetlists().map((s) =>
       s.project_ids.includes(projectId)
@@ -182,5 +208,59 @@ export const forscoreStore = {
       delete all[projectId];
       writeJson(ANNOTATIONS_KEY, all);
     }
+  },
+
+  // ---- Annotation Stamps (text, dynamics, fingerings) ----
+  getStamps(projectId: string): AnnotationStamp[] {
+    const all = readJson<Record<string, AnnotationStamp[]>>(STAMPS_KEY, {});
+    return Array.isArray(all[projectId]) ? all[projectId] : [];
+  },
+
+  saveStamps(projectId: string, stamps: AnnotationStamp[]): void {
+    const all = readJson<Record<string, AnnotationStamp[]>>(STAMPS_KEY, {});
+    all[projectId] = stamps;
+    writeJson(STAMPS_KEY, all);
+  },
+
+  // ---- Interactive Page Jump Links (D.S., Coda, Repeats) ----
+  getJumpLinks(projectId: string): ScoreJumpLink[] {
+    const all = readJson<Record<string, ScoreJumpLink[]>>(LINKS_KEY, {});
+    return Array.isArray(all[projectId]) ? all[projectId] : [];
+  },
+
+  saveJumpLinks(projectId: string, links: ScoreJumpLink[]): void {
+    const all = readJson<Record<string, ScoreJumpLink[]>>(LINKS_KEY, {});
+    all[projectId] = links;
+    writeJson(LINKS_KEY, all);
+  },
+
+  // ---- Multi-page Bookmarks / Pieces in a Songbook ----
+  getBookmarks(projectId: string): ScoreBookmark[] {
+    const all = readJson<Record<string, ScoreBookmark[]>>(BOOKMARKS_KEY, {});
+    return Array.isArray(all[projectId]) ? all[projectId] : [];
+  },
+
+  saveBookmarks(projectId: string, bookmarks: ScoreBookmark[]): void {
+    const all = readJson<Record<string, ScoreBookmark[]>>(BOOKMARKS_KEY, {});
+    all[projectId] = bookmarks;
+    writeJson(BOOKMARKS_KEY, all);
+  },
+
+  // ---- Named annotation layers (forScore-style: e.g. "Dirigent", "Probe", "Fingersätze") ----
+  getLayers(projectId: string): AnnotationLayer[] {
+    const all = readJson<Record<string, AnnotationLayer[]>>(LAYERS_KEY, {});
+    const list = all[projectId];
+    if (!Array.isArray(list) || list.length === 0) {
+      return DEFAULT_ANNOTATION_LAYERS.map((l) => ({ ...l }));
+    }
+    return list
+      .filter((l) => l && typeof l.id === 'number')
+      .map((l) => ({ id: l.id, name: String(l.name || `Ebene ${l.id}`), visible: l.visible !== false }));
+  },
+
+  saveLayers(projectId: string, layers: AnnotationLayer[]): void {
+    const all = readJson<Record<string, AnnotationLayer[]>>(LAYERS_KEY, {});
+    all[projectId] = layers;
+    writeJson(LAYERS_KEY, all);
   },
 };

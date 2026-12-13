@@ -8,6 +8,7 @@ import {
   ZapOff,
   RectangleVertical,
   RectangleHorizontal,
+  ScanLine,
 } from 'lucide-react';
 import {
   ImageCropEnhanceEditor,
@@ -16,9 +17,11 @@ import {
 import {
   DEFAULT_QUAD_CORNERS,
   DEFAULT_RECT_CROP,
+  detectLiveSheetRect,
   loadSavedEnhanceSettings,
   processPageImageBlob,
   saveEnhanceSettings,
+  type RectCrop,
 } from '../utils/imageEnhance';
 
 interface CameraModalProps {
@@ -46,6 +49,9 @@ export const CameraModal: React.FC<CameraModalProps> = ({
   const [croppedBlob, setCroppedBlob] = useState<Blob | null>(null);
   const [fullBlob, setFullBlob] = useState<Blob | null>(null);
   const [useFrameCrop, setUseFrameCrop] = useState(true);
+  const [autoScanEnabled, setAutoScanEnabled] = useState(false);
+  const [liveSheetRect, setLiveSheetRect] = useState<RectCrop | null>(null);
+  const [liveStableTicks, setLiveStableTicks] = useState(0);
   const [saving, setSaving] = useState(false);
   const [pagesAdded, setPagesAdded] = useState(initialPagesCount);
 
@@ -139,7 +145,7 @@ export const CameraModal: React.FC<CameraModalProps> = ({
     }
   };
 
-  const takePhoto = () => {
+  const captureWithRect = (customRect?: RectCrop) => {
     const video = videoRef.current;
     const canvas = canvasRef.current;
     if (!video || !canvas) return;
@@ -162,6 +168,8 @@ export const CameraModal: React.FC<CameraModalProps> = ({
           setFullBlob(rawFullBlob);
           setCroppedBlob(nextCropped);
           setUseFrameCrop(true);
+          setLiveSheetRect(null);
+          setLiveStableTicks(0);
           setEditorState((prev) => ({
             ...prev,
             cropMode: 'none',
@@ -171,7 +179,14 @@ export const CameraModal: React.FC<CameraModalProps> = ({
           stopStream();
         };
 
-        if (fRect && vRect.width > 0 && vRect.height > 0 && fRect.width > 20 && fRect.height > 20) {
+        let cropPx: { sx: number; sy: number; sw: number; sh: number } | null = null;
+        if (customRect) {
+          const sx = Math.max(0, Math.floor((customRect.x - 0.02) * vw));
+          const sy = Math.max(0, Math.floor((customRect.y - 0.02) * vh));
+          const sw = Math.min(vw - sx, Math.ceil((customRect.w + 0.04) * vw));
+          const sh = Math.min(vh - sy, Math.ceil((customRect.h + 0.04) * vh));
+          if (sw >= 64 && sh >= 64) cropPx = { sx, sy, sw, sh };
+        } else if (fRect && vRect.width > 0 && vRect.height > 0 && fRect.width > 20 && fRect.height > 20) {
           // Exact object-fit: cover mapping from displayed video rect to native sensor pixels + 2% bleed
           const scale = Math.max(vRect.width / vw, vRect.height / vh);
           const offsetX = (vw * scale - vRect.width) / 2;
@@ -185,21 +200,22 @@ export const CameraModal: React.FC<CameraModalProps> = ({
           const sy = Math.max(0, Math.floor(rawY - rawH * 0.02));
           const sw = Math.min(vw - sx, Math.ceil(rawW * 1.04));
           const sh = Math.min(vh - sy, Math.ceil(rawH * 1.04));
+          if (sw >= 64 && sh >= 64) cropPx = { sx, sy, sw, sh };
+        }
 
-          if (sw >= 64 && sh >= 64) {
-            const cropCanvas = document.createElement('canvas');
-            cropCanvas.width = sw;
-            cropCanvas.height = sh;
-            const cCtx = cropCanvas.getContext('2d');
-            if (cCtx) {
-              cCtx.drawImage(canvas, sx, sy, sw, sh, 0, 0, sw, sh);
-              cropCanvas.toBlob(
-                (frameBlob) => finishCapture(frameBlob),
-                'image/jpeg',
-                0.94
-              );
-              return;
-            }
+        if (cropPx) {
+          const cropCanvas = document.createElement('canvas');
+          cropCanvas.width = cropPx.sw;
+          cropCanvas.height = cropPx.sh;
+          const cCtx = cropCanvas.getContext('2d');
+          if (cCtx) {
+            cCtx.drawImage(canvas, cropPx.sx, cropPx.sy, cropPx.sw, cropPx.sh, 0, 0, cropPx.sw, cropPx.sh);
+            cropCanvas.toBlob(
+              (frameBlob) => finishCapture(frameBlob),
+              'image/jpeg',
+              0.94
+            );
+            return;
           }
         }
         finishCapture(null);
@@ -208,6 +224,68 @@ export const CameraModal: React.FC<CameraModalProps> = ({
       0.94
     );
   };
+
+  const takePhoto = () => {
+    captureWithRect(autoScanEnabled && liveSheetRect ? liveSheetRect : undefined);
+  };
+
+  // Real-time Auto-Scan sheet detection + auto-trigger once sheet stays stable for ~1s
+  useEffect(() => {
+    if (!autoScanEnabled || activeBlob || error) {
+      setLiveSheetRect(null);
+      setLiveStableTicks(0);
+      return;
+    }
+
+    const scratch = document.createElement('canvas');
+    let prevRect: RectCrop | null = null;
+    let streak = 0;
+
+    const timer = window.setInterval(() => {
+      const video = videoRef.current;
+      if (!video || video.videoWidth < 64 || video.videoHeight < 64) return;
+      const vw = video.videoWidth;
+      const vh = video.videoHeight;
+      const sw = 180;
+      const sh = Math.max(80, Math.round((vh * sw) / vw));
+      scratch.width = sw;
+      scratch.height = sh;
+      const ctx = scratch.getContext('2d', { willReadFrequently: true });
+      if (!ctx) return;
+      ctx.drawImage(video, 0, 0, sw, sh);
+
+      const res = detectLiveSheetRect(scratch);
+      if (!res.found) {
+        prevRect = null;
+        streak = 0;
+        setLiveSheetRect(null);
+        setLiveStableTicks(0);
+        return;
+      }
+
+      if (
+        prevRect &&
+        Math.abs(res.rect.x - prevRect.x) < 0.028 &&
+        Math.abs(res.rect.y - prevRect.y) < 0.028 &&
+        Math.abs(res.rect.w - prevRect.w) < 0.032 &&
+        Math.abs(res.rect.h - prevRect.h) < 0.032
+      ) {
+        streak += 1;
+      } else {
+        streak = 1;
+      }
+      prevRect = res.rect;
+      setLiveSheetRect(res.rect);
+      setLiveStableTicks(streak);
+
+      if (streak >= 4) {
+        window.clearInterval(timer);
+        captureWithRect(res.rect);
+      }
+    }, 260);
+
+    return () => window.clearInterval(timer);
+  }, [autoScanEnabled, activeBlob, error]);
 
   const retake = () => {
     setCroppedBlob(null);
@@ -257,6 +335,17 @@ export const CameraModal: React.FC<CameraModalProps> = ({
         </div>
 
         <div className="row gap-1">
+          {!activeBlob && (
+            <button
+              type="button"
+              className={`btn btn-xs ${autoScanEnabled ? 'btn-primary' : 'btn-secondary'}`}
+              onClick={() => setAutoScanEnabled((v) => !v)}
+              title="Blatt automatisch erkennen, einrahmen und nach ruhigem Halten aufnehmen"
+            >
+              <ScanLine size={15} />
+              <span>{autoScanEnabled ? 'Auto AN' : 'Auto-Scan'}</span>
+            </button>
+          )}
           {!activeBlob && torchSupported && (
             <button
               type="button"
@@ -314,20 +403,41 @@ export const CameraModal: React.FC<CameraModalProps> = ({
         ) : (
           <>
             <video ref={videoRef} autoPlay playsInline muted className="camera-video-lg" />
-            <div className="a4-guide-backdrop" aria-hidden="true">
-              <div ref={a4FrameRef} className={`a4-frame ${a4Orientation}`}>
-                <span className="a4-corner tl" />
-                <span className="a4-corner tr" />
-                <span className="a4-corner bl" />
-                <span className="a4-corner br" />
-                <span className="a4-grid-h" style={{ top: '25%' }} />
-                <span className="a4-grid-h" style={{ top: '50%' }} />
-                <span className="a4-grid-h" style={{ top: '75%' }} />
-                <span className="a4-grid-v" style={{ left: '33.33%' }} />
-                <span className="a4-grid-v" style={{ left: '66.66%' }} />
-                <span className="a4-center-cross" />
+            {autoScanEnabled ? (
+              <div className="auto-scan-overlay" aria-hidden="true">
+                {liveSheetRect && (
+                  <div
+                    className="live-sheet-box"
+                    style={{
+                      left: `${liveSheetRect.x * 100}%`,
+                      top: `${liveSheetRect.y * 100}%`,
+                      width: `${liveSheetRect.w * 100}%`,
+                      height: `${liveSheetRect.h * 100}%`,
+                    }}
+                  />
+                )}
+                <div className="auto-scan-status">
+                  {liveSheetRect
+                    ? `Blatt erkannt – ruhig halten (${Math.min(4, liveStableTicks)}/4)…`
+                    : 'Notenblatt ins Bild halten…'}
+                </div>
               </div>
-            </div>
+            ) : (
+              <div className="a4-guide-backdrop" aria-hidden="true">
+                <div ref={a4FrameRef} className={`a4-frame ${a4Orientation}`}>
+                  <span className="a4-corner tl" />
+                  <span className="a4-corner tr" />
+                  <span className="a4-corner bl" />
+                  <span className="a4-corner br" />
+                  <span className="a4-grid-h" style={{ top: '25%' }} />
+                  <span className="a4-grid-h" style={{ top: '50%' }} />
+                  <span className="a4-grid-h" style={{ top: '75%' }} />
+                  <span className="a4-grid-v" style={{ left: '33.33%' }} />
+                  <span className="a4-grid-v" style={{ left: '66.66%' }} />
+                  <span className="a4-center-cross" />
+                </div>
+              </div>
+            )}
           </>
         )}
         <canvas ref={canvasRef} style={{ display: 'none' }} />

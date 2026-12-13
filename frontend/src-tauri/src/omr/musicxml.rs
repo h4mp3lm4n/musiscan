@@ -1610,6 +1610,8 @@ fn primary_beam_levels(ev: &TimedChordEvent) -> u8 {
 
 fn convert_slurs_to_ties(measures: &mut [Vec<MeasureItem>]) {
     let mut prev_by_voice: HashMap<(u8, u8), Vec<(usize, usize)>> = HashMap::new();
+    // Track whether a slur was opened earlier in the same voice (before the immediately preceding chord)
+    let mut prior_open_slur: HashMap<(u8, u8), bool> = HashMap::new();
 
     for m_idx in 0..measures.len() {
         let mut events: Vec<Vec<(usize, usize)>> = Vec::new();
@@ -1623,43 +1625,110 @@ fn convert_slurs_to_ties(measures: &mut [Vec<MeasureItem>]) {
             }
         }
 
-        for ev in events {
+        // Collect all pitched events in linear order per measure to check if a slur closes later
+        for ev_idx in 0..events.len() {
+            let ev = &events[ev_idx];
             let (fm, fi) = ev[0];
             let key = match &measures[fm][fi] {
                 MeasureItem::Note(n) => (n.staff, n.voice),
                 _ => continue,
             };
+
+            let has_earlier_open_slur = *prior_open_slur.get(&key).unwrap_or(&false);
+
             if let Some(before) = prev_by_voice.get(&key).cloned() {
                 for &(bm, bi) in &before {
-                    let (has_start, pitch) = match &measures[bm][bi] {
-                        MeasureItem::Note(n) => (n.slur_start, n.pitch),
-                        _ => (false, None),
+                    let (has_start, prev_stop, pitch) = match &measures[bm][bi] {
+                        MeasureItem::Note(n) => (n.slur_start, n.slur_stop, n.pitch),
+                        _ => (false, false, None),
                     };
-                    if !has_start || pitch.is_none() {
+                    if pitch.is_none() {
                         continue;
                     }
+
+                    // Priority 1: Classic same-pitch slurStart -> slurStop
                     let mut matched_after: Option<(usize, usize)> = None;
-                    for &(am, ai) in &ev {
-                        if let MeasureItem::Note(ref an) = measures[am][ai] {
-                            if an.pitch == pitch && an.slur_stop {
-                                matched_after = Some((am, ai));
-                                break;
+                    let mut clear_after_stop = false;
+                    let mut clear_before_start = false;
+
+                    if has_start {
+                        for &(am, ai) in ev {
+                            if let MeasureItem::Note(ref an) = measures[am][ai] {
+                                if an.pitch == pitch && an.slur_stop {
+                                    matched_after = Some((am, ai));
+                                    clear_before_start = true;
+                                    clear_after_stop = true;
+                                    break;
+                                }
+                            }
+                        }
+
+                        // Priority 2: Unclosed slurStart across a barline OR before any next slurStop in same measure
+                        if matched_after.is_none() {
+                            for &(am, ai) in ev {
+                                if let MeasureItem::Note(ref an) = measures[am][ai] {
+                                    if an.pitch == pitch && !an.slur_start {
+                                        let crosses_bar = bm != am;
+                                        let closes_soon_on_other_pitch = (ev_idx + 1..events.len()).any(|k| {
+                                            events[k].iter().any(|&(lm, li)| {
+                                                matches!(&measures[lm][li], MeasureItem::Note(ln) if ln.staff == key.0 && ln.voice == key.1 && ln.slur_stop)
+                                            })
+                                        });
+                                        if crosses_bar || !closes_soon_on_other_pitch {
+                                            matched_after = Some((am, ai));
+                                            clear_before_start = true;
+                                            break;
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    } else if !has_earlier_open_slur && !prev_stop {
+                        // Priority 3: Orphan slurStop between identical consecutive pitches -> rescued tie!
+                        for &(am, ai) in ev {
+                            if let MeasureItem::Note(ref an) = measures[am][ai] {
+                                if an.pitch == pitch && an.slur_stop && !an.slur_start {
+                                    matched_after = Some((am, ai));
+                                    clear_after_stop = true;
+                                    break;
+                                }
                             }
                         }
                     }
+
                     if let Some((am, ai)) = matched_after {
                         if let MeasureItem::Note(ref mut bn) = measures[bm][bi] {
-                            bn.slur_start = false;
+                            if clear_before_start {
+                                bn.slur_start = false;
+                            }
                             bn.tie_start = true;
                         }
                         if let MeasureItem::Note(ref mut an) = measures[am][ai] {
-                            an.slur_stop = false;
+                            if clear_after_stop {
+                                an.slur_stop = false;
+                            }
                             an.tie_stop = true;
                         }
                     }
                 }
             }
-            prev_by_voice.insert(key, ev);
+
+            // Update `prior_open_slur` based on the `before` chord state now that we're moving past `ev`
+            let mut open_now = *prior_open_slur.get(&key).unwrap_or(&false);
+            if let Some(before) = prev_by_voice.get(&key) {
+                for &(bm, bi) in before {
+                    if let MeasureItem::Note(ref bn) = measures[bm][bi] {
+                        if bn.slur_start {
+                            open_now = true;
+                        }
+                        if bn.slur_stop {
+                            open_now = false;
+                        }
+                    }
+                }
+            }
+            prior_open_slur.insert(key, open_now);
+            prev_by_voice.insert(key, ev.clone());
         }
     }
 }

@@ -1,4 +1,11 @@
-import type { AnnotationStroke } from '../types';
+import type {
+  AnnotationLayer,
+  AnnotationStamp,
+  AnnotationStroke,
+  ProjectInfo,
+  ScoreBookmark,
+  ScoreJumpLink,
+} from '../types';
 
 const STEP_SEMITONES: Record<string, number> = {
   C: 0,
@@ -408,7 +415,8 @@ export type MeasureNoteEditAction =
   | { kind: 'shift'; delta: -1 | 1 }
   | { kind: 'alter'; alter: -1 | 0 | 1 }
   | { kind: 'type'; noteType: 'whole' | 'half' | 'quarter' | 'eighth' | '16th' }
-  | { kind: 'toRest' };
+  | { kind: 'toRest' }
+  | { kind: 'toggleTie' };
 
 export function editMeasureNoteInXml(
   xmlText: string,
@@ -499,6 +507,98 @@ export function editMeasureNoteInXml(
       removeChildByTag(targetNote, 'beam');
       const rest = doc.createElement('rest');
       targetNote.insertBefore(rest, targetNote.firstChild);
+    } else if (action.kind === 'toggleTie') {
+      const hasTieStart = Array.from(targetNote.children).some(
+        (c) => c.tagName === 'tie' && c.getAttribute('type') === 'start'
+      );
+      if (hasTieStart) {
+        for (const c of Array.from(targetNote.children)) {
+          if (c.tagName === 'tie' && c.getAttribute('type') === 'start') {
+            targetNote.removeChild(c);
+          }
+        }
+        const nots = Array.from(targetNote.children).find((c) => c.tagName === 'notations');
+        if (nots) {
+          for (const t of Array.from(nots.children)) {
+            if (t.tagName === 'tied' && t.getAttribute('type') === 'start') {
+              nots.removeChild(t);
+            }
+          }
+        }
+      } else {
+        const tieEl = doc.createElement('tie');
+        tieEl.setAttribute('type', 'start');
+        targetNote.appendChild(tieEl);
+        let nots = Array.from(targetNote.children).find((c) => c.tagName === 'notations');
+        if (!nots) {
+          nots = doc.createElement('notations');
+          targetNote.appendChild(nots);
+        }
+        const tiedEl = doc.createElement('tied');
+        tiedEl.setAttribute('type', 'start');
+        nots.appendChild(tiedEl);
+      }
+
+      // Also toggle matching `stop` on the next same-pitch note in the same part/staff
+      const step =
+        Array.from(pitch.children).find((c) => c.tagName === 'step')?.textContent?.trim() || 'C';
+      const alter = parseInt(
+        Array.from(pitch.children).find((c) => c.tagName === 'alter')?.textContent || '0',
+        10
+      );
+      const oct = parseInt(
+        Array.from(pitch.children).find((c) => c.tagName === 'octave')?.textContent || '4',
+        10
+      );
+      const targetMidi = pitchToMidi(step, alter, oct);
+      const targetStaff =
+        Array.from(targetNote.children).find((c) => c.tagName === 'staff')?.textContent?.trim() ||
+        '1';
+
+      const allNotesInPart = Array.from(
+        targetNote.parentElement?.parentElement?.getElementsByTagName('note') ?? []
+      );
+      const pos = allNotesInPart.indexOf(targetNote);
+      if (pos >= 0) {
+        for (let ni = pos + 1; ni < allNotesInPart.length; ni++) {
+          const cand = allNotesInPart[ni];
+          const cStaff =
+            Array.from(cand.children).find((c) => c.tagName === 'staff')?.textContent?.trim() || '1';
+          if (cStaff !== targetStaff) continue;
+          const cp = Array.from(cand.children).find((c) => c.tagName === 'pitch');
+          if (!cp) break;
+          const cs = Array.from(cp.children).find((c) => c.tagName === 'step')?.textContent?.trim() || 'C';
+          const ca = parseInt(Array.from(cp.children).find((c) => c.tagName === 'alter')?.textContent || '0', 10);
+          const co = parseInt(Array.from(cp.children).find((c) => c.tagName === 'octave')?.textContent || '4', 10);
+          if (pitchToMidi(cs, ca, co) === targetMidi) {
+            if (hasTieStart) {
+              for (const c of Array.from(cand.children)) {
+                if (c.tagName === 'tie' && c.getAttribute('type') === 'stop') cand.removeChild(c);
+              }
+              const cn = Array.from(cand.children).find((c) => c.tagName === 'notations');
+              if (cn) {
+                for (const t of Array.from(cn.children)) {
+                  if (t.tagName === 'tied' && t.getAttribute('type') === 'stop') cn.removeChild(t);
+                }
+              }
+            } else {
+              const t2 = doc.createElement('tie');
+              t2.setAttribute('type', 'stop');
+              cand.appendChild(t2);
+              let cn = Array.from(cand.children).find((c) => c.tagName === 'notations');
+              if (!cn) {
+                cn = doc.createElement('notations');
+                cand.appendChild(cn);
+              }
+              const td2 = doc.createElement('tied');
+              td2.setAttribute('type', 'stop');
+              cn.appendChild(td2);
+            }
+            break;
+          }
+          break;
+        }
+      }
     }
 
     return new XMLSerializer().serializeToString(doc);
@@ -524,6 +624,108 @@ export interface MusiScanSetlistBundle {
     annotations?: AnnotationStroke[];
     musicxml: string | null;
   }>;
+}
+
+export interface MusiScanProjectArchive {
+  format: 'musiscan-project';
+  version: 1;
+  exported_at: string;
+  project: {
+    name: string;
+    artist: string;
+    genre: string;
+    tags: string[];
+    musical_key?: string;
+    difficulty?: number;
+    notes?: string;
+    voice_label?: string;
+    annotations?: AnnotationStroke[];
+    stamps?: AnnotationStamp[];
+    layers?: AnnotationLayer[];
+    jumpLinks?: ScoreJumpLink[];
+    bookmarks?: ScoreBookmark[];
+    musicxml: string | null;
+    pages: Array<{ filename: string; dataUrl: string }>;
+  };
+}
+
+export function serializeProjectArchive(archive: MusiScanProjectArchive): string {
+  return JSON.stringify(archive);
+}
+
+export function parseProjectArchive(text: string): MusiScanProjectArchive {
+  const parsed = JSON.parse(text) as Partial<MusiScanProjectArchive>;
+  if (parsed?.format !== 'musiscan-project' || !parsed.project?.name) {
+    throw new Error('Ungültiges MusiScan-Projektarchiv (.musiscan.json).');
+  }
+  return {
+    format: 'musiscan-project',
+    version: 1,
+    exported_at: String(parsed.exported_at || new Date().toISOString()),
+    project: parsed.project,
+  };
+}
+
+export function exportSetlistCsv(setlistName: string, projects: ProjectInfo[]): string {
+  const esc = (s: string) => `"${String(s || '').replace(/"/g, '""')}"`;
+  const lines = [`# Setlist: ${setlistName}`, 'Nr;Titel;Komponist;Art;Tonart;Besetzung;Takte'];
+  projects.forEach((p, idx) => {
+    lines.push(
+      [
+        String(idx + 1),
+        esc(p.name),
+        esc(p.artist || ''),
+        esc(p.genre || ''),
+        esc(p.musical_key || ''),
+        esc(p.voice_label || ''),
+        String(p.total_measures || 0),
+      ].join(';')
+    );
+  });
+  return '\uFEFF' + lines.join('\r\n');
+}
+
+export function openAnnotatedPrintWindow(
+  title: string,
+  pageDataUrls: string[],
+  strokes: AnnotationStroke[],
+  stamps: AnnotationStamp[]
+): void {
+  const win = window.open('', '_blank', 'width=900,height=1100');
+  if (!win) {
+    throw new Error('Pop-up blockiert – bitte Pop-ups für den Druck/PDF-Export erlauben.');
+  }
+  const strokeSvg = strokes
+    .map(
+      (st) =>
+        `<polyline fill="none" stroke="${st.color}" stroke-width="${st.width}" stroke-opacity="${st.opacity}" stroke-linecap="round" stroke-linejoin="round" points="${st.points.map(([x, y]) => `${x},${y}`).join(' ')}" />`
+    )
+    .join('');
+  const stampSvg = stamps
+    .map(
+      (sm) =>
+        `<text x="${sm.x}" y="${sm.y}" fill="${sm.color}" font-size="${sm.size ?? 26}" font-weight="700" font-family="sans-serif" dominant-baseline="middle" text-anchor="middle">${sm.text.replace(/</g, '&lt;')}</text>`
+    )
+    .join('');
+  const pagesHtml = pageDataUrls
+    .map(
+      (url, i) => `
+      <div class="sheet-page">
+        <img src="${url}" alt="Seite ${i + 1}" />
+        <svg viewBox="0 0 1000 1000" preserveAspectRatio="none">${strokeSvg}${stampSvg}</svg>
+      </div>`
+    )
+    .join('');
+  win.document.write(`<!doctype html><html><head><meta charset="utf-8"/><title>${title.replace(/</g, '&lt;')}</title>
+  <style>
+    @page { size: A4; margin: 8mm; }
+    body { margin: 0; background: #fff; font-family: sans-serif; }
+    .sheet-page { position: relative; width: 100%; page-break-after: always; }
+    .sheet-page:last-child { page-break-after: auto; }
+    .sheet-page img { width: 100%; height: auto; display: block; }
+    .sheet-page svg { position: absolute; inset: 0; width: 100%; height: 100%; pointer-events: none; }
+  </style></head><body>${pagesHtml}<script>window.onload = function(){ setTimeout(function(){ window.print(); }, 250); };</script></body></html>`);
+  win.document.close();
 }
 
 export function serializeSetlistBundle(bundle: MusiScanSetlistBundle): string {

@@ -1545,4 +1545,35 @@ mod tests {
         assert!(!xml.contains("<sign>F</sign>"), "spurious mid-system F clef must be dropped");
         assert!(!xml.contains("<ending "), "phantom volta without repeats must be dropped");
     }
+
+    #[test]
+    fn converts_cross_barline_and_unclosed_same_pitch_slurs_to_ties() {
+        let mk = |rhythm: &str, pitch: &str, slur: &str| EncodedSymbol {
+            rhythm: rhythm.into(),
+            pitch: pitch.into(),
+            lift: "empty".into(),
+            articulation: "empty".into(),
+            slur: slur.into(),
+            position: "upper".into(),
+        };
+        let syms = vec![
+            mk("clef_G2", ".", "empty"),
+            mk("timeSignature/4", ".", "empty"),
+            mk("note_2", "C5", "empty"),
+            // Priority 2: cross-barline tie where homr saw slurStart on note 1 but missed slurStop on note 2
+            mk("note_2", "G4", "slurStart"),
+            EncodedSymbol::control("barline"),
+            mk("note_4", "G4", "empty"),
+            mk("note_4", "E4", "empty"),
+            // Priority 3: orphan slurStop between identical pitches E4 -> E4
+            mk("note_4", "E4", "empty"),
+            mk("note_4", "E4", "slurStop"),
+            EncodedSymbol::control("barline"),
+        ];
+        let xml = super::musicxml::generate_musicxml_with_mode(&syms, "Tie Rescue", None, &[], false);
+        let tie_starts = xml.matches("<tie type=\"start\"/>").count();
+        let tie_stops = xml.matches("<tie type=\"stop\"/>").count();
+        assert_eq!(tie_starts, 2, "Expected 2 rescued tie starts in XML:\n{xml}");
+        assert_eq!(tie_stops, 2, "Expected 2 rescued tie stops in XML:\n{xml}");
+    }
 }

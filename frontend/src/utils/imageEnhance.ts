@@ -14,6 +14,7 @@ export interface ImageEnhanceSettings {
   contrast: number; // -30..100
   sharpen: number; // 0..100
   grayscale: boolean;
+  dewarp?: boolean;
   rotateDeg?: 0 | 90 | 180 | 270;
   fineAngle?: number; // -10..10 degrees
 }
@@ -23,6 +24,7 @@ export const DEFAULT_ENHANCE: ImageEnhanceSettings = {
   contrast: 0,
   sharpen: 0,
   grayscale: false,
+  dewarp: false,
   rotateDeg: 0,
   fineAngle: 0,
 };
@@ -53,6 +55,7 @@ export function loadSavedEnhanceSettings(): ImageEnhanceSettings {
       contrast: Math.max(-30, Math.min(100, Number(p.contrast ?? 0) || 0)),
       sharpen: Math.max(0, Math.min(100, Number(p.sharpen ?? 0) || 0)),
       grayscale: !!p.grayscale,
+      dewarp: !!p.dewarp,
       rotateDeg: 0,
       fineAngle: 0,
     };
@@ -130,15 +133,233 @@ export function drawRotatedBitmap(
 }
 
 /**
- * Applies fast division-based illumination flattening (shadow removal + white-point lift),
- * contrast stretch, optional grayscale, and 4-neighbor Unsharp Mask sharpening.
+ * Flattens curved staves across bowed book folds or warped camera sheets by estimating vertical
+ * cross-correlation drift across 12 horizontal columns in 8 vertical bands and resampling smoothly.
+ */
+export function dewarpStaffLinesInPlace(canvas: HTMLCanvasElement): void {
+  const w = canvas.width;
+  const h = canvas.height;
+  if (w < 96 || h < 96) return;
+  const ctx = canvas.getContext('2d', { willReadFrequently: true });
+  if (!ctx) return;
+
+  const srcImg = ctx.getImageData(0, 0, w, h);
+  const src = srcImg.data;
+  const dstImg = ctx.createImageData(w, h);
+  const dst = dstImg.data;
+
+  const numCols = 12;
+  const numBands = 8;
+  const yStart = Math.floor(h * 0.06);
+  const yEnd = Math.ceil(h * 0.94);
+  const bandH = Math.max(24, (yEnd - yStart) / numBands);
+  const colW = w / numCols;
+  const maxShift = Math.max(6, Math.min(28, Math.round(h * 0.025)));
+
+  // Ink map on downsampled stride 2 for fast correlation
+  const inkRow = (x0: number, x1: number, y0: number, y1: number): Float32Array => {
+    const len = Math.max(1, y1 - y0);
+    const prof = new Float32Array(len);
+    for (let y = y0; y < y1; y++) {
+      let sum = 0;
+      let cnt = 0;
+      for (let x = x0; x < x1; x += 2) {
+        const idx = (y * w + x) * 4;
+        const lum = 0.2126 * src[idx] + 0.7152 * src[idx + 1] + 0.0722 * src[idx + 2];
+        sum += Math.max(0, 225 - lum);
+        cnt++;
+      }
+      prof[y - y0] = sum / Math.max(1, cnt);
+    }
+    return prof;
+  };
+
+  const shifts: number[][] = Array.from({ length: numBands }, () => new Array(numCols).fill(0));
+
+  for (let b = 0; b < numBands; b++) {
+    const by0 = Math.max(maxShift, Math.round(yStart + b * bandH));
+    const by1 = Math.min(h - 1 - maxShift, Math.round(yStart + (b + 1) * bandH));
+    if (by1 - by0 < 16) continue;
+
+    // Reference profile from center columns (cols 4..7)
+    const refX0 = Math.floor(4 * colW);
+    const refX1 = Math.ceil(8 * colW);
+    const refProf = inkRow(refX0, refX1, by0, by1);
+    const refEnergy = refProf.reduce((acc, v) => acc + v * v, 0);
+    if (refEnergy < 120) continue;
+
+    for (let c = 0; c < numCols; c++) {
+      const cx0 = Math.floor(c * colW);
+      const cx1 = Math.ceil((c + 1) * colW);
+      const extY0 = by0 - maxShift;
+      const extY1 = by1 + maxShift;
+      const extProf = inkRow(cx0, cx1, extY0, extY1);
+      const extSum = extProf.reduce((acc, v) => acc + v, 0);
+      if (extSum < (extY1 - extY0) * 1.2) continue;
+
+      let bestDy = 0;
+      let bestCorr = -1;
+      for (let dy = -maxShift; dy <= maxShift; dy++) {
+        let dot = 0;
+        let colE = 0;
+        const off = maxShift + dy;
+        for (let i = 0; i < refProf.length; i++) {
+          const val = extProf[off + i] ?? 0;
+          dot += refProf[i] * val;
+          colE += val * val;
+        }
+        const norm = dot / Math.sqrt(Math.max(1e-6, refEnergy * colE));
+        if (norm > bestCorr) {
+          bestCorr = norm;
+          bestDy = dy;
+        }
+      }
+      shifts[b][c] = bestCorr > 0.35 ? bestDy : 0;
+    }
+
+    // Smooth shifts horizontally across columns twice to remove step jitter
+    for (let pass = 0; pass < 2; pass++) {
+      const copy = [...shifts[b]];
+      for (let c = 0; c < numCols; c++) {
+        const l = copy[Math.max(0, c - 1)];
+        const m = copy[c];
+        const r = copy[Math.min(numCols - 1, c + 1)];
+        shifts[b][c] = 0.25 * l + 0.5 * m + 0.25 * r;
+      }
+    }
+  }
+
+  // Bilinear resample with interpolated vertical displacement dy(x, y)
+  for (let y = 0; y < h; y++) {
+    const bf = ((y - yStart) / bandH) - 0.5;
+    const b0 = Math.max(0, Math.min(numBands - 1, Math.floor(bf)));
+    const b1 = Math.max(0, Math.min(numBands - 1, b0 + 1));
+    const fb = Math.max(0, Math.min(1, bf - b0));
+
+    for (let x = 0; x < w; x++) {
+      const cf = x / colW - 0.5;
+      const c0 = Math.max(0, Math.min(numCols - 1, Math.floor(cf)));
+      const c1 = Math.max(0, Math.min(numCols - 1, c0 + 1));
+      const fc = Math.max(0, Math.min(1, cf - c0));
+
+      const s0 = shifts[b0][c0] * (1 - fc) + shifts[b0][c1] * fc;
+      const s1 = shifts[b1][c0] * (1 - fc) + shifts[b1][c1] * fc;
+      const dy = s0 * (1 - fb) + s1 * fb;
+
+      const sy = y + dy;
+      const idx = (y * w + x) * 4;
+      const y0 = Math.floor(sy);
+      if (y0 < 0 || y0 >= h - 1) {
+        dst[idx] = 255;
+        dst[idx + 1] = 255;
+        dst[idx + 2] = 255;
+        dst[idx + 3] = 255;
+      } else {
+        const fy = sy - y0;
+        const i0 = (y0 * w + x) * 4;
+        const i1 = i0 + w * 4;
+        dst[idx] = Math.round(src[i0] * (1 - fy) + src[i1] * fy);
+        dst[idx + 1] = Math.round(src[i0 + 1] * (1 - fy) + src[i1 + 1] * fy);
+        dst[idx + 2] = Math.round(src[i0 + 2] * (1 - fy) + src[i1 + 2] * fy);
+        dst[idx + 3] = 255;
+      }
+    }
+  }
+
+  ctx.putImageData(dstImg, 0, 0);
+}
+
+/**
+ * Fast live sheet-bounds detector for camera preview auto-scan (< 8ms on 180px canvas).
+ */
+export function detectLiveSheetRect(canvas: HTMLCanvasElement): { found: boolean; rect: RectCrop } {
+  const w = canvas.width;
+  const h = canvas.height;
+  if (w < 40 || h < 40) return { found: false, rect: DEFAULT_RECT_CROP };
+  const ctx = canvas.getContext('2d', { willReadFrequently: true });
+  if (!ctx) return { found: false, rect: DEFAULT_RECT_CROP };
+
+  const d = ctx.getImageData(0, 0, w, h).data;
+  const lum = new Uint8Array(w * h);
+  for (let i = 0; i < lum.length; i++) {
+    const j = i * 4;
+    lum[i] = Math.round(0.2126 * d[j] + 0.7152 * d[j + 1] + 0.0722 * d[j + 2]);
+  }
+
+  const centerSamples: number[] = [];
+  const borderSamples: number[] = [];
+  for (let y = 0; y < h; y += 2) {
+    for (let x = 0; x < w; x += 2) {
+      const v = lum[y * w + x];
+      if (x >= w * 0.28 && x <= w * 0.72 && y >= h * 0.28 && y <= h * 0.72) {
+        centerSamples.push(v);
+      } else if (x < w * 0.07 || x > w * 0.93 || y < h * 0.07 || y > h * 0.93) {
+        borderSamples.push(v);
+      }
+    }
+  }
+  centerSamples.sort((a, b) => a - b);
+  borderSamples.sort((a, b) => a - b);
+  const paperLum = centerSamples.length > 0 ? centerSamples[Math.floor(centerSamples.length * 0.65)] : 180;
+  const borderLum = borderSamples.length > 0 ? borderSamples[Math.floor(borderSamples.length * 0.4)] : 90;
+
+  if (paperLum - borderLum < 22) {
+    return { found: false, rect: DEFAULT_RECT_CROP };
+  }
+
+  const thresh = borderLum + (paperLum - borderLum) * 0.48;
+  const rowFrac = (y: number) => {
+    let hit = 0;
+    const x0 = Math.floor(w * 0.16);
+    const x1 = Math.ceil(w * 0.84);
+    for (let x = x0; x < x1; x++) if (lum[y * w + x] >= thresh) hit++;
+    return hit / Math.max(1, x1 - x0);
+  };
+  const colFrac = (x: number, yt: number, yb: number) => {
+    let hit = 0;
+    for (let y = yt; y <= yb; y++) if (lum[y * w + x] >= thresh) hit++;
+    return hit / Math.max(1, yb - yt + 1);
+  };
+
+  let top = 0;
+  while (top < h - 1 && rowFrac(top) < 0.45) top++;
+  let bot = h - 1;
+  while (bot > top && rowFrac(bot) < 0.45) bot--;
+  let left = 0;
+  while (left < w - 1 && colFrac(left, top, bot) < 0.45) left++;
+  let right = w - 1;
+  while (right > left && colFrac(right, top, bot) < 0.45) right--;
+
+  const rx = Math.max(0, left / w);
+  const ry = Math.max(0, top / h);
+  const rw = Math.min(1, (right + 1) / w) - rx;
+  const rh = Math.min(1, (bot + 1) / h) - ry;
+
+  let distinctEdges = 0;
+  if (rx > 0.025) distinctEdges++;
+  if (ry > 0.025) distinctEdges++;
+  if (rx + rw < 0.975) distinctEdges++;
+  if (ry + rh < 0.975) distinctEdges++;
+
+  const found = rw >= 0.4 && rh >= 0.4 && rw <= 0.96 && rh <= 0.96 && distinctEdges >= 2;
+  return { found, rect: { x: rx, y: ry, w: rw, h: rh } };
+}
+
+/**
+ * Applies optional staff-line dewarping, per-channel RGB illumination flattening
+ * (prevents yellow/warm color drift!), contrast stretch, grayscale, and Unsharp Mask sharpening.
  */
 export function enhanceCanvasInPlace(
   canvas: HTMLCanvasElement,
   settings: ImageEnhanceSettings
 ): void {
-  const { shadowRemoval, contrast, grayscale } = settings;
+  const { shadowRemoval, contrast, grayscale, dewarp } = settings;
   const sharpen = settings.sharpen ?? 0;
+  if (shadowRemoval <= 0 && contrast === 0 && sharpen <= 0 && !grayscale && !dewarp) return;
+
+  if (dewarp) {
+    dewarpStaffLinesInPlace(canvas);
+  }
   if (shadowRemoval <= 0 && contrast === 0 && sharpen <= 0 && !grayscale) return;
 
   const w = canvas.width;
@@ -151,7 +372,9 @@ export function enhanceCanvasInPlace(
   const img = ctx.getImageData(0, 0, w, h);
   const data = img.data;
 
-  let bgMap: Float32Array | null = null;
+  let bgR: Float32Array | null = null;
+  let bgG: Float32Array | null = null;
+  let bgB: Float32Array | null = null;
   let bgW = 0;
   let bgH = 0;
 
@@ -165,12 +388,19 @@ export function enhanceCanvasInPlace(
     if (sCtx) {
       sCtx.drawImage(canvas, 0, 0, bgW, bgH);
       const sd = sCtx.getImageData(0, 0, bgW, bgH).data;
-      const lum = new Float32Array(bgW * bgH);
-      for (let i = 0; i < lum.length; i++) {
+      const arrR = new Float32Array(bgW * bgH);
+      const arrG = new Float32Array(bgW * bgH);
+      const arrB = new Float32Array(bgW * bgH);
+      for (let i = 0; i < arrR.length; i++) {
         const j = i * 4;
-        lum[i] = 0.2126 * sd[j] + 0.7152 * sd[j + 1] + 0.0722 * sd[j + 2];
+        arrR[i] = sd[j];
+        arrG[i] = sd[j + 1];
+        arrB[i] = sd[j + 2];
       }
-      bgMap = boxBlurGray(boxBlurGray(lum, bgW, bgH, 5), bgW, bgH, 5);
+      // Normalize R, G, and B channels independently so warm paper / indoor lighting never drifts yellow!
+      bgR = boxBlurGray(boxBlurGray(arrR, bgW, bgH, 5), bgW, bgH, 5);
+      bgG = boxBlurGray(boxBlurGray(arrG, bgW, bgH, 5), bgW, bgH, 5);
+      bgB = boxBlurGray(boxBlurGray(arrB, bgW, bgH, 5), bgW, bgH, 5);
     }
   }
 
@@ -182,12 +412,20 @@ export function enhanceCanvasInPlace(
   const liftPaper = (val: number): number => {
     if (shadowStrength <= 0 || val <= wpStart) return val;
     const t = Math.min(1, (val - wpStart) / (255 - wpStart));
-    const lifted = val + (255 - val) * t * shadowStrength;
-    return lifted;
+    return val + (255 - val) * t * shadowStrength;
   };
 
+  const bilerp = (arr: Float32Array, bx0: number, bx1: number, by0: number, by1: number, fx: number, fy: number) =>
+    Math.max(
+      28,
+      arr[by0 * bgW + bx0] * (1 - fx) * (1 - fy) +
+        arr[by0 * bgW + bx1] * fx * (1 - fy) +
+        arr[by1 * bgW + bx0] * (1 - fx) * fy +
+        arr[by1 * bgW + bx1] * fx * fy
+    );
+
   for (let y = 0; y < h; y++) {
-    const byF = bgMap ? (y / Math.max(1, h - 1)) * (bgH - 1) : 0;
+    const byF = bgR ? (y / Math.max(1, h - 1)) * (bgH - 1) : 0;
     const by0 = Math.floor(byF);
     const by1 = Math.min(bgH - 1, by0 + 1);
     const fy = byF - by0;
@@ -198,25 +436,14 @@ export function enhanceCanvasInPlace(
       let g = data[idx + 1];
       let b = data[idx + 2];
 
-      if (bgMap) {
+      if (bgR && bgG && bgB) {
         const bxF = (x / Math.max(1, w - 1)) * (bgW - 1);
         const bx0 = Math.floor(bxF);
         const bx1 = Math.min(bgW - 1, bx0 + 1);
         const fx = bxF - bx0;
-        const v00 = bgMap[by0 * bgW + bx0];
-        const v10 = bgMap[by0 * bgW + bx1];
-        const v01 = bgMap[by1 * bgW + bx0];
-        const v11 = bgMap[by1 * bgW + bx1];
-        const bgVal = Math.max(
-          28,
-          v00 * (1 - fx) * (1 - fy) +
-            v10 * fx * (1 - fy) +
-            v01 * (1 - fx) * fy +
-            v11 * fx * fy
-        );
-        const nr = Math.min(255, (r / bgVal) * 246);
-        const ng = Math.min(255, (g / bgVal) * 246);
-        const nb = Math.min(255, (b / bgVal) * 246);
+        const nr = Math.min(255, (r / bilerp(bgR, bx0, bx1, by0, by1, fx, fy)) * 246);
+        const ng = Math.min(255, (g / bilerp(bgG, bx0, bx1, by0, by1, fx, fy)) * 246);
+        const nb = Math.min(255, (b / bilerp(bgB, bx0, bx1, by0, by1, fx, fy)) * 246);
         r = liftPaper(r * (1 - shadowStrength) + nr * shadowStrength);
         g = liftPaper(g * (1 - shadowStrength) + ng * shadowStrength);
         b = liftPaper(b * (1 - shadowStrength) + nb * shadowStrength);
@@ -502,9 +729,9 @@ export async function processPageImageBlob(
     working = await warpPerspectiveBlob(working, opts.quad);
   }
 
-  const { shadowRemoval, contrast, grayscale } = opts.enhance;
+  const { shadowRemoval, contrast, grayscale, dewarp } = opts.enhance;
   const sharpen = opts.enhance.sharpen ?? 0;
-  if (shadowRemoval <= 0 && contrast === 0 && sharpen <= 0 && !grayscale) {
+  if (shadowRemoval <= 0 && contrast === 0 && sharpen <= 0 && !grayscale && !dewarp) {
     return working;
   }
 

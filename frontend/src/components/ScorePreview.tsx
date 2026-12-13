@@ -24,6 +24,7 @@ import {
   Layers,
   Eye,
   EyeOff,
+  Plus,
   Volume2,
   VolumeX,
   X,
@@ -38,9 +39,12 @@ import {
   FileAudio,
   Undo2,
   Trash2,
+  Stamp,
+  Type,
+  Link2,
 } from 'lucide-react';
 import { api } from '../api';
-import { forscoreStore } from '../browser/forscoreStore';
+import { DEFAULT_ANNOTATION_LAYERS, MAX_ANNOTATION_LAYERS, forscoreStore } from '../browser/forscoreStore';
 import {
   editMeasureNoteInXml,
   extractPartFromMusicXml,
@@ -50,7 +54,7 @@ import {
   type MeasureNoteEditAction,
 } from '../browser/scoreTools';
 import { usePinchZoom } from '../utils/usePinchZoom';
-import type { AnnotationStroke } from '../types';
+import type { AnnotationLayer, AnnotationStamp, AnnotationStroke, ScoreJumpLink } from '../types';
 
 type InstrumentId =
   | 'acoustic_grand_piano'
@@ -118,6 +122,39 @@ const INSTRUMENT_GROUPS: { group: string; items: { id: InstrumentId; label: stri
 
 const ZOOM_PRESETS = [0.4, 0.48, 0.56, 0.68, 0.82, 0.95, 1.1, 1.35];
 
+const STAMP_PRESETS = ['p', 'mp', 'mf', 'f', '𝄐', '👓', "'", '∨', '∏', '1', '2', '3', '4', '5'];
+
+function guessDefaultInstrumentForLabel(label: string, fallback: InstrumentId): InstrumentId {
+  const l = label.toLowerCase();
+  if (l.includes('klavier') || l.includes('piano') || l.includes('rechte hand') || l.includes('linke hand')) {
+    return 'acoustic_grand_piano';
+  }
+  if (l.includes('orgel') || l.includes('organ')) return 'church_organ';
+  if (l.includes('akkordeon') || l.includes('accordion')) return 'accordion';
+  if (l.includes('gitarre') || l.includes('guitar')) return 'acoustic_guitar_nylon';
+  if (l.includes('cello')) return 'cello';
+  if (l.includes('kontrabass') || l.includes('e-bass')) return 'acoustic_bass';
+  if (l.includes('violine') || l.includes('geige') || l.includes('violin')) return 'violin';
+  if (l.includes('flöte') || l.includes('flute')) return 'flute';
+  if (l.includes('klarinette') || l.includes('clarinet')) return 'clarinet';
+  if (l.includes('sax')) return 'alto_sax';
+  if (l.includes('trompete') || l.includes('trumpet')) return 'trumpet';
+  if (
+    l.includes('sopran') ||
+    l.includes('alt') ||
+    l.includes('tenor') ||
+    l.includes('chor') ||
+    l.includes('choir') ||
+    l.includes('gesang') ||
+    l.includes('vocal') ||
+    l.includes('voice') ||
+    l === 'bass'
+  ) {
+    return 'choir_aahs';
+  }
+  return fallback;
+}
+
 type DisplayMode = 'score' | 'scan' | 'split';
 
 interface StepNote {
@@ -134,6 +171,8 @@ interface StaffTrackInfo {
   label: string;
   visible: boolean;
   muted: boolean;
+  instrument: InstrumentId;
+  volume: number; // 0..1
 }
 
 interface PlaybackStep {
@@ -171,6 +210,7 @@ interface ScorePreviewProps {
   onSaveMusicXml?: (xmlText: string) => Promise<void>;
   onEditOriginalPage?: (pageId: string) => void;
   setlistNav?: SetlistNavProps | null;
+  initialScanPageIdx?: number;
 }
 
 function formatTime(sec: number): string {
@@ -274,6 +314,7 @@ export const ScorePreview: React.FC<ScorePreviewProps> = ({
   onSaveMusicXml,
   onEditOriginalPage,
   setlistNav = null,
+  initialScanPageIdx = 0,
 }) => {
   const stageRef = useRef<HTMLDivElement | null>(null);
   const containerRef = useRef<HTMLDivElement | null>(null);
@@ -288,10 +329,13 @@ export const ScorePreview: React.FC<ScorePreviewProps> = ({
   // Audio engines
   const audioCtxRef = useRef<AudioContext | null>(null);
   const soundfontRef = useRef<Soundfont | null>(null);
+  const soundfontsMapRef = useRef<Map<InstrumentId, Soundfont>>(new Map());
   const loadedInstRef = useRef<InstrumentId | null>(null);
   const fallbackSynthRef = useRef<Tone.PolySynth | null>(null);
   const tunerOscRef = useRef<OscillatorNode | null>(null);
   const tunerGainRef = useRef<GainNode | null>(null);
+  const tracksCacheKeyRef = useRef<string>('');
+  const staffAudioRef = useRef<Map<number, { instrument: InstrumentId; volume: number }>>(new Map());
 
   // Playback scheduler refs
   const playingRef = useRef(false);
@@ -311,7 +355,9 @@ export const ScorePreview: React.FC<ScorePreviewProps> = ({
 
   const hasOriginal = originalPages.length > 0;
   const [displayMode, setDisplayMode] = useState<DisplayMode>(musicXmlUrl ? 'score' : 'scan');
-  const [scanPageIdx, setScanPageIdx] = useState(0);
+  const [scanPageIdx, setScanPageIdx] = useState(initialScanPageIdx);
+  const [halfPageMode, setHalfPageMode] = useState(false);
+  const [halfPageSplit, setHalfPageSplit] = useState(false);
   const [isFullscreen, setIsFullscreen] = useState(false);
   const [showAudioSettings, setShowAudioSettings] = useState(false);
   const [showVoiceMixer, setShowVoiceMixer] = useState(false);
@@ -338,8 +384,26 @@ export const ScorePreview: React.FC<ScorePreviewProps> = ({
   const [showMeasureJump, setShowMeasureJump] = useState(false);
   const [measureJumpInput, setMeasureJumpInput] = useState('1');
 
-  // Stift-Annotationen (normalized 0..1000)
-  const [drawTool, setDrawTool] = useState<'off' | 'red' | 'blue' | 'highlight' | 'eraser'>('off');
+  // Stift-Annotationen, Ebenen, Stempel & Sprunglinks (normalized 0..1000)
+  const [drawTool, setDrawTool] = useState<
+    'off' | 'red' | 'blue' | 'highlight' | 'stamp' | 'text' | 'link' | 'eraser'
+  >('off');
+  const [layers, setLayers] = useState<AnnotationLayer[]>(() =>
+    projectId
+      ? forscoreStore.getLayers(projectId)
+      : DEFAULT_ANNOTATION_LAYERS.map((l) => ({ ...l }))
+  );
+  const [activeLayer, setActiveLayer] = useState<number>(1);
+  const [showLayerPanel, setShowLayerPanel] = useState(false);
+  const [pendingDeleteLayerId, setPendingDeleteLayerId] = useState<number | null>(null);
+  const undoStackRef = useRef<Array<{ kind: 'stroke' | 'stamp' | 'link'; id: string }>>([]);
+  const isLayerVisible = (layerId?: number) =>
+    layers.find((l) => l.id === (layerId ?? 1))?.visible ?? true;
+  const activeLayerName =
+    layers.find((l) => l.id === activeLayer)?.name ?? `Ebene ${activeLayer}`;
+  const [activeStampText, setActiveStampText] = useState<string>('mf');
+  const [customTextInput, setCustomTextInput] = useState<string>('Achtung!');
+  const [linkTargetPage, setLinkTargetPage] = useState<number>(1);
 
   usePinchZoom({
     ref: scoreScrollRef,
@@ -368,6 +432,12 @@ export const ScorePreview: React.FC<ScorePreviewProps> = ({
   });
   const [annotations, setAnnotations] = useState<AnnotationStroke[]>(() =>
     projectId ? forscoreStore.getAnnotations(projectId) : []
+  );
+  const [stamps, setStamps] = useState<AnnotationStamp[]>(() =>
+    projectId ? forscoreStore.getStamps(projectId) : []
+  );
+  const [jumpLinks, setJumpLinks] = useState<ScoreJumpLink[]>(() =>
+    projectId ? forscoreStore.getJumpLinks(projectId) : []
   );
   const [activeStroke, setActiveStroke] = useState<AnnotationStroke | null>(null);
   const drawingPointerIdRef = useRef<number | null>(null);
@@ -421,17 +491,39 @@ export const ScorePreview: React.FC<ScorePreviewProps> = ({
     setSelectedNoteIdx(null);
     setDrawTool('off');
     setActiveStroke(null);
+    setHalfPageSplit(false);
+    {
+      const nextLayers = projectId
+        ? forscoreStore.getLayers(projectId)
+        : DEFAULT_ANNOTATION_LAYERS.map((l) => ({ ...l }));
+      setLayers(nextLayers);
+      setActiveLayer(nextLayers[0]?.id ?? 1);
+      setShowLayerPanel(false);
+      setPendingDeleteLayerId(null);
+      undoStackRef.current = [];
+    }
     setAnnotations(projectId ? forscoreStore.getAnnotations(projectId) : []);
+    setStamps(projectId ? forscoreStore.getStamps(projectId) : []);
+    setJumpLinks(projectId ? forscoreStore.getJumpLinks(projectId) : []);
   }, [projectId]);
 
   useEffect(() => {
+    const maxIdx = Math.max(0, originalPages.length - 1);
+    setScanPageIdx(Math.max(0, Math.min(maxIdx, initialScanPageIdx)));
+    setHalfPageSplit(false);
+  }, [projectId, initialScanPageIdx, originalPages.length]);
+
+  useEffect(() => {
     const audible = new Set<number>();
+    const audioMap = new Map<number, { instrument: InstrumentId; volume: number }>();
     for (const tr of staffTracks) {
+      audioMap.set(tr.staffKey, { instrument: tr.instrument, volume: tr.volume });
       if (tr.visible && !tr.muted) {
         audible.add(tr.staffKey);
       }
     }
     audibleStaffKeysRef.current = audible;
+    staffAudioRef.current = audioMap;
   }, [staffTracks]);
 
   useEffect(() => {
@@ -600,6 +692,13 @@ export const ScorePreview: React.FC<ScorePreviewProps> = ({
     } catch {
       // ignore
     }
+    soundfontsMapRef.current.forEach((sf) => {
+      try {
+        sf.stop();
+      } catch {
+        // ignore
+      }
+    });
     try {
       fallbackSynthRef.current?.releaseAll();
     } catch {
@@ -869,11 +968,34 @@ export const ScorePreview: React.FC<ScorePreviewProps> = ({
               label,
               visible: st.Visible !== false,
               muted: false,
+              instrument: guessDefaultInstrumentForLabel(label, instrument),
+              volume: 1.0,
             });
           });
         });
-        setStaffTracks(discoveredTracks);
-        audibleStaffKeysRef.current = new Set(discoveredTracks.map((t) => t.staffKey));
+        const sameScore = tracksCacheKeyRef.current === cacheKey;
+        tracksCacheKeyRef.current = cacheKey;
+        setStaffTracks((prev) => {
+          const merged =
+            sameScore && prev.length === discoveredTracks.length
+              ? discoveredTracks.map((tr) => {
+                  const existing = prev.find((p) => p.staffKey === tr.staffKey);
+                  return existing
+                    ? {
+                        ...tr,
+                        visible: existing.visible,
+                        muted: existing.muted,
+                        instrument: existing.instrument,
+                        volume: existing.volume,
+                      }
+                    : tr;
+                })
+              : discoveredTracks;
+          audibleStaffKeysRef.current = new Set(
+            merged.filter((t) => t.visible && !t.muted).map((t) => t.staffKey)
+          );
+          return merged;
+        });
 
         const { steps, maxBeats, maxMeasure } = extractStepsFromOsmd(osmd);
         stepsRef.current = steps;
@@ -915,7 +1037,7 @@ export const ScorePreview: React.FC<ScorePreviewProps> = ({
     }
   }, [zoom]);
 
-  const ensureInstrumentLoaded = async (instId: InstrumentId) => {
+  const ensureInstrumentLoaded = async (instId: InstrumentId): Promise<Soundfont | null> => {
     if (!audioCtxRef.current) {
       const AudioCtx =
         window.AudioContext ||
@@ -926,20 +1048,24 @@ export const ScorePreview: React.FC<ScorePreviewProps> = ({
       await audioCtxRef.current.resume();
     }
 
-    if (loadedInstRef.current === instId && soundfontRef.current) {
-      return;
+    const cached = soundfontsMapRef.current.get(instId);
+    if (cached) {
+      soundfontRef.current = cached;
+      loadedInstRef.current = instId;
+      return cached;
     }
 
     setAudioLoading(true);
     try {
-      stopAllSound();
       const sf = new Soundfont(audioCtxRef.current, {
         instrument: instId,
         kit: 'FluidR3_GM',
       });
       await sf.load;
+      soundfontsMapRef.current.set(instId, sf);
       soundfontRef.current = sf;
       loadedInstRef.current = instId;
+      return sf;
     } catch {
       soundfontRef.current = null;
       loadedInstRef.current = null;
@@ -951,9 +1077,29 @@ export const ScorePreview: React.FC<ScorePreviewProps> = ({
         }).toDestination();
         fallbackSynthRef.current.volume.value = -8;
       }
+      return null;
     } finally {
       setAudioLoading(false);
     }
+  };
+
+  const ensurePlaybackInstrumentsLoaded = async () => {
+    if (staffTracks.length >= 2) {
+      const needed = Array.from(
+        new Set(
+          staffTracks
+            .filter((t) => t.visible && !t.muted && t.volume > 0.005)
+            .map((t) => t.instrument)
+        )
+      );
+      if (needed.length > 0) {
+        for (const instId of needed) {
+          await ensureInstrumentLoaded(instId);
+        }
+        return;
+      }
+    }
+    await ensureInstrumentLoaded(instrument);
   };
 
   const triggerStepNotes = (notes: StepNote[]) => {
@@ -966,13 +1112,21 @@ export const ScorePreview: React.FC<ScorePreviewProps> = ({
 
     const emphKey = emphasizedStaffKeyRef.current;
     const secPerBeat = 60 / bpmRef.current;
-    const sf = soundfontRef.current;
+    const multiVoice = staffAudioRef.current.size >= 2;
 
-    if (sf && audioCtxRef.current) {
+    if (audioCtxRef.current && (soundfontsMapRef.current.size > 0 || soundfontRef.current)) {
       const now = audioCtxRef.current.currentTime;
       for (const n of activeNotes) {
-        const vel =
-          emphKey === null ? n.velocity : n.staffKey === emphKey ? 115 : 34;
+        const cfg = staffAudioRef.current.get(n.staffKey);
+        const trackVol = cfg?.volume ?? 1;
+        if (trackVol <= 0.005) continue;
+        const sf =
+          (multiVoice && cfg?.instrument
+            ? soundfontsMapRef.current.get(cfg.instrument)
+            : undefined) ?? soundfontRef.current;
+        if (!sf) continue;
+        const baseVel = emphKey === null ? n.velocity : n.staffKey === emphKey ? 115 : 34;
+        const vel = Math.max(1, Math.min(127, Math.round(baseVel * trackVol)));
         sf.start({
           note: n.midi,
           velocity: vel,
@@ -982,9 +1136,11 @@ export const ScorePreview: React.FC<ScorePreviewProps> = ({
       }
     } else if (fallbackSynthRef.current) {
       for (const n of activeNotes) {
+        const trackVol = staffAudioRef.current.get(n.staffKey)?.volume ?? 1;
+        if (trackVol <= 0.005) continue;
         const freq = Tone.Frequency(n.midi, 'midi').toFrequency();
-        const vel =
-          emphKey === null ? 0.75 : n.staffKey === emphKey ? 0.95 : 0.25;
+        const baseVel = emphKey === null ? 0.75 : n.staffKey === emphKey ? 0.95 : 0.25;
+        const vel = Math.max(0.02, Math.min(1, baseVel * trackVol));
         fallbackSynthRef.current.triggerAttackRelease(
           freq,
           Math.max(0.08, n.durationBeats * secPerBeat),
@@ -1066,12 +1222,12 @@ export const ScorePreview: React.FC<ScorePreviewProps> = ({
     try {
       const gains = new Map<number, number>();
       for (const tr of staffTracks) {
-        if (!tr.visible || tr.muted) {
+        if (!tr.visible || tr.muted || tr.volume <= 0.005) {
           gains.set(tr.staffKey, 0);
         } else if (emphasizedStaffKey !== null) {
-          gains.set(tr.staffKey, tr.staffKey === emphasizedStaffKey ? 1.0 : 0.34);
+          gains.set(tr.staffKey, (tr.staffKey === emphasizedStaffKey ? 1.0 : 0.34) * tr.volume);
         } else {
-          gains.set(tr.staffKey, 1.0);
+          gains.set(tr.staffKey, tr.volume);
         }
       }
       const wavBlob = await renderPracticeWavBlob(stepsRef.current, bpm, gains, {
@@ -1165,6 +1321,22 @@ export const ScorePreview: React.FC<ScorePreviewProps> = ({
   const handleToggleTrackMute = (staffKey: number) => {
     setStaffTracks((prev) =>
       prev.map((t) => (t.staffKey === staffKey ? { ...t, muted: !t.muted } : t))
+    );
+  };
+
+  const handleSetTrackInstrument = (staffKey: number, nextInst: InstrumentId) => {
+    setStaffTracks((prev) =>
+      prev.map((t) => (t.staffKey === staffKey ? { ...t, instrument: nextInst } : t))
+    );
+    if (playingRef.current) {
+      void ensureInstrumentLoaded(nextInst);
+    }
+  };
+
+  const handleSetTrackVolume = (staffKey: number, nextVol: number) => {
+    const clamped = Math.max(0, Math.min(1, nextVol));
+    setStaffTracks((prev) =>
+      prev.map((t) => (t.staffKey === staffKey ? { ...t, volume: clamped } : t))
     );
   };
 
@@ -1443,7 +1615,7 @@ export const ScorePreview: React.FC<ScorePreviewProps> = ({
     }
 
     setError(null);
-    await ensureInstrumentLoaded(instrument);
+    await ensurePlaybackInstrumentsLoaded();
 
     // If loop A-B is active and cursor is outside [A, B], start cleanly at A
     if (loopEnabledRef.current && loopStartRef.current !== null) {
@@ -1499,6 +1671,30 @@ export const ScorePreview: React.FC<ScorePreviewProps> = ({
     scheduleNextStep,
   ]);
 
+  const goNextScanPage = useCallback(() => {
+    if (originalPages.length <= 1) return;
+    if (halfPageMode) {
+      if (!halfPageSplit && scanPageIdx < originalPages.length - 1) {
+        setHalfPageSplit(true);
+      } else if (halfPageSplit && scanPageIdx < originalPages.length - 1) {
+        setScanPageIdx((i) => Math.min(originalPages.length - 1, i + 1));
+        setHalfPageSplit(false);
+      }
+    } else {
+      setScanPageIdx((i) => Math.min(originalPages.length - 1, i + 1));
+    }
+  }, [halfPageMode, halfPageSplit, originalPages.length, scanPageIdx]);
+
+  const goPrevScanPage = useCallback(() => {
+    if (originalPages.length <= 1) return;
+    if (halfPageMode && halfPageSplit) {
+      setHalfPageSplit(false);
+    } else if (scanPageIdx > 0) {
+      setScanPageIdx((i) => Math.max(0, i - 1));
+      setHalfPageSplit(halfPageMode);
+    }
+  }, [halfPageMode, halfPageSplit, originalPages.length, scanPageIdx]);
+
   // Bluetooth foot pedal & keyboard navigation (PageUp/PageDown/Arrows + Space)
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
@@ -1515,7 +1711,7 @@ export const ScorePreview: React.FC<ScorePreviewProps> = ({
       if (e.key === 'ArrowRight' || e.key === 'PageDown') {
         e.preventDefault();
         if (displayMode === 'scan' && originalPages.length > 1) {
-          setScanPageIdx((i) => Math.min(originalPages.length - 1, i + 1));
+          goNextScanPage();
         } else if (scoreScrollRef.current) {
           const el = scoreScrollRef.current;
           el.scrollBy({ top: Math.round(el.clientHeight * 0.78), behavior: 'smooth' });
@@ -1523,7 +1719,7 @@ export const ScorePreview: React.FC<ScorePreviewProps> = ({
       } else if (e.key === 'ArrowLeft' || e.key === 'PageUp') {
         e.preventDefault();
         if (displayMode === 'scan' && originalPages.length > 1) {
-          setScanPageIdx((i) => Math.max(0, i - 1));
+          goPrevScanPage();
         } else if (scoreScrollRef.current) {
           const el = scoreScrollRef.current;
           el.scrollBy({ top: -Math.round(el.clientHeight * 0.78), behavior: 'smooth' });
@@ -1535,7 +1731,7 @@ export const ScorePreview: React.FC<ScorePreviewProps> = ({
     };
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
-  }, [displayMode, handlePlayPause, musicXmlUrl, originalPages.length]);
+  }, [displayMode, goNextScanPage, goPrevScanPage, handlePlayPause, musicXmlUrl, originalPages.length]);
 
   // Sync 1-Click OMR Measure Notes when editor is open
   useEffect(() => {
@@ -1578,14 +1774,86 @@ export const ScorePreview: React.FC<ScorePreviewProps> = ({
     return [Math.round(x * 10) / 10, Math.round(y * 10) / 10];
   };
 
+  const persistLayers = (next: AnnotationLayer[]) => {
+    setLayers(next);
+    if (projectId) forscoreStore.saveLayers(projectId, next);
+  };
+
+  const handleToggleLayerVisible = (layerId: number) => {
+    persistLayers(layers.map((l) => (l.id === layerId ? { ...l, visible: !l.visible } : l)));
+  };
+
+  const handleShowAllLayers = () => {
+    persistLayers(layers.map((l) => ({ ...l, visible: true })));
+  };
+
+  const handleRenameLayer = (layerId: number, name: string) => {
+    persistLayers(layers.map((l) => (l.id === layerId ? { ...l, name: name.slice(0, 24) } : l)));
+  };
+
+  const handleCommitLayerName = (layerId: number) => {
+    const target = layers.find((l) => l.id === layerId);
+    if (target && !target.name.trim()) {
+      handleRenameLayer(layerId, `Ebene ${layerId}`);
+    }
+  };
+
+  const handleAddLayer = () => {
+    if (layers.length >= MAX_ANNOTATION_LAYERS) return;
+    const nextId = layers.reduce((m, l) => Math.max(m, l.id), 0) + 1;
+    persistLayers([...layers, { id: nextId, name: `Ebene ${nextId}`, visible: true }]);
+    setActiveLayer(nextId);
+    setPendingDeleteLayerId(null);
+  };
+
+  const handleDeleteLayer = (layerId: number) => {
+    if (layers.length <= 1) return;
+    if (pendingDeleteLayerId !== layerId) {
+      setPendingDeleteLayerId(layerId);
+      return;
+    }
+    const nextLayers = layers.filter((l) => l.id !== layerId);
+    persistLayers(nextLayers);
+    const nextStrokes = annotations.filter((a) => (a.layer ?? 1) !== layerId);
+    const nextStamps = stamps.filter((s) => s.layer !== layerId);
+    setAnnotations(nextStrokes);
+    setStamps(nextStamps);
+    if (projectId) {
+      forscoreStore.saveAnnotations(projectId, nextStrokes);
+      forscoreStore.saveStamps(projectId, nextStamps);
+    }
+    if (activeLayer === layerId) setActiveLayer(nextLayers[0]?.id ?? 1);
+    setPendingDeleteLayerId(null);
+  };
+
   const eraseNearbyStrokes = (pt: [number, number]) => {
     const [px, py] = pt;
     setAnnotations((prev) => {
       const next = prev.filter(
-        (st) => !st.points.some(([x, y]) => Math.hypot(x - px, y - py) < 22)
+        (st) =>
+          (st.layer ?? 1) !== activeLayer ||
+          !st.points.some(([x, y]) => Math.hypot(x - px, y - py) < 22)
       );
       if (next.length !== prev.length && projectId) {
         forscoreStore.saveAnnotations(projectId, next);
+      }
+      return next;
+    });
+    setStamps((prev) => {
+      const next = prev.filter(
+        (sm) => sm.layer !== activeLayer || Math.hypot(sm.x - px, sm.y - py) >= 30
+      );
+      if (next.length !== prev.length && projectId) {
+        forscoreStore.saveStamps(projectId, next);
+      }
+      return next;
+    });
+    setJumpLinks((prev) => {
+      const next = prev.filter(
+        (lnk) => lnk.fromPage !== scanPageIdx || Math.hypot(lnk.x - px, lnk.y - py) >= 34
+      );
+      if (next.length !== prev.length && projectId) {
+        forscoreStore.saveJumpLinks(projectId, next);
       }
       return next;
     });
@@ -1596,10 +1864,53 @@ export const ScorePreview: React.FC<ScorePreviewProps> = ({
     e.stopPropagation();
     e.preventDefault();
     const pt = toNormPoint(e);
+    if (drawTool !== 'eraser' && !isLayerVisible(activeLayer)) {
+      persistLayers(layers.map((l) => (l.id === activeLayer ? { ...l, visible: true } : l)));
+    }
     if (drawTool === 'eraser') {
       drawingPointerIdRef.current = e.pointerId;
       e.currentTarget.setPointerCapture(e.pointerId);
       eraseNearbyStrokes(pt);
+      return;
+    }
+    if (drawTool === 'stamp' || drawTool === 'text') {
+      const textVal = drawTool === 'stamp' ? activeStampText : customTextInput.trim() || 'Text';
+      const nextStamp: AnnotationStamp = {
+        id: `sm-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 6)}`,
+        layer: activeLayer,
+        x: pt[0],
+        y: pt[1],
+        text: textVal,
+        color: '#ef4444',
+        size: drawTool === 'stamp' ? 28 : 22,
+      };
+      setStamps((prev) => {
+        const next = [...prev, nextStamp];
+        if (projectId) forscoreStore.saveStamps(projectId, next);
+        return next;
+      });
+      undoStackRef.current.push({ kind: 'stamp', id: nextStamp.id });
+      return;
+    }
+    if (drawTool === 'link') {
+      const clampedTargetIdx = Math.max(
+        0,
+        Math.min(Math.max(0, originalPages.length - 1), linkTargetPage - 1)
+      );
+      const nextLink: ScoreJumpLink = {
+        id: `lk-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 6)}`,
+        fromPage: scanPageIdx,
+        targetPage: clampedTargetIdx,
+        x: pt[0],
+        y: pt[1],
+        label: `→ S.${clampedTargetIdx + 1}`,
+      };
+      setJumpLinks((prev) => {
+        const next = [...prev, nextLink];
+        if (projectId) forscoreStore.saveJumpLinks(projectId, next);
+        return next;
+      });
+      undoStackRef.current.push({ kind: 'link', id: nextLink.id });
       return;
     }
     const styleMap = {
@@ -1612,6 +1923,7 @@ export const ScorePreview: React.FC<ScorePreviewProps> = ({
     e.currentTarget.setPointerCapture(e.pointerId);
     setActiveStroke({
       id: `st-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 6)}`,
+      layer: activeLayer,
       color: st.color,
       width: st.width,
       opacity: st.opacity,
@@ -1642,6 +1954,7 @@ export const ScorePreview: React.FC<ScorePreviewProps> = ({
       const finalized = activeStroke;
       setActiveStroke(null);
       if (finalized.points.length >= 1) {
+        undoStackRef.current.push({ kind: 'stroke', id: finalized.id });
         setAnnotations((prev) => {
           const next = [...prev, finalized];
           if (projectId) forscoreStore.saveAnnotations(projectId, next);
@@ -1841,10 +2154,24 @@ export const ScorePreview: React.FC<ScorePreviewProps> = ({
                 type="button"
                 className={`btn btn-secondary btn-xs ${drawTool !== 'off' ? 'active-chip' : ''}`}
                 onClick={() => setDrawTool((t) => (t === 'off' ? 'red' : 'off'))}
-                title="Fingersätze, Atemzeichen & Markierungen ins Blatt zeichnen"
+                title="Fingersätze, Stempel, Text, Sprunglinks & Markierungen ins Blatt zeichnen"
               >
                 <PenTool size={14} />
-                {annotations.length > 0 && <span className="tiny">{annotations.length}</span>}
+                {annotations.length + stamps.length > 0 && (
+                  <span className="tiny">{annotations.length + stamps.length}</span>
+                )}
+              </button>
+            )}
+            {projectId && drawTool === 'off' && annotations.length + stamps.length > 0 && (
+              <button
+                type="button"
+                className={`btn btn-secondary btn-xs ${
+                  showLayerPanel || layers.some((l) => !l.visible) ? 'active-chip' : ''
+                }`}
+                onClick={() => setShowLayerPanel((v) => !v)}
+                title="Annotations-Ebenen ein-/ausblenden"
+              >
+                {layers.some((l) => !l.visible) ? <EyeOff size={14} /> : <Eye size={14} />}
               </button>
             )}
 
@@ -2164,6 +2491,36 @@ export const ScorePreview: React.FC<ScorePreviewProps> = ({
                     >
                       <Download size={12} />
                     </button>
+                    <select
+                      className="voice-inst-select"
+                      value={tr.instrument}
+                      onChange={(e) =>
+                        handleSetTrackInstrument(tr.staffKey, e.target.value as InstrumentId)
+                      }
+                      title={`Klang-Instrument für ${tr.label}`}
+                    >
+                      {INSTRUMENT_GROUPS.map((grp) => (
+                        <optgroup key={grp.group} label={grp.group}>
+                          {grp.items.map((it) => (
+                            <option key={it.id} value={it.id}>
+                              {it.label}
+                            </option>
+                          ))}
+                        </optgroup>
+                      ))}
+                    </select>
+                    <input
+                      type="range"
+                      className="voice-vol-slider"
+                      min={0}
+                      max={100}
+                      value={Math.round(tr.volume * 100)}
+                      disabled={!tr.visible || tr.muted}
+                      onChange={(e) =>
+                        handleSetTrackVolume(tr.staffKey, parseInt(e.target.value, 10) / 100)
+                      }
+                      title={`Lautstärke ${tr.label}: ${Math.round(tr.volume * 100)}%`}
+                    />
                   </div>
                 );
               })}
@@ -2448,6 +2805,15 @@ export const ScorePreview: React.FC<ScorePreviewProps> = ({
                   type="button"
                   className="ab-btn"
                   disabled={savingFix}
+                  onClick={() => void handleApplyNoteFix({ kind: 'toggleTie' })}
+                  title="Haltebogen zur nächsten gleichen Note ein-/ausschalten"
+                >
+                  ⌢ Haltebogen
+                </button>
+                <button
+                  type="button"
+                  className="ab-btn"
+                  disabled={savingFix}
                   onClick={() => void handleApplyNoteFix({ kind: 'toRest' })}
                   title="Note in Pause umwandeln"
                 >
@@ -2458,7 +2824,7 @@ export const ScorePreview: React.FC<ScorePreviewProps> = ({
           </div>
         )}
 
-        {/* Stift-Annotation Toolbar */}
+        {/* Stift-Annotation, Ebenen, Stempel & Sprunglinks Toolbar */}
         {drawTool !== 'off' && projectId && (
           <div className="annotation-bar">
             <div className="row gap-1 wrap">
@@ -2485,35 +2851,161 @@ export const ScorePreview: React.FC<ScorePreviewProps> = ({
               </button>
               <button
                 type="button"
+                className={`btn btn-secondary btn-xs ${drawTool === 'stamp' ? 'active-chip' : ''}`}
+                onClick={() => setDrawTool('stamp')}
+              >
+                <Stamp size={12} /> Stempel
+              </button>
+              <button
+                type="button"
+                className={`btn btn-secondary btn-xs ${drawTool === 'text' ? 'active-chip' : ''}`}
+                onClick={() => setDrawTool('text')}
+              >
+                <Type size={12} /> Text
+              </button>
+              {originalPages.length > 1 && displayMode === 'scan' && (
+                <button
+                  type="button"
+                  className={`btn btn-secondary btn-xs ${drawTool === 'link' ? 'active-chip' : ''}`}
+                  onClick={() => setDrawTool('link')}
+                  title="Klickbaren Sprunglink (z. B. Da Capo / Coda) setzen"
+                >
+                  <Link2 size={12} /> Link
+                </button>
+              )}
+              <button
+                type="button"
                 className={`btn btn-secondary btn-xs ${drawTool === 'eraser' ? 'active-chip' : ''}`}
                 onClick={() => setDrawTool('eraser')}
               >
                 <Eraser size={12} /> Radierer
               </button>
+              <span className="tiny muted">|</span>
+              <button
+                type="button"
+                className={`btn btn-secondary btn-xs ${showLayerPanel ? 'active-chip' : ''}`}
+                onClick={() => setShowLayerPanel((v) => !v)}
+                title="Ebenen verwalten: aktive Ebene wählen, ein-/ausblenden, umbenennen"
+              >
+                <Layers size={12} />
+                <span className="truncate" style={{ maxWidth: 96 }}>
+                  {activeLayerName}
+                </span>
+              </button>
             </div>
+
+            {drawTool === 'stamp' && (
+              <div className="stamp-palette">
+                {STAMP_PRESETS.map((sym) => (
+                  <button
+                    key={sym}
+                    type="button"
+                    className={`ab-btn ${activeStampText === sym ? 'set' : ''}`}
+                    onClick={() => setActiveStampText(sym)}
+                  >
+                    {sym}
+                  </button>
+                ))}
+              </div>
+            )}
+
+            {drawTool === 'text' && (
+              <div className="row gap-1 wrap">
+                <input
+                  type="text"
+                  className="stamp-text-input"
+                  value={customTextInput}
+                  onChange={(e) => setCustomTextInput(e.target.value)}
+                  placeholder="Text-Stempel…"
+                  maxLength={32}
+                />
+                <span className="tiny muted">Tippen zum Platzieren</span>
+              </div>
+            )}
+
+            {drawTool === 'link' && originalPages.length > 1 && (
+              <div className="row gap-1 wrap">
+                <span className="tiny muted">Zielseite:</span>
+                <select
+                  className="zoom-select"
+                  value={linkTargetPage}
+                  onChange={(e) => setLinkTargetPage(parseInt(e.target.value, 10))}
+                >
+                  {originalPages.map((p, idx) => (
+                    <option key={p.id} value={idx + 1}>
+                      Seite {idx + 1}
+                    </option>
+                  ))}
+                </select>
+                <span className="tiny muted">Auf Vorlage tippen</span>
+              </div>
+            )}
+
             <div className="row gap-1">
               <button
                 type="button"
                 className="btn btn-secondary btn-xs"
-                disabled={annotations.length === 0}
+                disabled={annotations.length === 0 && stamps.length === 0 && jumpLinks.length === 0}
                 onClick={() => {
-                  const next = annotations.slice(0, -1);
-                  setAnnotations(next);
-                  forscoreStore.saveAnnotations(projectId, next);
+                  // Undo in creation order (any layer) using the session undo stack
+                  while (undoStackRef.current.length > 0) {
+                    const last = undoStackRef.current.pop()!;
+                    if (last.kind === 'stroke' && annotations.some((a) => a.id === last.id)) {
+                      const next = annotations.filter((a) => a.id !== last.id);
+                      setAnnotations(next);
+                      forscoreStore.saveAnnotations(projectId, next);
+                      return;
+                    }
+                    if (last.kind === 'stamp' && stamps.some((s) => s.id === last.id)) {
+                      const next = stamps.filter((s) => s.id !== last.id);
+                      setStamps(next);
+                      forscoreStore.saveStamps(projectId, next);
+                      return;
+                    }
+                    if (last.kind === 'link' && jumpLinks.some((l) => l.id === last.id)) {
+                      const next = jumpLinks.filter((l) => l.id !== last.id);
+                      setJumpLinks(next);
+                      forscoreStore.saveJumpLinks(projectId, next);
+                      return;
+                    }
+                  }
+                  if (drawTool === 'link' && jumpLinks.length > 0) {
+                    const next = jumpLinks.slice(0, -1);
+                    setJumpLinks(next);
+                    forscoreStore.saveJumpLinks(projectId, next);
+                  } else if (
+                    (drawTool === 'stamp' || drawTool === 'text' || annotations.length === 0) &&
+                    stamps.length > 0
+                  ) {
+                    const next = stamps.slice(0, -1);
+                    setStamps(next);
+                    forscoreStore.saveStamps(projectId, next);
+                  } else if (annotations.length > 0) {
+                    const next = annotations.slice(0, -1);
+                    setAnnotations(next);
+                    forscoreStore.saveAnnotations(projectId, next);
+                  }
                 }}
-                title="Letzten Strich rückgängig"
+                title="Letzte Annotation rückgängig"
               >
                 <Undo2 size={12} />
               </button>
               <button
                 type="button"
                 className="btn btn-secondary btn-xs"
-                disabled={annotations.length === 0}
+                disabled={
+                  !annotations.some((a) => (a.layer ?? 1) === activeLayer) &&
+                  !stamps.some((s) => s.layer === activeLayer)
+                }
                 onClick={() => {
-                  setAnnotations([]);
-                  forscoreStore.clearAnnotations(projectId);
+                  const nextStrokes = annotations.filter((a) => (a.layer ?? 1) !== activeLayer);
+                  const nextStamps = stamps.filter((s) => s.layer !== activeLayer);
+                  setAnnotations(nextStrokes);
+                  setStamps(nextStamps);
+                  forscoreStore.saveAnnotations(projectId, nextStrokes);
+                  forscoreStore.saveStamps(projectId, nextStamps);
                 }}
-                title="Alle Annotationen löschen"
+                title={`Alle Striche & Stempel auf „${activeLayerName}“ löschen`}
               >
                 <Trash2 size={12} />
               </button>
@@ -2528,31 +3020,145 @@ export const ScorePreview: React.FC<ScorePreviewProps> = ({
           </div>
         )}
 
-        {/* Row 2 (Original Scan / PDF mode): Multi-page Pager & Retroactive Image Enhancement */}
+        {/* Annotations-Ebenen Panel (forScore-style layers) */}
+        {showLayerPanel && projectId && (
+          <div className="layer-panel">
+            <div className="row between gap-1">
+              <span className="tiny muted row gap-1">
+                <Layers size={12} /> Annotations-Ebenen
+              </span>
+              <button
+                type="button"
+                className="btn-icon"
+                onClick={() => {
+                  setShowLayerPanel(false);
+                  setPendingDeleteLayerId(null);
+                }}
+                title="Ebenen-Panel schließen"
+              >
+                <X size={13} />
+              </button>
+            </div>
+            {layers.map((l) => {
+              const count =
+                annotations.filter((a) => (a.layer ?? 1) === l.id).length +
+                stamps.filter((s) => s.layer === l.id).length;
+              const isActive = l.id === activeLayer;
+              return (
+                <div key={l.id} className={`layer-row ${isActive ? 'is-active' : ''}`}>
+                  <button
+                    type="button"
+                    className={`voice-pill-btn ${l.visible ? 'on' : ''}`}
+                    onClick={() => handleToggleLayerVisible(l.id)}
+                    title={l.visible ? `„${l.name}“ ausblenden` : `„${l.name}“ einblenden`}
+                  >
+                    {l.visible ? <Eye size={13} /> : <EyeOff size={13} />}
+                  </button>
+                  {isActive ? (
+                    <input
+                      type="text"
+                      className="layer-name-input"
+                      value={l.name}
+                      maxLength={24}
+                      onChange={(e) => handleRenameLayer(l.id, e.target.value)}
+                      onBlur={() => handleCommitLayerName(l.id)}
+                      title="Aktive Ebene umbenennen"
+                    />
+                  ) : (
+                    <button
+                      type="button"
+                      className="layer-name-btn"
+                      onClick={() => {
+                        setActiveLayer(l.id);
+                        setPendingDeleteLayerId(null);
+                      }}
+                      title={`Auf „${l.name}“ zeichnen`}
+                    >
+                      {l.name}
+                    </button>
+                  )}
+                  <span className="tiny muted layer-count">{count}</span>
+                  {layers.length > 1 && (
+                    <button
+                      type="button"
+                      className="btn-icon danger-hover"
+                      onClick={() => handleDeleteLayer(l.id)}
+                      title={`„${l.name}“ inkl. ${count} Annotation(en) löschen`}
+                    >
+                      {pendingDeleteLayerId === l.id ? (
+                        <span className="tiny text-red">Löschen?</span>
+                      ) : (
+                        <Trash2 size={12} />
+                      )}
+                    </button>
+                  )}
+                </div>
+              );
+            })}
+            <div className="row gap-1 wrap">
+              <button
+                type="button"
+                className="btn btn-secondary btn-xs"
+                disabled={layers.length >= MAX_ANNOTATION_LAYERS}
+                onClick={handleAddLayer}
+                title={`Neue Ebene anlegen (max. ${MAX_ANNOTATION_LAYERS})`}
+              >
+                <Plus size={12} /> Ebene
+              </button>
+              {layers.some((l) => !l.visible) && (
+                <button
+                  type="button"
+                  className="btn btn-secondary btn-xs"
+                  onClick={handleShowAllLayers}
+                >
+                  <Eye size={12} /> Alle zeigen
+                </button>
+              )}
+              <span className="tiny muted">
+                Neue Striche landen auf der aktiven Ebene. Der Radierer wirkt nur dort.
+              </span>
+            </div>
+          </div>
+        )}
+
+        {/* Row 2 (Original Scan / PDF mode): Multi-page Pager, Half-Page Turn & Image Enhancement */}
         {displayMode === 'scan' &&
           (originalPages.length > 1 || (onEditOriginalPage && currentOriginalPage)) && (
             <div className="audio-bar" style={{ justifyContent: 'space-between' }}>
-              <div className="row gap-1">
+              <div className="row gap-1 wrap">
                 {originalPages.length > 1 && (
                   <>
                     <button
                       className="btn btn-secondary btn-xs"
-                      disabled={scanPageIdx === 0}
-                      onClick={() => setScanPageIdx((i) => Math.max(0, i - 1))}
+                      disabled={scanPageIdx === 0 && !halfPageSplit}
+                      onClick={goPrevScanPage}
                     >
                       <ChevronLeft size={14} /> Zurück
                     </button>
                     <span className="tiny muted">
-                      S. {scanPageIdx + 1}/{originalPages.length}
+                      {halfPageSplit && originalPages[scanPageIdx + 1]
+                        ? `S. ${scanPageIdx + 1}↓ / ${scanPageIdx + 2}↑`
+                        : `S. ${scanPageIdx + 1}/${originalPages.length}`}
                     </span>
                     <button
                       className="btn btn-secondary btn-xs"
                       disabled={scanPageIdx >= originalPages.length - 1}
-                      onClick={() =>
-                        setScanPageIdx((i) => Math.min(originalPages.length - 1, i + 1))
-                      }
+                      onClick={goNextScanPage}
                     >
                       Weiter <ChevronRight size={14} />
+                    </button>
+                    <button
+                      type="button"
+                      className={`btn btn-secondary btn-xs ${halfPageMode ? 'active-chip' : ''}`}
+                      onClick={() => {
+                        setHalfPageMode((m) => {
+                          if (m) setHalfPageSplit(false);
+                          return !m;
+                        });
+                      }}
+                      title="Halbseitiges Umblättern: zeigt beim Weiterblättern oben die nächste Seite und unten das Ende der aktuellen Seite"
+                    >
+                      ½-Seite
                     </button>
                   </>
                 )}
@@ -2586,44 +3192,110 @@ export const ScorePreview: React.FC<ScorePreviewProps> = ({
             ref={scanScrollRef}
             className={`scan-canvas-wrap ${displayMode === 'scan' && scanZoom <= 1.01 ? 'scan-fit' : ''}`}
           >
-            <div
-              className={`score-surface-box ${displayMode === 'scan' && scanZoom <= 1.01 ? 'scan-fit-box' : ''}`}
-            >
-              <img
-                src={currentOriginalPage.url}
-                alt={currentOriginalPage.filename}
-                className={`scan-zoom-img ${displayMode === 'scan' && scanZoom <= 1.01 ? 'fit-full' : ''}`}
-                style={
-                  displayMode === 'scan' && scanZoom <= 1.01
-                    ? undefined
-                    : { width: `${Math.round((displayMode === 'scan' ? scanZoom : zoom) * 100)}%` }
-                }
-              />
-              {displayMode === 'scan' && (annotations.length > 0 || drawTool !== 'off') && (
-                <svg
-                  className={`annotation-overlay ${drawTool !== 'off' ? 'drawing' : ''}`}
-                  viewBox="0 0 1000 1000"
-                  preserveAspectRatio="none"
-                  onPointerDown={handleDrawPointerDown}
-                  onPointerMove={handleDrawPointerMove}
-                  onPointerUp={handleDrawPointerUp}
-                  onPointerCancel={handleDrawPointerUp}
-                >
-                  {[...annotations, ...(activeStroke ? [activeStroke] : [])].map((st) => (
-                    <polyline
-                      key={st.id}
-                      fill="none"
-                      stroke={st.color}
-                      strokeWidth={st.width}
-                      strokeOpacity={st.opacity}
-                      strokeLinecap="round"
-                      strokeLinejoin="round"
-                      points={st.points.map(([x, y]) => `${x},${y}`).join(' ')}
-                    />
-                  ))}
-                </svg>
-              )}
-            </div>
+            {displayMode === 'scan' &&
+            halfPageMode &&
+            halfPageSplit &&
+            originalPages[scanPageIdx + 1] ? (
+              <div className="half-page-stage">
+                <div className="half-page-half">
+                  <img
+                    src={originalPages[scanPageIdx + 1].url}
+                    alt={originalPages[scanPageIdx + 1].filename}
+                    className="half-page-img-top"
+                  />
+                  <span className="half-page-badge">S. {scanPageIdx + 2} (oben)</span>
+                </div>
+                <div className="half-page-divider" />
+                <div className="half-page-half">
+                  <img
+                    src={currentOriginalPage.url}
+                    alt={currentOriginalPage.filename}
+                    className="half-page-img-bot"
+                  />
+                  <span className="half-page-badge">S. {scanPageIdx + 1} (unten)</span>
+                </div>
+              </div>
+            ) : (
+              <div
+                className={`score-surface-box ${displayMode === 'scan' && scanZoom <= 1.01 ? 'scan-fit-box' : ''}`}
+              >
+                <img
+                  src={currentOriginalPage.url}
+                  alt={currentOriginalPage.filename}
+                  className={`scan-zoom-img ${displayMode === 'scan' && scanZoom <= 1.01 ? 'fit-full' : ''}`}
+                  style={
+                    displayMode === 'scan' && scanZoom <= 1.01
+                      ? undefined
+                      : { width: `${Math.round((displayMode === 'scan' ? scanZoom : zoom) * 100)}%` }
+                  }
+                />
+                {displayMode === 'scan' &&
+                  jumpLinks
+                    .filter((lnk) => lnk.fromPage === scanPageIdx)
+                    .map((lnk) => (
+                      <button
+                        key={lnk.id}
+                        type="button"
+                        className="jump-link-pill"
+                        style={{ left: `${lnk.x / 10}%`, top: `${lnk.y / 10}%` }}
+                        onClick={(e) => {
+                          e.stopPropagation();
+                          setScanPageIdx(
+                            Math.max(0, Math.min(originalPages.length - 1, lnk.targetPage))
+                          );
+                          setHalfPageSplit(false);
+                        }}
+                        title={`Zu Seite ${lnk.targetPage + 1} springen`}
+                      >
+                        {lnk.label}
+                      </button>
+                    ))}
+                {displayMode === 'scan' &&
+                  (annotations.length > 0 || stamps.length > 0 || drawTool !== 'off') && (
+                    <svg
+                      className={`annotation-overlay ${drawTool !== 'off' ? 'drawing' : ''}`}
+                      viewBox="0 0 1000 1000"
+                      preserveAspectRatio="none"
+                      onPointerDown={handleDrawPointerDown}
+                      onPointerMove={handleDrawPointerMove}
+                      onPointerUp={handleDrawPointerUp}
+                      onPointerCancel={handleDrawPointerUp}
+                    >
+                      {[...annotations, ...(activeStroke ? [activeStroke] : [])]
+                        .filter((st) => isLayerVisible(st.layer))
+                        .map((st) => (
+                          <polyline
+                            key={st.id}
+                            fill="none"
+                            stroke={st.color}
+                            strokeWidth={st.width}
+                            strokeOpacity={st.opacity}
+                            strokeLinecap="round"
+                            strokeLinejoin="round"
+                            points={st.points.map(([x, y]) => `${x},${y}`).join(' ')}
+                          />
+                        ))}
+                      {stamps
+                        .filter((sm) => isLayerVisible(sm.layer))
+                        .map((sm) => (
+                          <text
+                            key={sm.id}
+                            x={sm.x}
+                            y={sm.y}
+                            fill={sm.color}
+                            fontSize={sm.size ?? 26}
+                            fontWeight="700"
+                            fontFamily="sans-serif"
+                            dominantBaseline="middle"
+                            textAnchor="middle"
+                          >
+                            {sm.text}
+                          </text>
+                        ))}
+                    </svg>
+                  )}
+              </div>
+            )}
           </div>
         )}
 
@@ -2650,7 +3322,7 @@ export const ScorePreview: React.FC<ScorePreviewProps> = ({
                 onClick={handleScoreClick}
                 title="Auf einen Takt tippen, um den Abspielbalken dorthin zu setzen"
               />
-              {(annotations.length > 0 || drawTool !== 'off') && (
+              {(annotations.length > 0 || stamps.length > 0 || drawTool !== 'off') && (
                 <svg
                   className={`annotation-overlay ${drawTool !== 'off' ? 'drawing' : ''}`}
                   viewBox="0 0 1000 1000"
@@ -2660,18 +3332,37 @@ export const ScorePreview: React.FC<ScorePreviewProps> = ({
                   onPointerUp={handleDrawPointerUp}
                   onPointerCancel={handleDrawPointerUp}
                 >
-                  {[...annotations, ...(activeStroke ? [activeStroke] : [])].map((st) => (
-                    <polyline
-                      key={st.id}
-                      fill="none"
-                      stroke={st.color}
-                      strokeWidth={st.width}
-                      strokeOpacity={st.opacity}
-                      strokeLinecap="round"
-                      strokeLinejoin="round"
-                      points={st.points.map(([x, y]) => `${x},${y}`).join(' ')}
-                    />
-                  ))}
+                  {[...annotations, ...(activeStroke ? [activeStroke] : [])]
+                    .filter((st) => isLayerVisible(st.layer))
+                    .map((st) => (
+                      <polyline
+                        key={st.id}
+                        fill="none"
+                        stroke={st.color}
+                        strokeWidth={st.width}
+                        strokeOpacity={st.opacity}
+                        strokeLinecap="round"
+                        strokeLinejoin="round"
+                        points={st.points.map(([x, y]) => `${x},${y}`).join(' ')}
+                      />
+                    ))}
+                  {stamps
+                    .filter((sm) => isLayerVisible(sm.layer))
+                    .map((sm) => (
+                      <text
+                        key={sm.id}
+                        x={sm.x}
+                        y={sm.y}
+                        fill={sm.color}
+                        fontSize={sm.size ?? 26}
+                        fontWeight="700"
+                        fontFamily="sans-serif"
+                        dominantBaseline="middle"
+                        textAnchor="middle"
+                      >
+                        {sm.text}
+                      </text>
+                    ))}
                 </svg>
               )}
             </div>

@@ -74,10 +74,43 @@ export interface ProjectInfo {
   voice_label?: string;
 }
 
+export interface AnnotationLayer {
+  id: number;
+  name: string;
+  visible: boolean;
+}
+
 export interface AnnotationStroke {
   id: string;
+  layer?: number;
   color: string;
   width: number;
   opacity: number;
   points: Array<[number, number]>; // normalized 0..1000
+}
+
+export interface AnnotationStamp {
+  id: string;
+  layer: number;
+  x: number; // normalized 0..1000
+  y: number; // normalized 0..1000
+  text: string;
+  color: string;
+  size?: number;
+}
+
+export interface ScoreJumpLink {
+  id: string;
+  fromPage: number; // 0-based page index
+  targetPage: number; // 0-based page index
+  x: number; // normalized 0..1000
+  y: number; // normalized 0..1000
+  label: string;
+}
+
+export interface ScoreBookmark {
+  id: string;
+  title: string;
+  startPage: number; // 1-based page number
+  endPage?: number;
 }

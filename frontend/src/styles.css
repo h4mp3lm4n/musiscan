@@ -2512,3 +2512,220 @@ h1, h2, h3, p {
     display: none !important;
   }
 }
+
+/* Live Auto-Scan Overlay */
+.auto-scan-overlay {
+  position: absolute;
+  inset: 0;
+  pointer-events: none;
+  z-index: 4;
+}
+
+.live-sheet-box {
+  position: absolute;
+  border: 2.5px solid #34d399;
+  border-radius: 6px;
+  background: rgba(52, 211, 153, 0.08);
+  box-shadow: 0 0 0 9999px rgba(0, 0, 0, 0.25);
+  transition: left 0.14s ease, top 0.14s ease, width 0.14s ease, height 0.14s ease;
+}
+
+.auto-scan-status {
+  position: absolute;
+  top: 0.7rem;
+  left: 50%;
+  transform: translateX(-50%);
+  padding: 0.28rem 0.72rem;
+  border-radius: 999px;
+  background: rgba(15, 23, 42, 0.82);
+  border: 1px solid rgba(52, 211, 153, 0.55);
+  color: #ecfdf5;
+  font-size: 0.76rem;
+  font-weight: 600;
+  white-space: nowrap;
+  z-index: 5;
+  pointer-events: none;
+}
+
+/* Voice Mixer Instrument & Volume Controls */
+.voice-inst-select {
+  background: rgba(15, 23, 42, 0.75);
+  color: var(--text);
+  border: 1px solid rgba(148, 163, 184, 0.28);
+  border-radius: 6px;
+  padding: 0.16rem 0.35rem;
+  font-size: 0.72rem;
+  max-width: 118px;
+}
+
+.voice-vol-slider {
+  width: 64px;
+  accent-color: var(--sky);
+  cursor: pointer;
+}
+
+/* Annotation Stamp Palette & Text Input */
+.stamp-palette {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.25rem;
+}
+
+.stamp-text-input {
+  background: rgba(15, 23, 42, 0.8);
+  color: var(--text);
+  border: 1px solid rgba(148, 163, 184, 0.32);
+  border-radius: 6px;
+  padding: 0.2rem 0.45rem;
+  font-size: 0.76rem;
+  width: 150px;
+}
+
+/* Half-Page Turn Split View */
+.half-page-stage {
+  display: flex;
+  flex-direction: column;
+  width: 100%;
+  height: 100%;
+  max-height: 100%;
+  background: #fff;
+  overflow: hidden;
+  border-radius: 8px;
+}
+
+.half-page-half {
+  position: relative;
+  flex: 1 1 50%;
+  overflow: hidden;
+  display: flex;
+  justify-content: center;
+  background: #fff;
+}
+
+.half-page-img-top,
+.half-page-img-bot {
+  width: 100%;
+  height: 200%;
+  object-fit: contain;
+  display: block;
+}
+
+.half-page-img-top {
+  align-self: flex-start;
+  object-position: top center;
+}
+
+.half-page-img-bot {
+  align-self: flex-end;
+  object-position: bottom center;
+}
+
+.half-page-divider {
+  height: 3px;
+  background: linear-gradient(90deg, transparent, #38bdf8, transparent);
+  flex-shrink: 0;
+}
+
+.half-page-badge {
+  position: absolute;
+  right: 0.5rem;
+  top: 0.4rem;
+  background: rgba(15, 23, 42, 0.78);
+  color: #e0f2fe;
+  font-size: 0.7rem;
+  font-weight: 600;
+  padding: 0.16rem 0.48rem;
+  border-radius: 999px;
+  pointer-events: none;
+}
+
+/* Clickable Score Jump Link Pill */
+.jump-link-pill {
+  position: absolute;
+  transform: translate(-50%, -50%);
+  z-index: 6;
+  background: rgba(14, 165, 233, 0.92);
+  color: #fff;
+  border: 1.5px solid #fff;
+  border-radius: 999px;
+  padding: 0.2rem 0.55rem;
+  font-size: 0.74rem;
+  font-weight: 700;
+  cursor: pointer;
+  box-shadow: 0 2px 8px rgba(0, 0, 0, 0.35);
+}
+
+.jump-link-pill:hover {
+  background: #0284c7;
+  transform: translate(-50%, -50%) scale(1.06);
+}
+
+/* Annotations-Ebenen Panel */
+.layer-panel {
+  display: flex;
+  flex-direction: column;
+  gap: 0.35rem;
+  padding: 0.5rem 0.65rem;
+  border-top: 1px solid rgba(148, 163, 184, 0.18);
+  background: rgba(15, 23, 42, 0.55);
+}
+
+.layer-row {
+  display: flex;
+  align-items: center;
+  gap: 0.4rem;
+  padding: 0.18rem 0.3rem;
+  border-radius: 8px;
+  border: 1px solid transparent;
+}
+
+.layer-row.is-active {
+  border-color: rgba(56, 189, 248, 0.55);
+  background: rgba(56, 189, 248, 0.08);
+}
+
+.layer-name-btn {
+  flex: 1 1 auto;
+  min-width: 0;
+  text-align: left;
+  background: none;
+  border: none;
+  color: var(--text);
+  font-size: 0.8rem;
+  padding: 0.2rem 0.3rem;
+  cursor: pointer;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.layer-name-input {
+  flex: 1 1 auto;
+  min-width: 0;
+  background: rgba(15, 23, 42, 0.85);
+  color: var(--text);
+  border: 1px solid rgba(56, 189, 248, 0.45);
+  border-radius: 6px;
+  padding: 0.2rem 0.4rem;
+  font-size: 0.8rem;
+  font-weight: 600;
+}
+
+.layer-count {
+  min-width: 1.4rem;
+  text-align: right;
+}
+
+/* Bookmarks / Stücke im Heft */
+.bookmark-list {
+  display: flex;
+  flex-direction: column;
+  gap: 0.4rem;
+  margin-top: 0.65rem;
+}
+
+.bookmark-item {
+  display: flex;
+  align-items: center;
+  gap: 0.4rem;
+}

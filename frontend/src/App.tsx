@@ -42,11 +42,20 @@ import {
   Check,
   SlidersHorizontal,
   RotateCcw,
+  Bookmark,
+  Printer,
 } from 'lucide-react';
 import { api, getBackendOrigin, setBackendOrigin } from './api';
 import { localStore } from './browser/localStore';
 import { forscoreStore } from './browser/forscoreStore';
-import { parseSetlistBundle, serializeSetlistBundle } from './browser/scoreTools';
+import {
+  exportSetlistCsv,
+  openAnnotatedPrintWindow,
+  parseProjectArchive,
+  parseSetlistBundle,
+  serializeProjectArchive,
+  serializeSetlistBundle,
+} from './browser/scoreTools';
 import { isTauriNative, type OmrCvProgress } from './native/tauriBridge';
 import { CameraModal } from './components/CameraModal';
 import {
@@ -69,9 +78,19 @@ import type {
   LibraryTaxonomy,
   PageInfo,
   ProjectInfo,
+  ScoreBookmark,
   SetlistInfo,
   SystemCapabilities,
 } from './types';
+
+function blobToDataUrl(blob: Blob): Promise<string> {
+  return new Promise((resolve, reject) => {
+    const reader = new FileReader();
+    reader.onload = () => resolve(String(reader.result || ''));
+    reader.onerror = () => reject(reader.error || new Error('Datei konnte nicht gelesen werden.'));
+    reader.readAsDataURL(blob);
+  });
+}
 
 type AppTab = 'library' | 'scan' | 'detail' | 'practice';
 
@@ -106,6 +125,10 @@ export const App: React.FC = () => {
   const [activeProject, setActiveProject] = useState<ProjectInfo | null>(null);
   const [selectedEngine, setSelectedEngine] = useState<EngineMode>('pro');
   const [selectedPageId, setSelectedPageId] = useState<string | null>(null);
+  const [practiceStartPageIdx, setPracticeStartPageIdx] = useState(0);
+  const [bookmarks, setBookmarks] = useState<ScoreBookmark[]>([]);
+  const [newBookmarkTitle, setNewBookmarkTitle] = useState('');
+  const [newBookmarkPage, setNewBookmarkPage] = useState(1);
 
   // Resolved URLs for active project
   const [pageImageUrls, setPageImageUrls] = useState<Record<string, string>>({});
@@ -460,6 +483,12 @@ export const App: React.FC = () => {
 
   const selectedPage =
     activeProject?.pages.find((p) => p.id === selectedPageId) ?? activeProject?.pages[0] ?? null;
+
+  useEffect(() => {
+    setBookmarks(activeProject ? forscoreStore.getBookmarks(activeProject.id) : []);
+    setNewBookmarkTitle('');
+    setNewBookmarkPage(1);
+  }, [activeProject?.id]);
 
   useEffect(() => {
     let cancelled = false;
@@ -984,10 +1013,235 @@ export const App: React.FC = () => {
     }
   };
 
+  const handleExportSetlistCsv = (sl: SetlistInfo, slProjs: ProjectInfo[]) => {
+    if (slProjs.length === 0) return;
+    const csv = exportSetlistCsv(sl.name, slProjs);
+    const blob = new Blob([csv], { type: 'text/csv;charset=utf-8' });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = `${sl.name.replace(/[^\w\däöüÄÖÜß-]+/g, '_')}.csv`;
+    document.body.appendChild(a);
+    a.click();
+    a.remove();
+    window.setTimeout(() => URL.revokeObjectURL(url), 1000);
+  };
+
+  const handleExportProjectArchive = async (proj: ProjectInfo) => {
+    setErrorBanner(null);
+    setBusyMessage(`Exportiere „${proj.name}“…`);
+    try {
+      const musicxml = backendConnected
+        ? proj.has_merged_musicxml
+          ? await api.fetchText(api.mergedMusicXmlUrl(proj.id)).catch(() => null)
+          : null
+        : await localStore.getMergedMusicXmlText(proj.id);
+
+      const pages: Array<{ filename: string; dataUrl: string }> = [];
+      for (const p of proj.pages) {
+        try {
+          const blob = backendConnected
+            ? await fetch(api.pageImageUrl(proj.id, p.id)).then((r) => r.blob())
+            : await localStore.getPageImageBlob(proj.id, p.id);
+          if (blob) {
+            const dataUrl = await blobToDataUrl(blob);
+            if (dataUrl) pages.push({ filename: p.filename, dataUrl });
+          }
+        } catch {
+          // skip unreadable page
+        }
+      }
+
+      const json = serializeProjectArchive({
+        format: 'musiscan-project',
+        version: 1,
+        exported_at: new Date().toISOString(),
+        project: {
+          name: proj.name,
+          artist: proj.artist,
+          genre: proj.genre,
+          tags: proj.tags,
+          musical_key: proj.musical_key,
+          difficulty: proj.difficulty,
+          notes: proj.notes,
+          voice_label: proj.voice_label,
+          annotations: forscoreStore.getAnnotations(proj.id),
+          stamps: forscoreStore.getStamps(proj.id),
+          layers: forscoreStore.getLayers(proj.id),
+          jumpLinks: forscoreStore.getJumpLinks(proj.id),
+          bookmarks: forscoreStore.getBookmarks(proj.id),
+          musicxml,
+          pages,
+        },
+      });
+      const blob = new Blob([json], { type: 'application/json' });
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement('a');
+      a.href = url;
+      a.download = `${proj.name.replace(/[^\w\däöüÄÖÜß-]+/g, '_')}.musiscan.json`;
+      document.body.appendChild(a);
+      a.click();
+      a.remove();
+      window.setTimeout(() => URL.revokeObjectURL(url), 1000);
+    } catch (err) {
+      setErrorBanner(err instanceof Error ? err.message : 'Projekt-Export fehlgeschlagen.');
+    } finally {
+      setBusyMessage(null);
+    }
+  };
+
+  const handlePrintAnnotatedProject = async (proj: ProjectInfo) => {
+    if (proj.pages.length === 0) return;
+    setErrorBanner(null);
+    setBusyMessage('Druckansicht wird vorbereitet…');
+    try {
+      const urls: string[] = [];
+      for (const p of proj.pages) {
+        const blob = backendConnected
+          ? await fetch(api.pageImageUrl(proj.id, p.id)).then((r) => r.blob())
+          : await localStore.getPageImageBlob(proj.id, p.id);
+        if (blob) {
+          urls.push(await blobToDataUrl(blob));
+        }
+      }
+      if (urls.length === 0) {
+        throw new Error('Keine Vorlagen-Seiten zum Drucken gefunden.');
+      }
+      const printLayers = forscoreStore.getLayers(proj.id);
+      const layerVisible = (id?: number) =>
+        printLayers.find((l) => l.id === (id ?? 1))?.visible ?? true;
+      openAnnotatedPrintWindow(
+        proj.name,
+        urls,
+        forscoreStore.getAnnotations(proj.id).filter((a) => layerVisible(a.layer)),
+        forscoreStore.getStamps(proj.id).filter((s) => layerVisible(s.layer))
+      );
+    } catch (err) {
+      setErrorBanner(err instanceof Error ? err.message : 'Druckvorschau fehlgeschlagen.');
+    } finally {
+      setBusyMessage(null);
+    }
+  };
+
+  const handleAddBookmark = (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!activeProject || !newBookmarkTitle.trim()) return;
+    const maxPage = Math.max(1, activeProject.pages.length);
+    const startPage = Math.max(1, Math.min(maxPage, newBookmarkPage));
+    const next: ScoreBookmark[] = [
+      ...bookmarks,
+      {
+        id: `bm-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 6)}`,
+        title: newBookmarkTitle.trim(),
+        startPage,
+      },
+    ].sort((a, b) => a.startPage - b.startPage);
+    forscoreStore.saveBookmarks(activeProject.id, next);
+    setBookmarks(next);
+    setNewBookmarkTitle('');
+  };
+
+  const handleDeleteBookmark = (bookmarkId: string) => {
+    if (!activeProject) return;
+    const next = bookmarks.filter((b) => b.id !== bookmarkId);
+    forscoreStore.saveBookmarks(activeProject.id, next);
+    setBookmarks(next);
+  };
+
   const handleImportScoreFile = async (e: React.ChangeEvent<HTMLInputElement>) => {
     const file = e.target.files?.[0];
     e.target.value = '';
     if (!file) return;
+
+    if (file.name.toLowerCase().endsWith('.json')) {
+      setErrorBanner(null);
+      setBusyMessage(`Importiere Archiv „${file.name}“…`);
+      try {
+        const text = await file.text();
+        const peek = JSON.parse(text) as { format?: string };
+        if (peek?.format === 'musiscan-bundle') {
+          setBusyMessage(null);
+          await handleImportSetlistBundle(file);
+          return;
+        }
+        const archive = parseProjectArchive(text);
+        const ap = archive.project;
+        const created = backendConnected
+          ? await api.createProject(ap.name, {
+              artist: ap.artist,
+              genre: ap.genre,
+              tags: ap.tags,
+              source_type: ap.pages.length > 0 ? 'scan' : 'import',
+            })
+          : await localStore.createProject(ap.name, {
+              artist: ap.artist,
+              genre: ap.genre,
+              tags: ap.tags,
+              source_type: ap.pages.length > 0 ? 'scan' : 'import',
+            });
+
+        let updated = created;
+        if (!backendConnected) {
+          if (ap.pages && ap.pages.length > 0) {
+            updated = await localStore.importProjectPagesFromDataUrls(created.id, ap.pages);
+          }
+          if (ap.musicxml) {
+            updated = await localStore.updateProjectMusicXml(created.id, ap.musicxml);
+          }
+        } else {
+          if (ap.pages && ap.pages.length > 0) {
+            const files: File[] = [];
+            for (const pg of ap.pages) {
+              const res = await fetch(pg.dataUrl);
+              const blob = await res.blob();
+              files.push(
+                new File([blob], pg.filename || 'seite.jpg', { type: blob.type || 'image/jpeg' })
+              );
+            }
+            if (files.length > 0) {
+              updated = await api.uploadPages(created.id, files);
+            }
+          }
+          if (ap.musicxml) {
+            const xmlFile = new File([ap.musicxml], `${ap.name}.musicxml`, {
+              type: 'application/vnd.recordare.musicxml+xml',
+            });
+            updated = await api.importScore(created.id, xmlFile);
+          }
+        }
+
+        forscoreStore.saveProjectMeta(updated.id, {
+          musical_key: ap.musical_key,
+          difficulty: ap.difficulty,
+          notes: ap.notes,
+          voice_label: ap.voice_label,
+        });
+        if (ap.annotations && ap.annotations.length > 0) {
+          forscoreStore.saveAnnotations(updated.id, ap.annotations);
+        }
+        if (ap.stamps && ap.stamps.length > 0) {
+          forscoreStore.saveStamps(updated.id, ap.stamps);
+        }
+        if (ap.layers && ap.layers.length > 0) {
+          forscoreStore.saveLayers(updated.id, ap.layers);
+        }
+        if (ap.jumpLinks && ap.jumpLinks.length > 0) {
+          forscoreStore.saveJumpLinks(updated.id, ap.jumpLinks);
+        }
+        if (ap.bookmarks && ap.bookmarks.length > 0) {
+          forscoreStore.saveBookmarks(updated.id, ap.bookmarks);
+        }
+        syncProject(updated);
+        setPracticeStartPageIdx(0);
+        setActiveTab(updated.has_merged_musicxml || updated.pages.length > 0 ? 'practice' : 'detail');
+        void refreshTaxonomy(backendConnected);
+      } catch (err) {
+        setErrorBanner(err instanceof Error ? err.message : 'Archiv-Import fehlgeschlagen.');
+      } finally {
+        setBusyMessage(null);
+      }
+      return;
+    }
 
     setErrorBanner(null);
     setBusyMessage(`Importiere „${file.name}“…`);
@@ -1000,6 +1254,7 @@ export const App: React.FC = () => {
         ? await api.importScore(target.id, file)
         : await localStore.importScore(target.id, file);
       syncProject(updated);
+      setPracticeStartPageIdx(0);
       setActiveTab('practice');
       void refreshTaxonomy(backendConnected);
     } catch (err) {
@@ -1192,9 +1447,10 @@ export const App: React.FC = () => {
 
   const activeEngineInfo = capabilities?.engines.find((e) => e.id === selectedEngine);
 
-  const openProjectIn = (proj: ProjectInfo, tab: AppTab) => {
+  const openProjectIn = (proj: ProjectInfo, tab: AppTab, startPageIdx = 0) => {
     setActiveProject(proj);
     setSelectedPageId(proj.pages[0]?.id ?? null);
+    setPracticeStartPageIdx(startPageIdx);
     const isHandwritten =
       proj.tags.some((t) => t.toLowerCase().includes('handschrift')) ||
       proj.pages.some((p) => p.engine_used === 'handwriting');
@@ -1354,7 +1610,7 @@ export const App: React.FC = () => {
       <input
         ref={importInputRef}
         type="file"
-        accept=".musicxml,.mxl,.xml,.mid,.midi"
+        accept=".musicxml,.mxl,.xml,.mid,.midi,.json,.musiscan.json"
         style={{ display: 'none' }}
         onChange={handleImportScoreFile}
       />
@@ -1563,6 +1819,14 @@ export const App: React.FC = () => {
                               title="Komplette Konzertmappe als .musiscan.json teilen/sichern"
                             >
                               <Download size={13} /> Exportieren
+                            </button>
+                            <button
+                              className="btn btn-secondary btn-xs"
+                              disabled={slProjs.length === 0}
+                              onClick={() => handleExportSetlistCsv(sl, slProjs)}
+                              title="Programm-Ablauf als CSV-Tabelle für Probe/Konzert exportieren"
+                            >
+                              CSV
                             </button>
                             <button
                               className="btn btn-primary btn-xs"
@@ -2103,9 +2367,30 @@ export const App: React.FC = () => {
                   {(activeProject.has_merged_musicxml || activeProject.pages.length > 0) && (
                     <button
                       className="btn btn-primary btn-sm"
-                      onClick={() => setActiveTab('practice')}
+                      onClick={() => {
+                        setPracticeStartPageIdx(0);
+                        setActiveTab('practice');
+                      }}
                     >
                       <Headphones size={15} /> Üben
+                    </button>
+                  )}
+                  <button
+                    className="btn btn-secondary btn-sm"
+                    onClick={() => void handleExportProjectArchive(activeProject)}
+                    disabled={!!busyMessage}
+                    title="Komplettes Stück (Seiten, Noten & Annotationen) als .musiscan.json sichern/teilen"
+                  >
+                    <Download size={14} /> Export
+                  </button>
+                  {activeProject.pages.length > 0 && (
+                    <button
+                      className="btn btn-secondary btn-sm"
+                      onClick={() => void handlePrintAnnotatedProject(activeProject)}
+                      disabled={!!busyMessage}
+                      title="Vorlagen inkl. aller Annotationen & Stempel drucken oder als PDF speichern"
+                    >
+                      <Printer size={14} /> Druck / PDF
                     </button>
                   )}
                   <button
@@ -2336,6 +2621,79 @@ export const App: React.FC = () => {
                 }}
               />
             </section>
+
+            {/* Lesezeichen / Stücke im Heft (for multi-page scores & books) */}
+            {activeProject.pages.length >= 2 && (
+              <section className="card">
+                <div className="row between wrap gap-2" style={{ marginBottom: '0.5rem' }}>
+                  <div>
+                    <h3>Lesezeichen / Stücke im Heft</h3>
+                    <span className="muted tiny">
+                      Markiere einzelne Stücke oder Sätze in einem mehrseitigen Notenheft für
+                      direkten Sprung beim Üben.
+                    </span>
+                  </div>
+                </div>
+                <form className="row gap-1 wrap" onSubmit={handleAddBookmark}>
+                  <input
+                    type="text"
+                    placeholder="Titel / Satz (z. B. Allegro, Nr. 4)…"
+                    value={newBookmarkTitle}
+                    onChange={(e) => setNewBookmarkTitle(e.target.value)}
+                    style={{ flex: '1 1 180px' }}
+                  />
+                  <label className="row gap-1 tiny muted">
+                    Ab Seite
+                    <input
+                      type="number"
+                      min={1}
+                      max={activeProject.pages.length}
+                      value={newBookmarkPage}
+                      onChange={(e) =>
+                        setNewBookmarkPage(Math.max(1, parseInt(e.target.value, 10) || 1))
+                      }
+                      style={{ width: 64 }}
+                    />
+                  </label>
+                  <button
+                    type="submit"
+                    className="btn btn-secondary btn-sm"
+                    disabled={!newBookmarkTitle.trim()}
+                  >
+                    <Bookmark size={14} /> Merken
+                  </button>
+                </form>
+
+                {bookmarks.length > 0 && (
+                  <div className="bookmark-list">
+                    {bookmarks.map((bm) => (
+                      <div key={bm.id} className="bookmark-item">
+                        <button
+                          type="button"
+                          className="btn btn-secondary btn-xs"
+                          style={{ flex: 1, justifyContent: 'space-between' }}
+                          onClick={() => openProjectIn(activeProject, 'practice', bm.startPage - 1)}
+                        >
+                          <span className="row gap-1">
+                            <Bookmark size={13} className="text-sky" />
+                            <strong>{bm.title}</strong>
+                          </span>
+                          <span className="tiny muted">S. {bm.startPage} →</span>
+                        </button>
+                        <button
+                          type="button"
+                          className="btn-icon danger-hover"
+                          onClick={() => handleDeleteBookmark(bm.id)}
+                          title="Lesezeichen löschen"
+                        >
+                          <Trash2 size={13} />
+                        </button>
+                      </div>
+                    ))}
+                  </div>
+                )}
+              </section>
+            )}
           </div>
         </main>
       )}
@@ -2354,6 +2712,7 @@ export const App: React.FC = () => {
               musicXmlUrl={activeUrls.mergedXml}
               midiUrl={activeUrls.mergedMidi}
               originalPages={originalPages}
+              initialScanPageIdx={practiceStartPageIdx}
               cacheKey={`${activeProject.updated_at}-practice`}
               canSwitchProject={projects.length > 1}
               onOpenProjectPicker={() => setShowProjectPicker(true)}
