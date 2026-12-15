@@ -17,12 +17,16 @@ import {
 import {
   DEFAULT_QUAD_CORNERS,
   DEFAULT_RECT_CROP,
-  detectLiveSheetRect,
+  detectSheetQuad,
   loadSavedEnhanceSettings,
   processPageImageBlob,
   saveEnhanceSettings,
-  type RectCrop,
 } from '../utils/imageEnhance';
+import { warpPerspectiveBlob } from '../utils/perspectiveWarp';
+import type { SheetQuad } from '../utils/sheetDetect';
+
+const quadDelta = (a: SheetQuad, b: SheetQuad) =>
+  Math.max(...a.map((p, i) => Math.max(Math.abs(p.x - b[i].x), Math.abs(p.y - b[i].y))));
 
 interface CameraModalProps {
   onCapture: (file: File) => Promise<void> | void;
@@ -50,7 +54,9 @@ export const CameraModal: React.FC<CameraModalProps> = ({
   const [fullBlob, setFullBlob] = useState<Blob | null>(null);
   const [useFrameCrop, setUseFrameCrop] = useState(true);
   const [autoScanEnabled, setAutoScanEnabled] = useState(false);
-  const [liveSheetRect, setLiveSheetRect] = useState<RectCrop | null>(null);
+  const [liveQuad, setLiveQuad] = useState<SheetQuad | null>(null);
+  const [videoDims, setVideoDims] = useState<{ w: number; h: number } | null>(null);
+  const [detectedQuad, setDetectedQuad] = useState<SheetQuad | null>(null);
   const [liveStableTicks, setLiveStableTicks] = useState(0);
   const [saving, setSaving] = useState(false);
   const [pagesAdded, setPagesAdded] = useState(initialPagesCount);
@@ -145,7 +151,7 @@ export const CameraModal: React.FC<CameraModalProps> = ({
     }
   };
 
-  const captureWithRect = (customRect?: RectCrop) => {
+  const captureWithRect = (autoMode = false, liveFallbackQuad: SheetQuad | null = null) => {
     const video = videoRef.current;
     const canvas = canvasRef.current;
     if (!video || !canvas) return;
@@ -160,15 +166,34 @@ export const CameraModal: React.FC<CameraModalProps> = ({
     const vRect = video.getBoundingClientRect();
     const fRect = a4FrameRef.current?.getBoundingClientRect();
 
+    // Auto-Scan: re-detect the sheet corners on the captured frame itself (more precise than the
+    // low-res live preview and robust against movement between the last tick and the shutter).
+    let autoQuad: SheetQuad | null = null;
+    if (autoMode) {
+      const scale = Math.min(1, 520 / Math.max(vw, vh));
+      const small = document.createElement('canvas');
+      small.width = Math.max(40, Math.round(vw * scale));
+      small.height = Math.max(40, Math.round(vh * scale));
+      const sctx = small.getContext('2d', { willReadFrequently: true });
+      if (sctx) {
+        sctx.drawImage(canvas, 0, 0, small.width, small.height);
+        const res = detectSheetQuad(small);
+        autoQuad = res.found ? res.quad : liveFallbackQuad;
+      } else {
+        autoQuad = liveFallbackQuad;
+      }
+    }
+
     canvas.toBlob(
       (rawFullBlob) => {
         if (!rawFullBlob) return;
 
-        const finishCapture = (nextCropped: Blob | null) => {
+        const finishCapture = (nextCropped: Blob | null, quad: SheetQuad | null = null) => {
           setFullBlob(rawFullBlob);
           setCroppedBlob(nextCropped);
+          setDetectedQuad(quad);
           setUseFrameCrop(true);
-          setLiveSheetRect(null);
+          setLiveQuad(null);
           setLiveStableTicks(0);
           setEditorState((prev) => ({
             ...prev,
@@ -179,14 +204,20 @@ export const CameraModal: React.FC<CameraModalProps> = ({
           stopStream();
         };
 
+        if (autoMode) {
+          if (autoQuad) {
+            const q = autoQuad;
+            warpPerspectiveBlob(rawFullBlob, q)
+              .then((warped) => finishCapture(warped, q))
+              .catch(() => finishCapture(null));
+          } else {
+            finishCapture(null);
+          }
+          return;
+        }
+
         let cropPx: { sx: number; sy: number; sw: number; sh: number } | null = null;
-        if (customRect) {
-          const sx = Math.max(0, Math.floor((customRect.x - 0.02) * vw));
-          const sy = Math.max(0, Math.floor((customRect.y - 0.02) * vh));
-          const sw = Math.min(vw - sx, Math.ceil((customRect.w + 0.04) * vw));
-          const sh = Math.min(vh - sy, Math.ceil((customRect.h + 0.04) * vh));
-          if (sw >= 64 && sh >= 64) cropPx = { sx, sy, sw, sh };
-        } else if (fRect && vRect.width > 0 && vRect.height > 0 && fRect.width > 20 && fRect.height > 20) {
+        if (fRect && vRect.width > 0 && vRect.height > 0 && fRect.width > 20 && fRect.height > 20) {
           // Exact object-fit: cover mapping from displayed video rect to native sensor pixels + 2% bleed
           const scale = Math.max(vRect.width / vw, vRect.height / vh);
           const offsetX = (vw * scale - vRect.width) / 2;
@@ -226,19 +257,19 @@ export const CameraModal: React.FC<CameraModalProps> = ({
   };
 
   const takePhoto = () => {
-    captureWithRect(autoScanEnabled && liveSheetRect ? liveSheetRect : undefined);
+    captureWithRect(autoScanEnabled, liveQuad);
   };
 
   // Real-time Auto-Scan sheet detection + auto-trigger once sheet stays stable for ~1s
   useEffect(() => {
     if (!autoScanEnabled || activeBlob || error) {
-      setLiveSheetRect(null);
+      setLiveQuad(null);
       setLiveStableTicks(0);
       return;
     }
 
     const scratch = document.createElement('canvas');
-    let prevRect: RectCrop | null = null;
+    let prevQuad: SheetQuad | null = null;
     let streak = 0;
 
     const timer = window.setInterval(() => {
@@ -246,41 +277,37 @@ export const CameraModal: React.FC<CameraModalProps> = ({
       if (!video || video.videoWidth < 64 || video.videoHeight < 64) return;
       const vw = video.videoWidth;
       const vh = video.videoHeight;
-      const sw = 180;
-      const sh = Math.max(80, Math.round((vh * sw) / vw));
+      setVideoDims((prev) => (prev && prev.w === vw && prev.h === vh ? prev : { w: vw, h: vh }));
+      const scale = 240 / Math.max(vw, vh);
+      const sw = Math.max(60, Math.round(vw * scale));
+      const sh = Math.max(60, Math.round(vh * scale));
       scratch.width = sw;
       scratch.height = sh;
       const ctx = scratch.getContext('2d', { willReadFrequently: true });
       if (!ctx) return;
       ctx.drawImage(video, 0, 0, sw, sh);
 
-      const res = detectLiveSheetRect(scratch);
+      const res = detectSheetQuad(scratch);
       if (!res.found) {
-        prevRect = null;
+        prevQuad = null;
         streak = 0;
-        setLiveSheetRect(null);
+        setLiveQuad(null);
         setLiveStableTicks(0);
         return;
       }
 
-      if (
-        prevRect &&
-        Math.abs(res.rect.x - prevRect.x) < 0.028 &&
-        Math.abs(res.rect.y - prevRect.y) < 0.028 &&
-        Math.abs(res.rect.w - prevRect.w) < 0.032 &&
-        Math.abs(res.rect.h - prevRect.h) < 0.032
-      ) {
+      if (prevQuad && quadDelta(prevQuad, res.quad) < 0.025) {
         streak += 1;
       } else {
         streak = 1;
       }
-      prevRect = res.rect;
-      setLiveSheetRect(res.rect);
+      prevQuad = res.quad;
+      setLiveQuad(res.quad);
       setLiveStableTicks(streak);
 
       if (streak >= 4) {
         window.clearInterval(timer);
-        captureWithRect(res.rect);
+        captureWithRect(true, res.quad);
       }
     }, 260);
 
@@ -290,6 +317,7 @@ export const CameraModal: React.FC<CameraModalProps> = ({
   const retake = () => {
     setCroppedBlob(null);
     setFullBlob(null);
+    setDetectedQuad(null);
     setUseFrameCrop(true);
     setEditorState((prev) => ({
       ...prev,
@@ -405,19 +433,23 @@ export const CameraModal: React.FC<CameraModalProps> = ({
             <video ref={videoRef} autoPlay playsInline muted className="camera-video-lg" />
             {autoScanEnabled ? (
               <div className="auto-scan-overlay" aria-hidden="true">
-                {liveSheetRect && (
-                  <div
-                    className="live-sheet-box"
-                    style={{
-                      left: `${liveSheetRect.x * 100}%`,
-                      top: `${liveSheetRect.y * 100}%`,
-                      width: `${liveSheetRect.w * 100}%`,
-                      height: `${liveSheetRect.h * 100}%`,
-                    }}
-                  />
+                {liveQuad && videoDims && (
+                  <svg
+                    className="live-sheet-svg"
+                    viewBox={`0 0 ${videoDims.w} ${videoDims.h}`}
+                    preserveAspectRatio="xMidYMid slice"
+                  >
+                    <polygon
+                      className="live-sheet-poly"
+                      points={liveQuad
+                        .map((p) => `${p.x * videoDims.w},${p.y * videoDims.h}`)
+                        .join(' ')}
+                      strokeWidth={Math.max(3, Math.round(Math.max(videoDims.w, videoDims.h) / 300))}
+                    />
+                  </svg>
                 )}
                 <div className="auto-scan-status">
-                  {liveSheetRect
+                  {liveQuad
                     ? `Blatt erkannt – ruhig halten (${Math.min(4, liveStableTicks)}/4)…`
                     : 'Notenblatt ins Bild halten…'}
                 </div>
@@ -475,17 +507,28 @@ export const CameraModal: React.FC<CameraModalProps> = ({
                   type="button"
                   className={`btn btn-xs ${useFrameCrop ? 'btn-primary' : 'btn-secondary'}`}
                   onClick={() => {
-                    setUseFrameCrop((v) => !v);
-                    setEditorState((prev) => ({
-                      ...prev,
-                      rect: DEFAULT_RECT_CROP,
-                      quad: DEFAULT_QUAD_CORNERS,
-                    }));
+                    const nextUseCrop = !useFrameCrop;
+                    setUseFrameCrop(nextUseCrop);
+                    setEditorState((prev) =>
+                      !nextUseCrop && detectedQuad
+                        ? { ...prev, cropMode: 'quad', rect: DEFAULT_RECT_CROP, quad: detectedQuad }
+                        : { ...prev, cropMode: 'none', rect: DEFAULT_RECT_CROP, quad: DEFAULT_QUAD_CORNERS }
+                    );
                   }}
                   disabled={saving}
-                  title="Zwischen automatisch zugeschnittenem A4-Rahmen und Gesamtbild wechseln"
+                  title={
+                    detectedQuad
+                      ? 'Zwischen automatisch erkanntem & entzerrtem Blatt und manuellem Anpassen der 4 Ecken wechseln'
+                      : 'Zwischen automatisch zugeschnittenem A4-Rahmen und Gesamtbild wechseln'
+                  }
                 >
-                  {useFrameCrop ? 'Rahmen aktiv' : 'Gesamtbild'}
+                  {detectedQuad
+                    ? useFrameCrop
+                      ? 'Auto-Zuschnitt'
+                      : 'Ecken anpassen'
+                    : useFrameCrop
+                      ? 'Rahmen aktiv'
+                      : 'Gesamtbild'}
                 </button>
               )}
               <button
