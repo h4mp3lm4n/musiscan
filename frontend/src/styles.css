@@ -80,7 +80,7 @@ h1, h2, h3, p {
   align-items: center;
   justify-content: space-between;
   gap: 0.65rem;
-  padding: 0.5rem 1rem;
+  padding: calc(0.5rem + var(--safe-top)) 1rem 0.5rem;
   background: rgba(17, 24, 39, 0.96);
   border-bottom: 1px solid var(--border);
   backdrop-filter: blur(10px);
@@ -2186,7 +2186,7 @@ h1, h2, h3, p {
     grid-template-columns: repeat(3, 1fr);
     background: rgba(17, 24, 39, 0.98);
     border-top: 1px solid var(--border);
-    padding: 0.38rem 0.4rem calc(0.38rem + env(safe-area-inset-bottom));
+    padding: 0.38rem 0.4rem calc(0.38rem + var(--safe-bottom));
     z-index: 40;
   }
 
@@ -2742,4 +2742,204 @@ h1, h2, h3, p {
   display: flex;
   align-items: center;
   gap: 0.4rem;
+}
+
+/* Distraction-Free Fullscreen Tap-to-Toggle Chrome (Android & iOS safe-area) */
+.practice-stage.is-fullscreen.fs-chrome-hidden .stage-controls {
+  display: none;
+}
+
+.practice-stage.is-fullscreen.fs-chrome-hidden .stage-body {
+  padding-top: var(--safe-top);
+}
+
+.fs-floating-toggle {
+  position: fixed;
+  top: calc(0.65rem + var(--safe-top));
+  right: max(0.65rem, env(safe-area-inset-right));
+  z-index: 45;
+  display: flex;
+  align-items: center;
+  gap: 0.35rem;
+  opacity: 0.72;
+  transition: opacity 0.15s ease;
+}
+
+.fs-floating-toggle:hover,
+.fs-floating-toggle:active {
+  opacity: 1;
+}
+
+/* Visual Metronome Border Pulse */
+.metronome-flash-frame {
+  position: fixed;
+  inset: 0;
+  pointer-events: none;
+  z-index: 60;
+  border: 6px solid #38bdf8;
+  opacity: 0.52;
+}
+
+.metronome-flash-frame.is-accent {
+  border-width: 11px;
+  opacity: 0.9;
+}
+
+/* Chromatic Pitch Pipe for Choir Leaders */
+.pitch-pipe-grid {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 2px;
+}
+
+.pitch-pipe-key {
+  min-width: 24px;
+  height: 24px;
+  padding: 0 4px;
+  border-radius: 5px;
+  border: 1px solid rgba(148, 163, 184, 0.3);
+  background: rgba(248, 250, 252, 0.92);
+  color: #0f172a;
+  font-size: 0.7rem;
+  font-weight: 700;
+  cursor: pointer;
+}
+
+.pitch-pipe-key.is-sharp {
+  background: #1e293b;
+  color: #f8fafc;
+}
+
+.pitch-pipe-key.active {
+  background: var(--sky);
+  color: #fff;
+  border-color: #fff;
+}
+
+/* MIDI Settings & Voice Channel Selector */
+.midi-settings-block {
+  display: flex;
+  flex-direction: column;
+  gap: 0.35rem;
+  padding: 0.35rem 0.5rem;
+  border-radius: 8px;
+  background: rgba(15, 23, 42, 0.45);
+  border: 1px solid rgba(148, 163, 184, 0.18);
+}
+
+.voice-ch-select {
+  background: rgba(15, 23, 42, 0.75);
+  color: var(--sky);
+  border: 1px solid rgba(56, 189, 248, 0.35);
+  border-radius: 6px;
+  padding: 0.14rem 0.28rem;
+  font-size: 0.7rem;
+  font-weight: 600;
+}
+
+/* Dockable Zoomable Keyboard Roll */
+.keyboard-roll-dock {
+  flex-shrink: 0;
+  background: #0f172a;
+  border-top: 1px solid rgba(148, 163, 184, 0.25);
+  padding: 0.35rem 0.55rem calc(0.45rem + var(--safe-bottom));
+  display: flex;
+  flex-direction: column;
+  gap: 0.3rem;
+}
+
+.kb-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.5rem;
+  flex-wrap: wrap;
+}
+
+.kb-scroll {
+  overflow-x: auto;
+  overflow-y: hidden;
+  -webkit-overflow-scrolling: touch;
+  padding-bottom: 2px;
+}
+
+.kb-keys {
+  position: relative;
+  height: 76px;
+  background: #020617;
+  user-select: none;
+}
+
+.kb-white {
+  position: absolute;
+  top: 0;
+  bottom: 0;
+  background: #f8fafc;
+  border: 1px solid #94a3b8;
+  border-radius: 0 0 5px 5px;
+  display: flex;
+  align-items: flex-end;
+  justify-content: center;
+  padding-bottom: 3px;
+  cursor: pointer;
+}
+
+.kb-black {
+  position: absolute;
+  top: 0;
+  height: 46px;
+  z-index: 2;
+  background: #0f172a;
+  border: 1px solid #334155;
+  border-radius: 0 0 4px 4px;
+  cursor: pointer;
+}
+
+.kb-c-label {
+  font-size: 0.62rem;
+  font-weight: 700;
+  color: #475569;
+  pointer-events: none;
+}
+
+.kb-white.is-playback,
+.kb-black.is-playback {
+  border-color: #fff;
+}
+
+.kb-white.is-midi-in,
+.kb-black.is-midi-in {
+  background: #38bdf8 !important;
+}
+
+.kb-white.is-match,
+.kb-black.is-match {
+  background: #22c55e !important;
+}
+
+.kb-white.is-mismatch,
+.kb-black.is-mismatch {
+  background: #ef4444 !important;
+}
+
+/* Multi-Page Extract Selection Badge */
+.page-select-check {
+  position: absolute;
+  top: 0.45rem;
+  right: 0.45rem;
+  width: 24px;
+  height: 24px;
+  border-radius: 999px;
+  border: 2px solid #fff;
+  background: rgba(15, 23, 42, 0.72);
+  color: #fff;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  box-shadow: 0 2px 6px rgba(0, 0, 0, 0.35);
+}
+
+.page-select-check.checked {
+  background: var(--sky);
+  border-color: #fff;
 }

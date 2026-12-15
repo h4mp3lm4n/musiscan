@@ -416,7 +416,8 @@ export type MeasureNoteEditAction =
   | { kind: 'alter'; alter: -1 | 0 | 1 }
   | { kind: 'type'; noteType: 'whole' | 'half' | 'quarter' | 'eighth' | '16th' }
   | { kind: 'toRest' }
-  | { kind: 'toggleTie' };
+  | { kind: 'toggleTie' }
+  | { kind: 'delete' };
 
 export function editMeasureNoteInXml(
   xmlText: string,
@@ -507,6 +508,31 @@ export function editMeasureNoteInXml(
       removeChildByTag(targetNote, 'beam');
       const rest = doc.createElement('rest');
       targetNote.insertBefore(rest, targetNote.firstChild);
+    } else if (action.kind === 'delete') {
+      const parent = targetNote.parentElement;
+      const isChordTone = Array.from(targetNote.children).some((c) => c.tagName === 'chord');
+      if (isChordTone && parent) {
+        parent.removeChild(targetNote);
+      } else {
+        let nextNote = targetNote.nextElementSibling;
+        while (nextNote && nextNote.tagName !== 'note') {
+          nextNote = nextNote.nextElementSibling;
+        }
+        const nextIsChord =
+          nextNote && Array.from(nextNote.children).some((c) => c.tagName === 'chord');
+        if (nextNote && nextIsChord && parent) {
+          removeChildByTag(nextNote, 'chord');
+          parent.removeChild(targetNote);
+        } else {
+          removeChildByTag(targetNote, 'pitch');
+          removeChildByTag(targetNote, 'accidental');
+          removeChildByTag(targetNote, 'chord');
+          removeChildByTag(targetNote, 'beam');
+          removeChildByTag(targetNote, 'tie');
+          const rest = doc.createElement('rest');
+          targetNote.insertBefore(rest, targetNote.firstChild);
+        }
+      }
     } else if (action.kind === 'toggleTie') {
       const hasTieStart = Array.from(targetNote.children).some(
         (c) => c.tagName === 'tie' && c.getAttribute('type') === 'start'
@@ -664,6 +690,68 @@ export function parseProjectArchive(text: string): MusiScanProjectArchive {
     exported_at: String(parsed.exported_at || new Date().toISOString()),
     project: parsed.project,
   };
+}
+
+export function exportBookmarksCsv(projectName: string, bookmarks: ScoreBookmark[]): string {
+  const esc = (s: string) => `"${String(s || '').replace(/"/g, '""')}"`;
+  const lines = [`# Lesezeichen: ${projectName}`, 'Titel;Startseite;Endseite'];
+  for (const bm of bookmarks) {
+    lines.push([esc(bm.title), String(bm.startPage), bm.endPage ? String(bm.endPage) : ''].join(';'));
+  }
+  return '\uFEFF' + lines.join('\r\n');
+}
+
+function splitCsvRow(line: string, sep: string): string[] {
+  const out: string[] = [];
+  let cur = '';
+  let inQuote = false;
+  for (let i = 0; i < line.length; i++) {
+    const ch = line[i];
+    if (ch === '"') {
+      if (inQuote && line[i + 1] === '"') {
+        cur += '"';
+        i++;
+      } else {
+        inQuote = !inQuote;
+      }
+    } else if (ch === sep && !inQuote) {
+      out.push(cur.trim());
+      cur = '';
+    } else {
+      cur += ch;
+    }
+  }
+  out.push(cur.trim());
+  return out;
+}
+
+export function parseBookmarksCsv(text: string): ScoreBookmark[] {
+  const clean = text.replace(/^\uFEFF/, '');
+  const lines = clean
+    .split(/\r?\n/)
+    .map((l) => l.trim())
+    .filter((l) => l.length > 0 && !l.startsWith('#'));
+  const result: ScoreBookmark[] = [];
+  for (let i = 0; i < lines.length; i++) {
+    const line = lines[i];
+    const sep = line.includes(';') ? ';' : ',';
+    const cols = splitCsvRow(line, sep);
+    if (cols.length < 2) continue;
+    const title = cols[0].trim();
+    const startPage = parseInt(cols[1], 10);
+    if (!title || !Number.isFinite(startPage) || startPage < 1) {
+      // Skips header rows such as "Title,Start Page,End Page"
+      continue;
+    }
+    const endRaw = cols[2] ? parseInt(cols[2], 10) : NaN;
+    result.push({
+      id: `bm-${Date.now().toString(36)}-${i}-${Math.random().toString(36).slice(2, 5)}`,
+      title,
+      startPage,
+      ...(Number.isFinite(endRaw) && endRaw >= startPage ? { endPage: endRaw } : {}),
+    });
+  }
+  return result.sort((a, b) => a.startPage - b.startPage);
 }
 
 export function exportSetlistCsv(setlistName: string, projects: ProjectInfo[]): string {

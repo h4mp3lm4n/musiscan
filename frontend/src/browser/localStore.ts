@@ -905,4 +905,50 @@ export const localStore = {
     await idbPut(STORE_PROJECTS, project);
     return project;
   },
+
+  async cloneSelectedPagesAsNewProject(
+    sourceProjectId: string,
+    pageIds: string[],
+    newName: string
+  ): Promise<ProjectInfo> {
+    const src = await idbGet<ProjectInfo>(STORE_PROJECTS, sourceProjectId);
+    if (!src) throw new Error('Quellprojekt nicht gefunden.');
+    const wanted = new Set(pageIds);
+    const chosen = src.pages.filter((p) => wanted.has(p.id));
+    if (chosen.length === 0) throw new Error('Keine Seiten ausgewählt.');
+
+    const created = await this.createProject(newName, {
+      artist: src.artist,
+      genre: src.genre,
+      tags: [...src.tags],
+      source_type: 'scan',
+    });
+
+    for (const p of chosen) {
+      const blob = await idbGet<Blob>(STORE_BLOBS, `img:${sourceProjectId}:${p.id}`);
+      if (!blob) continue;
+      const newPageId = uid(8);
+      await idbPut(STORE_BLOBS, blob, `img:${created.id}:${newPageId}`);
+      created.pages.push({
+        id: newPageId,
+        filename: p.filename,
+        order: created.pages.length,
+        status: 'pending',
+        engine_used: null,
+        error_message: null,
+        duration_sec: null,
+        note_count: 0,
+        measure_count: 0,
+        has_musicxml: false,
+        has_midi: false,
+        width: p.width,
+        height: p.height,
+        created_at: new Date().toISOString().slice(0, 19),
+      });
+    }
+
+    created.updated_at = new Date().toISOString();
+    await idbPut(STORE_PROJECTS, created);
+    return created;
+  },
 };

@@ -49,8 +49,10 @@ import { api, getBackendOrigin, setBackendOrigin } from './api';
 import { localStore } from './browser/localStore';
 import { forscoreStore } from './browser/forscoreStore';
 import {
+  exportBookmarksCsv,
   exportSetlistCsv,
   openAnnotatedPrintWindow,
+  parseBookmarksCsv,
   parseProjectArchive,
   parseSetlistBundle,
   serializeProjectArchive,
@@ -126,9 +128,13 @@ export const App: React.FC = () => {
   const [selectedEngine, setSelectedEngine] = useState<EngineMode>('pro');
   const [selectedPageId, setSelectedPageId] = useState<string | null>(null);
   const [practiceStartPageIdx, setPracticeStartPageIdx] = useState(0);
+  const [practiceDirty, setPracticeDirty] = useState(false);
   const [bookmarks, setBookmarks] = useState<ScoreBookmark[]>([]);
   const [newBookmarkTitle, setNewBookmarkTitle] = useState('');
   const [newBookmarkPage, setNewBookmarkPage] = useState(1);
+  const [selectingPages, setSelectingPages] = useState(false);
+  const [selectedPageIds, setSelectedPageIds] = useState<string[]>([]);
+  const bookmarkCsvInputRef = useRef<HTMLInputElement | null>(null);
 
   // Resolved URLs for active project
   const [pageImageUrls, setPageImageUrls] = useState<Record<string, string>>({});
@@ -207,6 +213,7 @@ export const App: React.FC = () => {
   const browserExitingRef = useRef<boolean>(false);
   const backStateRef = useRef({
     activeTab,
+    practiceDirty,
     cameraMode,
     editingPage,
     savingPageEdit,
@@ -221,6 +228,7 @@ export const App: React.FC = () => {
   useEffect(() => {
     backStateRef.current = {
       activeTab,
+      practiceDirty,
       cameraMode,
       editingPage,
       savingPageEdit,
@@ -233,6 +241,7 @@ export const App: React.FC = () => {
     };
   }, [
     activeTab,
+    practiceDirty,
     cameraMode,
     editingPage,
     savingPageEdit,
@@ -317,6 +326,13 @@ export const App: React.FC = () => {
       }
 
       if (s.activeTab !== 'library') {
+        if (s.activeTab === 'practice' && s.practiceDirty) {
+          if (!window.confirm('Es gibt ungespeicherte Änderungen an den Noten. Verwerfen?')) {
+            clearExitHint();
+            return 'handled';
+          }
+          setPracticeDirty(false);
+        }
         setActiveTab('library');
         clearExitHint();
         return 'handled';
@@ -488,6 +504,8 @@ export const App: React.FC = () => {
     setBookmarks(activeProject ? forscoreStore.getBookmarks(activeProject.id) : []);
     setNewBookmarkTitle('');
     setNewBookmarkPage(1);
+    setSelectingPages(false);
+    setSelectedPageIds([]);
   }, [activeProject?.id]);
 
   useEffect(() => {
@@ -1148,6 +1166,80 @@ export const App: React.FC = () => {
     setBookmarks(next);
   };
 
+  const handleExportBookmarksCsv = () => {
+    if (!activeProject || bookmarks.length === 0) return;
+    const csv = exportBookmarksCsv(activeProject.name, bookmarks);
+    const blob = new Blob([csv], { type: 'text/csv;charset=utf-8' });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = `${activeProject.name.replace(/[^\w\däöüÄÖÜß-]+/g, '_')}_Lesezeichen.csv`;
+    document.body.appendChild(a);
+    a.click();
+    a.remove();
+    window.setTimeout(() => URL.revokeObjectURL(url), 1000);
+  };
+
+  const handleImportBookmarksCsv = async (e: React.ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
+    e.target.value = '';
+    if (!file || !activeProject) return;
+    try {
+      const text = await file.text();
+      const parsed = parseBookmarksCsv(text);
+      if (parsed.length === 0) {
+        throw new Error('Keine gültigen Lesezeichen-Zeilen (Titel;Startseite) in der CSV gefunden.');
+      }
+      const maxPage = Math.max(1, activeProject.pages.length);
+      const clamped = parsed.map((bm) => ({
+        ...bm,
+        startPage: Math.max(1, Math.min(maxPage, bm.startPage)),
+      }));
+      const merged = [...bookmarks, ...clamped].sort((a, b) => a.startPage - b.startPage);
+      forscoreStore.saveBookmarks(activeProject.id, merged);
+      setBookmarks(merged);
+    } catch (err) {
+      setErrorBanner(err instanceof Error ? err.message : 'CSV-Import fehlgeschlagen.');
+    }
+  };
+
+  const handleCloneSelectedPages = async () => {
+    if (!activeProject || backendConnected || selectedPageIds.length === 0) return;
+    setErrorBanner(null);
+    setBusyMessage(`Erstelle Auszug aus ${selectedPageIds.length} Seite(n)…`);
+    try {
+      const created = await localStore.cloneSelectedPagesAsNewProject(
+        activeProject.id,
+        selectedPageIds,
+        `${activeProject.name} (Auszug)`
+      );
+      syncProject(created);
+      setSelectingPages(false);
+      setSelectedPageIds([]);
+      setSelectedPageId(created.pages[0]?.id ?? null);
+      void refreshTaxonomy(backendConnected);
+    } catch (err) {
+      setErrorBanner(err instanceof Error ? err.message : 'Seiten-Auszug fehlgeschlagen.');
+    } finally {
+      setBusyMessage(null);
+    }
+  };
+
+  const safeSwitchTab = (nextTab: AppTab) => {
+    if (
+      activeTab === 'practice' &&
+      practiceDirty &&
+      nextTab !== 'practice' &&
+      !window.confirm('Es gibt ungespeicherte Änderungen an den Noten. Verwerfen?')
+    ) {
+      return;
+    }
+    if (nextTab !== 'practice' && practiceDirty) {
+      setPracticeDirty(false);
+    }
+    setActiveTab(nextTab);
+  };
+
   const handleImportScoreFile = async (e: React.ChangeEvent<HTMLInputElement>) => {
     const file = e.target.files?.[0];
     e.target.value = '';
@@ -1448,6 +1540,15 @@ export const App: React.FC = () => {
   const activeEngineInfo = capabilities?.engines.find((e) => e.id === selectedEngine);
 
   const openProjectIn = (proj: ProjectInfo, tab: AppTab, startPageIdx = 0) => {
+    if (
+      activeTab === 'practice' &&
+      practiceDirty &&
+      proj.id !== activeProject?.id &&
+      !window.confirm('Es gibt ungespeicherte Änderungen an den Noten. Verwerfen?')
+    ) {
+      return;
+    }
+    setPracticeDirty(false);
     setActiveProject(proj);
     setSelectedPageId(proj.pages[0]?.id ?? null);
     setPracticeStartPageIdx(startPageIdx);
@@ -1492,19 +1593,19 @@ export const App: React.FC = () => {
         <nav className="desktop-nav" aria-label="Hauptnavigation">
           <button
             className={`nav-pill ${activeTab === 'library' || activeTab === 'detail' ? 'active' : ''}`}
-            onClick={() => setActiveTab('library')}
+            onClick={() => safeSwitchTab('library')}
           >
             <Library size={15} /> Bibliothek
           </button>
           <button
             className={`nav-pill ${activeTab === 'scan' ? 'active' : ''}`}
-            onClick={() => setActiveTab('scan')}
+            onClick={() => safeSwitchTab('scan')}
           >
             <ScanLine size={15} /> Neuer Scan
           </button>
           <button
             className={`nav-pill ${activeTab === 'practice' ? 'active' : ''}`}
-            onClick={() => setActiveTab('practice')}
+            onClick={() => safeSwitchTab('practice')}
           >
             <Headphones size={15} /> Üben
           </button>
@@ -2464,6 +2565,32 @@ export const App: React.FC = () => {
                         <RefreshCw size={14} /> Neu erkennen
                       </button>
                     )}
+                    {!backendConnected && activeProject.pages.length >= 2 && (
+                      <>
+                        <button
+                          type="button"
+                          className={`btn btn-secondary btn-sm ${selectingPages ? 'active-chip' : ''}`}
+                          onClick={() => {
+                            setSelectingPages((v) => !v);
+                            setSelectedPageIds([]);
+                          }}
+                          disabled={!!busyMessage}
+                          title="Einzelne Seiten aus einem PDF/Scan als neues Projekt extrahieren"
+                        >
+                          <Check size={14} /> {selectingPages ? 'Abbrechen' : 'Seiten wählen'}
+                        </button>
+                        {selectingPages && selectedPageIds.length > 0 && (
+                          <button
+                            type="button"
+                            className="btn btn-primary btn-sm"
+                            onClick={() => void handleCloneSelectedPages()}
+                            disabled={!!busyMessage}
+                          >
+                            <FolderPlus size={14} /> Als neues Projekt ({selectedPageIds.length})
+                          </button>
+                        )}
+                      </>
+                    )}
                   </div>
                 )}
               </div>
@@ -2490,25 +2617,49 @@ export const App: React.FC = () => {
                 </div>
               ) : (
                 <div className={`pages-grid ${activeProject.pages.length === 1 ? 'single-page' : ''}`}>
-                  {activeProject.pages.map((page, index) => (
+                  {activeProject.pages.map((page, index) => {
+                    const isPicked = selectedPageIds.includes(page.id);
+                    const togglePick = () =>
+                      setSelectedPageIds((prev) =>
+                        prev.includes(page.id)
+                          ? prev.filter((id) => id !== page.id)
+                          : [...prev, page.id]
+                      );
+                    return (
                     <div
                       key={page.id}
-                      className={`page-card ${selectedPage?.id === page.id ? 'selected' : ''}`}
-                      onClick={() => setSelectedPageId(page.id)}
+                      className={`page-card ${
+                        selectingPages ? (isPicked ? 'selected' : '') : selectedPage?.id === page.id ? 'selected' : ''
+                      }`}
+                      onClick={() => (selectingPages ? togglePick() : setSelectedPageId(page.id))}
                     >
                       <div
                         className="page-thumb-wrap"
                         onClick={(e) => {
                           e.stopPropagation();
+                          if (selectingPages) {
+                            togglePick();
+                            return;
+                          }
                           setSelectedPageId(page.id);
                           openLightboxAt(index);
                         }}
-                        title="Original-Vorlage im Vollbild öffnen"
+                        title={
+                          selectingPages
+                            ? 'Seite für neues Projekt aus-/abwählen'
+                            : 'Original-Vorlage im Vollbild öffnen'
+                        }
                       >
                         <span className="page-num">Seite {index + 1}</span>
-                        <span className="page-fs-badge">
-                          <Maximize2 size={12} />
-                        </span>
+                        {selectingPages ? (
+                          <span className={`page-select-check ${isPicked ? 'checked' : ''}`}>
+                            {isPicked && <Check size={13} />}
+                          </span>
+                        ) : (
+                          <span className="page-fs-badge">
+                            <Maximize2 size={12} />
+                          </span>
+                        )}
                         {pageImageUrls[page.id] && (
                           <img
                             src={pageImageUrls[page.id]}
@@ -2594,7 +2745,8 @@ export const App: React.FC = () => {
                         </div>
                       </div>
                     </div>
-                  ))}
+                  );
+                  })}
                 </div>
               )}
             </section>
@@ -2632,6 +2784,33 @@ export const App: React.FC = () => {
                       Markiere einzelne Stücke oder Sätze in einem mehrseitigen Notenheft für
                       direkten Sprung beim Üben.
                     </span>
+                  </div>
+                  <div className="row gap-1">
+                    <input
+                      ref={bookmarkCsvInputRef}
+                      type="file"
+                      accept=".csv,.txt"
+                      style={{ display: 'none' }}
+                      onChange={handleImportBookmarksCsv}
+                    />
+                    <button
+                      type="button"
+                      className="btn btn-secondary btn-xs"
+                      onClick={() => bookmarkCsvInputRef.current?.click()}
+                      title="Lesezeichen aus CSV-Liste (Titel;Startseite) importieren"
+                    >
+                      <Upload size={12} /> CSV Import
+                    </button>
+                    {bookmarks.length > 0 && (
+                      <button
+                        type="button"
+                        className="btn btn-secondary btn-xs"
+                        onClick={handleExportBookmarksCsv}
+                        title="Lesezeichen als CSV-Datei exportieren"
+                      >
+                        <Download size={12} /> CSV Export
+                      </button>
+                    )}
                   </div>
                 </div>
                 <form className="row gap-1 wrap" onSubmit={handleAddBookmark}>
@@ -2716,7 +2895,8 @@ export const App: React.FC = () => {
               cacheKey={`${activeProject.updated_at}-practice`}
               canSwitchProject={projects.length > 1}
               onOpenProjectPicker={() => setShowProjectPicker(true)}
-              onOpenDetails={() => setActiveTab('detail')}
+              onOpenDetails={() => safeSwitchTab('detail')}
+              onDirtyChange={setPracticeDirty}
               onSaveMusicXml={!backendConnected ? handleSaveCorrectedMusicXml : undefined}
               onEditOriginalPage={
                 !backendConnected
@@ -2774,21 +2954,21 @@ export const App: React.FC = () => {
       <nav className="mobile-bottom-nav" aria-label="Mobile Navigation">
         <button
           className={activeTab === 'library' || activeTab === 'detail' ? 'active' : ''}
-          onClick={() => setActiveTab('library')}
+          onClick={() => safeSwitchTab('library')}
         >
           <Library size={19} />
           <span>Bibliothek</span>
         </button>
         <button
           className={activeTab === 'scan' ? 'active' : ''}
-          onClick={() => setActiveTab('scan')}
+          onClick={() => safeSwitchTab('scan')}
         >
           <ScanLine size={19} />
           <span>Neuer Scan</span>
         </button>
         <button
           className={activeTab === 'practice' ? 'active' : ''}
-          onClick={() => setActiveTab('practice')}
+          onClick={() => safeSwitchTab('practice')}
         >
           <Headphones size={19} />
           <span>Üben</span>
