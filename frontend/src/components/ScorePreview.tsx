@@ -48,6 +48,9 @@ import {
   Check,
   Mic,
   MicOff,
+  Moon,
+  Sun,
+  Library,
 } from 'lucide-react';
 import { api } from '../api';
 import { DEFAULT_ANNOTATION_LAYERS, MAX_ANNOTATION_LAYERS, forscoreStore } from '../browser/forscoreStore';
@@ -225,6 +228,7 @@ interface StaffTrackInfo {
   instrument: InstrumentId;
   volume: number; // 0..1
   midiChannel: number; // 1..16
+  midiOutputId: string; // '' = default/global MIDI Out
 }
 
 interface PlaybackStep {
@@ -264,6 +268,8 @@ interface ScorePreviewProps {
   setlistNav?: SetlistNavProps | null;
   initialScanPageIdx?: number;
   onDirtyChange?: (dirty: boolean) => void;
+  invertSheet?: boolean;
+  onToggleInvertSheet?: () => void;
 }
 
 function formatTime(sec: number): string {
@@ -369,6 +375,8 @@ export const ScorePreview: React.FC<ScorePreviewProps> = ({
   setlistNav = null,
   initialScanPageIdx = 0,
   onDirtyChange,
+  invertSheet = false,
+  onToggleInvertSheet,
 }) => {
   const stageRef = useRef<HTMLDivElement | null>(null);
   const containerRef = useRef<HTMLDivElement | null>(null);
@@ -391,7 +399,17 @@ export const ScorePreview: React.FC<ScorePreviewProps> = ({
   const tunerGainRef = useRef<GainNode | null>(null);
   const tracksCacheKeyRef = useRef<string>('');
   const staffAudioRef = useRef<
-    Map<number, { instrument: InstrumentId; volume: number; midiChannel: number; color: string }>
+    Map<
+      number,
+      {
+        instrument: InstrumentId;
+        volume: number;
+        midiChannel: number;
+        midiOutputId: string;
+        muted: boolean;
+        color: string;
+      }
+    >
   >(new Map());
 
   // Playback scheduler refs
@@ -454,7 +472,10 @@ export const ScorePreview: React.FC<ScorePreviewProps> = ({
   const [midiBindings, setMidiBindings] = useState<MidiBindingsMap>(() => loadMidiBindings());
   const [learningMidiAction, setLearningMidiAction] = useState<MidiAction | null>(null);
   const [activePlaybackNotes, setActivePlaybackNotes] = useState<PlaybackKeyHighlight[]>([]);
+  const [activeTargetNotes, setActiveTargetNotes] = useState<number[]>([]);
   const [activeMidiInNotes, setActiveMidiInNotes] = useState<number[]>([]);
+  const [practiceTargetStaffKey, setPracticeTargetStaffKey] = useState<number | null>(null);
+  const practiceTargetStaffKeyRef = useRef<number | null>(null);
 
   // MusicXML Draft Editing & Measure Boxes
   const [draftXml, setDraftXml] = useState<string | null>(null);
@@ -474,7 +495,7 @@ export const ScorePreview: React.FC<ScorePreviewProps> = ({
   const tapTimesRef = useRef<number[]>([]);
   const metronomeVisualOnRef = useRef(true);
   const midiOutIdRef = useRef('');
-  const sentMidiStateRef = useRef<Map<number, { program: number; vol: number }>>(new Map());
+  const sentMidiStateRef = useRef<Map<string, { program: number; vol: number }>>(new Map());
   const playbackRollTimerRef = useRef<number | null>(null);
 
   // Measure Jump
@@ -590,6 +611,10 @@ export const ScorePreview: React.FC<ScorePreviewProps> = ({
   }, [tunerHz]);
 
   useEffect(() => {
+    practiceTargetStaffKeyRef.current = practiceTargetStaffKey;
+  }, [practiceTargetStaffKey]);
+
+  useEffect(() => {
     setMeasureBoxes(projectId ? forscoreStore.getMeasureBoxes(projectId) : []);
   }, [projectId, cacheKey]);
 
@@ -619,6 +644,7 @@ export const ScorePreview: React.FC<ScorePreviewProps> = ({
   useEffect(() => {
     setTransposeSemitones(0);
     setEmphasizedStaffKey(null);
+    setPracticeTargetStaffKey(null);
     setShowNoteFix(false);
     setSelectedNoteIdx(null);
     setDrawTool('off');
@@ -652,13 +678,22 @@ export const ScorePreview: React.FC<ScorePreviewProps> = ({
     const audible = new Set<number>();
     const audioMap = new Map<
       number,
-      { instrument: InstrumentId; volume: number; midiChannel: number; color: string }
+      {
+        instrument: InstrumentId;
+        volume: number;
+        midiChannel: number;
+        midiOutputId: string;
+        muted: boolean;
+        color: string;
+      }
     >();
     staffTracks.forEach((tr, idx) => {
       audioMap.set(tr.staffKey, {
         instrument: tr.instrument,
         volume: tr.volume,
         midiChannel: tr.midiChannel,
+        midiOutputId: tr.midiOutputId,
+        muted: tr.muted,
         color: VOICE_COLORS[idx % VOICE_COLORS.length],
       });
       if (tr.visible && !tr.muted) {
@@ -921,13 +956,17 @@ export const ScorePreview: React.FC<ScorePreviewProps> = ({
 
   const stopAllSound = () => {
     setActivePlaybackNotes([]);
+    setActiveTargetNotes([]);
     if (playbackRollTimerRef.current !== null) {
       window.clearTimeout(playbackRollTimerRef.current);
       playbackRollTimerRef.current = null;
     }
-    if (midiOutIdRef.current) {
-      sendMidiAllNotesOff(midiOutIdRef.current);
-    }
+    const outIds = new Set<string>();
+    if (midiOutIdRef.current) outIds.add(midiOutIdRef.current);
+    staffAudioRef.current.forEach((cfg) => {
+      if (cfg.midiOutputId) outIds.add(cfg.midiOutputId);
+    });
+    outIds.forEach((id) => sendMidiAllNotesOff(id));
     try {
       soundfontRef.current?.stop();
     } catch {
@@ -1215,6 +1254,7 @@ export const ScorePreview: React.FC<ScorePreviewProps> = ({
               instrument: guessDefaultInstrumentForLabel(label, instrument),
               volume: 1.0,
               midiChannel: (discoveredTracks.length % 16) + 1,
+              midiOutputId: '',
             });
           });
         });
@@ -1233,6 +1273,7 @@ export const ScorePreview: React.FC<ScorePreviewProps> = ({
                         instrument: existing.instrument,
                         volume: existing.volume,
                         midiChannel: existing.midiChannel,
+                        midiOutputId: existing.midiOutputId,
                       }
                     : tr;
                 })
@@ -1354,7 +1395,18 @@ export const ScorePreview: React.FC<ScorePreviewProps> = ({
       audible.size > 0 || staffTracks.length > 0
         ? notes.filter((n) => audible.has(n.staffKey))
         : notes;
-    if (activeNotes.length === 0) return;
+
+    const targetKey = practiceTargetStaffKeyRef.current;
+    const anyMuted = Array.from(staffAudioRef.current.values()).some((v) => v.muted);
+    const targetNotesForPractice =
+      targetKey !== null
+        ? notes.filter((n) => n.staffKey === targetKey)
+        : anyMuted
+          ? notes.filter((n) => staffAudioRef.current.get(n.staffKey)?.muted)
+          : activeNotes;
+    const targetMidis = targetNotesForPractice.map((n) => n.midi);
+
+    if (activeNotes.length === 0 && targetMidis.length === 0) return;
 
     const emphKey = emphasizedStaffKeyRef.current;
     const secPerBeat = 60 / bpmRef.current;
@@ -1401,39 +1453,42 @@ export const ScorePreview: React.FC<ScorePreviewProps> = ({
       }
     }
 
-    // MIDI Out per channel/voice
-    const outId = midiOutIdRef.current;
-    if (outId) {
-      for (const n of activeNotes) {
-        const cfg = staffAudioRef.current.get(n.staffKey);
-        const trackVol = cfg?.volume ?? 1;
-        if (trackVol <= 0.005) continue;
-        const ch = cfg?.midiChannel ?? 1;
-        const instKey = multiVoice && cfg?.instrument ? cfg.instrument : instrument;
-        const program = GM_PROGRAM_BY_INSTRUMENT[instKey] ?? 0;
-        const prevSent = sentMidiStateRef.current.get(ch);
-        if (!prevSent || prevSent.program !== program) {
-          sendMidiProgramChange(outId, ch, program);
-        }
-        if (!prevSent || Math.abs(prevSent.vol - trackVol) > 0.02) {
-          sendMidiVolume(outId, ch, trackVol);
-        }
-        sentMidiStateRef.current.set(ch, { program, vol: trackVol });
-        const baseVel = emphKey === null ? n.velocity : n.staffKey === emphKey ? 115 : 34;
-        const vel = Math.max(1, Math.min(127, Math.round(baseVel * trackVol)));
-        sendMidiNoteOn(outId, ch, n.midi, vel);
-        const durMs = Math.max(60, Math.round(n.durationBeats * secPerBeat * 1000));
-        window.setTimeout(() => sendMidiNoteOff(outId, ch, n.midi), durMs);
+    // MIDI Out per voice (supports routing Piano -> App 1, Cello -> App 2, Vocal -> App 3)
+    for (const n of activeNotes) {
+      const cfg = staffAudioRef.current.get(n.staffKey);
+      const outId = cfg?.midiOutputId || midiOutIdRef.current;
+      if (!outId) continue;
+      const trackVol = cfg?.volume ?? 1;
+      if (trackVol <= 0.005) continue;
+      const ch = cfg?.midiChannel ?? 1;
+      const instKey = multiVoice && cfg?.instrument ? cfg.instrument : instrument;
+      const program = GM_PROGRAM_BY_INSTRUMENT[instKey] ?? 0;
+      const stateKey = `${outId}:${ch}`;
+      const prevSent = sentMidiStateRef.current.get(stateKey);
+      if (!prevSent || prevSent.program !== program) {
+        sendMidiProgramChange(outId, ch, program);
       }
+      if (!prevSent || Math.abs(prevSent.vol - trackVol) > 0.02) {
+        sendMidiVolume(outId, ch, trackVol);
+      }
+      sentMidiStateRef.current.set(stateKey, { program, vol: trackVol });
+      const baseVel = emphKey === null ? n.velocity : n.staffKey === emphKey ? 115 : 34;
+      const vel = Math.max(1, Math.min(127, Math.round(baseVel * trackVol)));
+      sendMidiNoteOn(outId, ch, n.midi, vel);
+      const durMs = Math.max(60, Math.round(n.durationBeats * secPerBeat * 1000));
+      maxDurMs = Math.max(maxDurMs, Math.min(1600, durMs));
+      window.setTimeout(() => sendMidiNoteOff(outId, ch, n.midi), durMs);
     }
 
-    if (rollKeys.length > 0) {
+    if (rollKeys.length > 0 || targetMidis.length > 0) {
       setActivePlaybackNotes(rollKeys);
+      setActiveTargetNotes(targetMidis);
       if (playbackRollTimerRef.current !== null) {
         window.clearTimeout(playbackRollTimerRef.current);
       }
       playbackRollTimerRef.current = window.setTimeout(() => {
         setActivePlaybackNotes([]);
+        setActiveTargetNotes([]);
         playbackRollTimerRef.current = null;
       }, maxDurMs);
     }
@@ -1633,6 +1688,31 @@ export const ScorePreview: React.FC<ScorePreviewProps> = ({
     setStaffTracks((prev) =>
       prev.map((t) => (t.staffKey === staffKey ? { ...t, midiChannel: clamped } : t))
     );
+  };
+
+  const handleSetTrackMidiOutput = (staffKey: number, outId: string) => {
+    setStaffTracks((prev) =>
+      prev.map((t) => (t.staffKey === staffKey ? { ...t, midiOutputId: outId } : t))
+    );
+  };
+
+  const handleTogglePracticeVoice = (staffKey: number) => {
+    if (practiceTargetStaffKey === staffKey) {
+      setPracticeTargetStaffKey(null);
+      setStaffTracks((prev) =>
+        prev.map((t) => (t.staffKey === staffKey ? { ...t, muted: false } : t))
+      );
+      return;
+    }
+    setPracticeTargetStaffKey(staffKey);
+    setStaffTracks((prev) =>
+      prev.map((t) =>
+        t.staffKey === staffKey ? { ...t, visible: true, muted: true } : { ...t, muted: false }
+      )
+    );
+    if (!micActive) {
+      void toggleMicPitchTracker();
+    }
   };
 
   const handleSoloTrack = (staffKey: number) => {
@@ -2503,9 +2583,16 @@ export const ScorePreview: React.FC<ScorePreviewProps> = ({
     }
   }, [activeScanMeasureBox, displayMode, isPlaying, originalPages.length, scanPageIdx]);
 
+  const pitchCompareSet =
+    activeTargetNotes.length > 0 ? activeTargetNotes : activePlaybackNotes.map((p) => p.midi);
   const micMatchesPlayback =
     !!micReading &&
-    activePlaybackNotes.some((p) => ((p.midi % 12) + 12) % 12 === ((micReading.midi % 12) + 12) % 12);
+    pitchCompareSet.some((m) => ((m % 12) + 12) % 12 === ((micReading.midi % 12) + 12) % 12);
+
+  const practiceVoiceLabel =
+    practiceTargetStaffKey !== null
+      ? staffTracks.find((t) => t.staffKey === practiceTargetStaffKey)?.label
+      : staffTracks.find((t) => t.muted)?.label;
 
   return (
     <div
@@ -2978,9 +3065,22 @@ export const ScorePreview: React.FC<ScorePreviewProps> = ({
           </div>
         )}
 
-        {/* Collapsible Voice / Hand Mixer (Hide, Mute, Solo, Emphasize, XML Part Export, Practice WAV) */}
+        {/* Collapsible Voice / Hand Mixer (Overlay Widget: Hide, Mute, Mic-Practice, MIDI Route, Instrument, Volume) */}
         {musicXmlUrl && displayMode !== 'scan' && showVoiceMixer && staffTracks.length >= 2 && (
-          <div className="voice-mixer-drawer">
+          <div className="voice-mixer-drawer studio-overlay-sheet">
+            <div className="row between gap-1">
+              <strong className="tiny row gap-1">
+                <Layers size={13} className="text-sky" /> Stimmen-Mixer &amp; Routing
+              </strong>
+              <button
+                type="button"
+                className="btn-icon"
+                onClick={() => setShowVoiceMixer(false)}
+                title="Mixer schließen"
+              >
+                <X size={14} />
+              </button>
+            </div>
             <div className="voice-mixer-list">
               {staffTracks.map((tr) => {
                 const visibleCount = staffTracks.filter((x) => x.visible).length;
@@ -2990,6 +3090,7 @@ export const ScorePreview: React.FC<ScorePreviewProps> = ({
                   !tr.muted &&
                   staffTracks.every((x) => x.staffKey === tr.staffKey || x.muted || !x.visible);
                 const isEmph = emphasizedStaffKey === tr.staffKey;
+                const isPracticeMic = practiceTargetStaffKey === tr.staffKey;
                 return (
                   <div
                     key={tr.staffKey}
@@ -3023,6 +3124,14 @@ export const ScorePreview: React.FC<ScorePreviewProps> = ({
                       }
                     >
                       {tr.visible && !tr.muted ? <Volume2 size={13} /> : <VolumeX size={13} />}
+                    </button>
+                    <button
+                      type="button"
+                      className={`voice-pill-btn ${isPracticeMic ? 'solo-on' : ''}`}
+                      onClick={() => handleTogglePracticeVoice(tr.staffKey)}
+                      title={`Stimme „${tr.label}“ stummschalten & per Mikrofon üben`}
+                    >
+                      <Mic size={12} />
                     </button>
                     <button
                       type="button"
@@ -3078,21 +3187,38 @@ export const ScorePreview: React.FC<ScorePreviewProps> = ({
                       }
                       title={`Lautstärke ${tr.label}: ${Math.round(tr.volume * 100)}%`}
                     />
-                    {midiSupported && selectedMidiOutId && (
-                      <select
-                        className="voice-ch-select"
-                        value={tr.midiChannel}
-                        onChange={(e) =>
-                          handleSetTrackMidiChannel(tr.staffKey, parseInt(e.target.value, 10))
-                        }
-                        title={`MIDI-Out Kanal für ${tr.label}`}
-                      >
-                        {Array.from({ length: 16 }, (_, ci) => ci + 1).map((ch) => (
-                          <option key={ch} value={ch}>
-                            Ch{ch}
-                          </option>
-                        ))}
-                      </select>
+                    {midiSupported && (selectedMidiOutId || midiOutputs.length > 0) && (
+                      <>
+                        {midiOutputs.length > 0 && (
+                          <select
+                            className="voice-midi-out-select"
+                            value={tr.midiOutputId}
+                            onChange={(e) => handleSetTrackMidiOutput(tr.staffKey, e.target.value)}
+                            title={`Eigenes MIDI-Out-Ziel für ${tr.label} (z. B. andere App)`}
+                          >
+                            <option value="">Out: Std</option>
+                            {midiOutputs.map((p) => (
+                              <option key={p.id} value={p.id}>
+                                {p.name}
+                              </option>
+                            ))}
+                          </select>
+                        )}
+                        <select
+                          className="voice-ch-select"
+                          value={tr.midiChannel}
+                          onChange={(e) =>
+                            handleSetTrackMidiChannel(tr.staffKey, parseInt(e.target.value, 10))
+                          }
+                          title={`MIDI-Out Kanal für ${tr.label}`}
+                        >
+                          {Array.from({ length: 16 }, (_, ci) => ci + 1).map((ch) => (
+                            <option key={ch} value={ch}>
+                              Ch{ch}
+                            </option>
+                          ))}
+                        </select>
+                      </>
                     )}
                   </div>
                 );
@@ -3125,9 +3251,22 @@ export const ScorePreview: React.FC<ScorePreviewProps> = ({
           </div>
         )}
 
-        {/* Collapsible Row 3: BPM, Tap-Tempo, Profi-Metronom, Stimmpfeife, Transposition, MIDI & Export */}
+        {/* Collapsible Row 3 Overlay: BPM, Tap-Tempo, Profi-Metronom, Stimmpfeife, Transposition, MIDI & Export */}
         {showAudioSettings && (
-          <div className="audio-settings-drawer">
+          <div className="audio-settings-drawer studio-overlay-sheet">
+            <div className="row between gap-1" style={{ width: '100%' }}>
+              <strong className="tiny row gap-1">
+                <SlidersHorizontal size={13} className="text-sky" /> Studio, Metronom &amp; MIDI
+              </strong>
+              <button
+                type="button"
+                className="btn-icon"
+                onClick={() => setShowAudioSettings(false)}
+                title="Schließen"
+              >
+                <X size={14} />
+              </button>
+            </div>
             <div className="row gap-1 wrap">
               <label className="audio-control" title="Tempo live in BPM steuern">
                 <Gauge size={14} className="muted" />
@@ -3437,7 +3576,7 @@ export const ScorePreview: React.FC<ScorePreviewProps> = ({
 
         {/* 1-Click OMR Measure Note Correction Drawer */}
         {musicXmlUrl && displayMode !== 'scan' && showNoteFix && onSaveMusicXml && (
-          <div className="note-fix-drawer">
+          <div className="note-fix-drawer studio-overlay-sheet">
             <div className="row between wrap gap-1">
               <div className="row gap-1">
                 <button
@@ -3605,7 +3744,7 @@ export const ScorePreview: React.FC<ScorePreviewProps> = ({
 
         {/* Stift-Annotation, Ebenen, Stempel & Sprunglinks Toolbar */}
         {drawTool !== 'off' && projectId && (
-          <div className="annotation-bar">
+          <div className="annotation-bar studio-overlay-sheet">
             <div className="row gap-1 wrap">
               <button
                 type="button"
@@ -3801,7 +3940,7 @@ export const ScorePreview: React.FC<ScorePreviewProps> = ({
 
         {/* Annotations-Ebenen Panel (forScore-style layers) */}
         {showLayerPanel && projectId && (
-          <div className="layer-panel">
+          <div className="layer-panel studio-overlay-sheet">
             <div className="row between gap-1">
               <span className="tiny muted row gap-1">
                 <Layers size={12} /> Annotations-Ebenen
@@ -4033,8 +4172,15 @@ export const ScorePreview: React.FC<ScorePreviewProps> = ({
               <Mic size={13} className="text-sky" />
               <strong style={{ minWidth: 36 }}>{micReading?.noteName ?? '—'}</strong>
               <span className="tiny muted">
-                {micReading ? `${Math.round(micReading.freq)} Hz` : 'Ton anspielen / singen…'}
+                {micReading
+                  ? `${Math.round(micReading.freq)} Hz`
+                  : practiceVoiceLabel
+                    ? `Übe ${practiceVoiceLabel}…`
+                    : 'Ton anspielen / singen…'}
               </span>
+              {practiceVoiceLabel && (
+                <span className="badge badge-pending">Ziel: {practiceVoiceLabel}</span>
+              )}
               {micMatchesPlayback && <span className="badge badge-done">Treffer!</span>}
             </div>
             <div className="pitch-cent-meter" title="Stimmungs-Abweichung in Cent (-50 bis +50)">
@@ -4296,6 +4442,86 @@ export const ScorePreview: React.FC<ScorePreviewProps> = ({
           onKeyPress={playPreviewMidiKey}
           onClose={() => setShowKeyboardRoll(false)}
         />
+      )}
+
+      {(!isFullscreen || fsChromeVisible) && (
+        <div className="studio-floating-dock" role="toolbar" aria-label="Studio Schnellzugriff">
+          {canSwitchProject && onOpenProjectPicker && (
+            <button
+              type="button"
+              className="dock-btn"
+              onClick={onOpenProjectPicker}
+              title="Bibliothek, Suche & Lesezeichen einblenden"
+            >
+              <Library size={17} />
+            </button>
+          )}
+          {musicXmlUrl && (
+            <button
+              type="button"
+              className={`dock-btn dock-play ${isPlaying || countInBeat !== null ? 'active' : ''}`}
+              onClick={() => void handlePlayPause()}
+              disabled={audioLoading || loading || stepCount === 0}
+              title={isPlaying ? 'Pause' : 'Abspielen'}
+            >
+              {isPlaying || countInBeat !== null ? <Pause size={17} /> : <Play size={17} />}
+            </button>
+          )}
+          {musicXmlUrl && displayMode !== 'scan' && staffTracks.length >= 2 && (
+            <button
+              type="button"
+              className={`dock-btn ${showVoiceMixer ? 'active' : ''}`}
+              onClick={() => {
+                setShowVoiceMixer((v) => !v);
+                setShowAudioSettings(false);
+                setShowNoteFix(false);
+              }}
+              title="Stimmen-Mixer, Mikro-Übe-Stimme & MIDI-Routing"
+            >
+              <Layers size={17} />
+            </button>
+          )}
+          <button
+            type="button"
+            className={`dock-btn ${showAudioSettings ? 'active' : ''}`}
+            onClick={() => {
+              setShowAudioSettings((v) => !v);
+              setShowVoiceMixer(false);
+              setShowNoteFix(false);
+            }}
+            title="Studio-Tools: Metronom, Stimmpfeife & MIDI"
+          >
+            <SlidersHorizontal size={17} />
+          </button>
+          {projectId && (
+            <button
+              type="button"
+              className={`dock-btn ${drawTool !== 'off' ? 'active' : ''}`}
+              onClick={() => setDrawTool((t) => (t === 'off' ? 'red' : 'off'))}
+              title="Stift, Stempel & Ebenen"
+            >
+              <PenTool size={17} />
+            </button>
+          )}
+          {onToggleInvertSheet && (
+            <button
+              type="button"
+              className={`dock-btn ${invertSheet ? 'active' : ''}`}
+              onClick={onToggleInvertSheet}
+              title="Notenblatt invertieren (Nacht- / Bühnenmodus)"
+            >
+              {invertSheet ? <Sun size={17} /> : <Moon size={17} />}
+            </button>
+          )}
+          <button
+            type="button"
+            className={`dock-btn ${isFullscreen ? 'active' : ''}`}
+            onClick={() => void toggleFullscreen()}
+            title={isFullscreen ? 'Vollbild beenden' : 'Vollbild'}
+          >
+            {isFullscreen ? <Minimize2 size={17} /> : <Maximize2 size={17} />}
+          </button>
+        </div>
       )}
     </div>
   );

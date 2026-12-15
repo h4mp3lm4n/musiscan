@@ -1,11 +1,11 @@
 :root {
-  --bg: #0b1120;
-  --surface: #111827;
-  --surface-2: #1e293b;
-  --border: #263248;
-  --text: #f1f5f9;
-  --muted: #94a3b8;
-  --sky: #38bdf8;
+  --bg: #0d0f13;
+  --surface: #14171d;
+  --surface-2: #1d222b;
+  --border: #262c38;
+  --text: #f3f4f6;
+  --muted: #9ca3af;
+  --sky: #34d399;
   --violet: #a78bfa;
   --green: #34d399;
   --amber: #fbbf24;
@@ -15,10 +15,34 @@
   --safe-bottom: env(safe-area-inset-bottom, 0px);
 }
 
+html[data-theme='concert'] {
+  --bg: #121110;
+  --surface: #1a1816;
+  --surface-2: #26221e;
+  --border: #332d27;
+  --text: #f5f2eb;
+  --muted: #a89f91;
+}
+
+html[data-theme='daylight'] {
+  --bg: #eef0f3;
+  --surface: #ffffff;
+  --surface-2: #e5e7eb;
+  --border: #d1d5db;
+  --text: #111827;
+  --muted: #4b5563;
+}
+
+html[data-accent='emerald'] { --sky: #34d399; }
+html[data-accent='gold'] { --sky: #d4a259; }
+html[data-accent='sky'] { --sky: #38bdf8; }
+html[data-accent='violet'] { --sky: #a78bfa; }
+html[data-accent='coral'] { --sky: #fb7185; }
+
 /* Guarantee clearance below Android statusbar/notch even when WebView reports env() = 0px */
 html.platform-android {
-  --safe-top: max(env(safe-area-inset-top, 0px), 36px);
-  --safe-bottom: max(env(safe-area-inset-bottom, 0px), 14px);
+  --safe-top: max(env(safe-area-inset-top, 0px), 38px);
+  --safe-bottom: max(env(safe-area-inset-bottom, 0px), 16px);
 }
 
 * {
@@ -2129,7 +2153,7 @@ h1, h2, h3, p {
   }
 
   .topbar {
-    padding: 0.45rem 0.75rem;
+    padding: calc(0.45rem + var(--safe-top)) 0.75rem 0.45rem;
   }
 
   .view-container {
@@ -3006,4 +3030,169 @@ h1, h2, h3, p {
   border: 2px solid rgba(2, 132, 199, 0.85);
   border-radius: 5px;
   transition: left 0.14s ease, top 0.14s ease, width 0.14s ease, height 0.14s ease;
+}
+
+/* ==================== STUDIO DOCK OVERHAUL & THEMES ==================== */
+.practice-stage {
+  position: relative;
+  border-radius: 0;
+  border: none;
+}
+
+.stage-controls {
+  background: rgba(20, 23, 29, 0.86);
+  backdrop-filter: blur(14px);
+  border-bottom: 1px solid var(--border);
+}
+
+html[data-theme='daylight'] .stage-controls {
+  background: rgba(255, 255, 255, 0.9);
+}
+
+html[data-theme='daylight'] .topbar {
+  background: rgba(255, 255, 255, 0.94);
+}
+
+/* Studio Overlay Sheets (floating glass cards over the score instead of cramped bars) */
+.studio-overlay-sheet {
+  position: relative;
+  z-index: 25;
+  background: rgba(20, 23, 29, 0.94);
+  backdrop-filter: blur(16px);
+  border: 1px solid rgba(255, 255, 255, 0.12);
+  border-radius: 14px;
+  margin: 0.35rem 0.5rem;
+  padding: 0.65rem 0.75rem;
+  box-shadow: 0 14px 36px rgba(0, 0, 0, 0.45);
+  max-height: 46dvh;
+  overflow-y: auto;
+}
+
+html[data-theme='daylight'] .studio-overlay-sheet {
+  background: rgba(255, 255, 255, 0.96);
+  border-color: var(--border);
+  box-shadow: 0 12px 30px rgba(15, 23, 42, 0.14);
+}
+
+.theme-popover {
+  position: fixed;
+  top: calc(3.2rem + var(--safe-top));
+  right: 0.75rem;
+  z-index: 80;
+  width: min(320px, calc(100vw - 1.5rem));
+  display: flex;
+  flex-direction: column;
+  gap: 0.6rem;
+}
+
+/* Studio Floating Dock at bottom of Practice Stage */
+.studio-floating-dock {
+  position: absolute;
+  left: 50%;
+  bottom: calc(0.65rem + var(--safe-bottom));
+  transform: translateX(-50%);
+  z-index: 35;
+  display: flex;
+  align-items: center;
+  gap: 0.3rem;
+  padding: 0.36rem 0.5rem;
+  border-radius: 999px;
+  background: rgba(15, 17, 22, 0.88);
+  backdrop-filter: blur(16px);
+  border: 1px solid rgba(255, 255, 255, 0.14);
+  box-shadow: 0 10px 28px rgba(0, 0, 0, 0.48);
+}
+
+html[data-theme='daylight'] .studio-floating-dock {
+  background: rgba(255, 255, 255, 0.92);
+  border-color: rgba(15, 23, 42, 0.15);
+  box-shadow: 0 10px 26px rgba(15, 23, 42, 0.16);
+}
+
+.dock-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 36px;
+  height: 36px;
+  border-radius: 999px;
+  border: 1px solid transparent;
+  background: transparent;
+  color: var(--text);
+  cursor: pointer;
+  transition: background 0.14s ease, color 0.14s ease, border-color 0.14s ease;
+}
+
+.dock-btn:hover {
+  background: rgba(255, 255, 255, 0.08);
+}
+
+.dock-btn.active {
+  background: rgba(52, 211, 153, 0.18);
+  border-color: var(--sky);
+  color: var(--sky);
+}
+
+.dock-btn.dock-play {
+  background: var(--sky);
+  color: #0b0f14;
+}
+
+.dock-btn.dock-play.active {
+  background: #f59e0b;
+  border-color: #f59e0b;
+  color: #0b0f14;
+}
+
+.stage-body {
+  padding-bottom: 3.4rem;
+}
+
+/* Per-Voice MIDI Out Port Selector */
+.voice-midi-out-select {
+  background: var(--surface-2);
+  color: var(--text);
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  padding: 0.14rem 0.3rem;
+  font-size: 0.7rem;
+  max-width: 112px;
+}
+
+/* Slide-Over Library / Search / Bookmarks Drawer */
+.library-slide-backdrop {
+  position: fixed;
+  inset: 0;
+  z-index: 140;
+  background: rgba(0, 0, 0, 0.55);
+  backdrop-filter: blur(4px);
+  display: flex;
+  justify-content: flex-start;
+}
+
+.library-slide-drawer {
+  width: min(360px, 88vw);
+  height: 100%;
+  background: var(--surface);
+  border-right: 1px solid var(--border);
+  display: flex;
+  flex-direction: column;
+  padding-top: var(--safe-top);
+  padding-bottom: var(--safe-bottom);
+  box-shadow: 12px 0 36px rgba(0, 0, 0, 0.45);
+}
+
+/* OLED Stage Sheet Inversion (White notes on Pure Black) */
+html[data-invert-sheet='1'] .noble-paper,
+html[data-invert-sheet='1'] .scan-canvas-wrap,
+html[data-invert-sheet='1'] .half-page-stage,
+html[data-invert-sheet='1'] .half-page-half {
+  background: #000000 !important;
+}
+
+html[data-invert-sheet='1'] .noble-paper .osmd-container,
+html[data-invert-sheet='1'] .scan-zoom-img,
+html[data-invert-sheet='1'] .half-page-img-top,
+html[data-invert-sheet='1'] .half-page-img-bot {
+  filter: invert(0.95) hue-rotate(180deg);
 }

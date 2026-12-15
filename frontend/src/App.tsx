@@ -44,6 +44,9 @@ import {
   RotateCcw,
   Bookmark,
   Printer,
+  Palette,
+  Moon,
+  Sun,
 } from 'lucide-react';
 import { api, getBackendOrigin, setBackendOrigin } from './api';
 import { localStore } from './browser/localStore';
@@ -76,6 +79,14 @@ import {
   processPageImageBlob,
 } from './utils/imageEnhance';
 import { usePinchZoom } from './utils/usePinchZoom';
+import {
+  applyUiPreferences,
+  loadUiPreferences,
+  saveUiPreferences,
+  type UiAccentId,
+  type UiPreferences,
+  type UiThemeMode,
+} from './utils/uiTheme';
 import type {
   EngineMode,
   GroupByMode,
@@ -168,6 +179,10 @@ export const App: React.FC = () => {
   // Modals & Overlays
   const [cameraMode, setCameraMode] = useState<'new' | 'append' | null>(null);
   const [showProjectPicker, setShowProjectPicker] = useState(false);
+  const [drawerSearch, setDrawerSearch] = useState('');
+  const [drawerTab, setDrawerTab] = useState<'all' | 'fav' | 'bookmarks'>('all');
+  const [uiPrefs, setUiPrefs] = useState<UiPreferences>(() => loadUiPreferences());
+  const [showThemeMenu, setShowThemeMenu] = useState(false);
   const [lightboxPageIdx, setLightboxPageIdx] = useState<number | null>(null);
   const [lightboxZoom, setLightboxZoom] = useState(1.0);
   const [showNewProjectForm, setShowNewProjectForm] = useState(false);
@@ -421,6 +436,11 @@ export const App: React.FC = () => {
       document.documentElement.classList.add('platform-android');
     }
   }, []);
+
+  useEffect(() => {
+    applyUiPreferences(uiPrefs);
+    saveUiPreferences(uiPrefs);
+  }, [uiPrefs]);
 
   useEffect(() => {
     if (!busyMessage) {
@@ -1666,8 +1686,23 @@ export const App: React.FC = () => {
           </button>
 
           <button
+            type="button"
+            className={`btn-icon ${showThemeMenu ? 'text-sky' : ''}`}
+            onClick={() => {
+              setShowThemeMenu((v) => !v);
+              setShowServerSettings(false);
+            }}
+            title="Design, Farben & Nacht-Invertierung anpassen"
+          >
+            <Palette size={17} />
+          </button>
+
+          <button
             className="btn-icon"
-            onClick={() => setShowServerSettings((v) => !v)}
+            onClick={() => {
+              setShowServerSettings((v) => !v);
+              setShowThemeMenu(false);
+            }}
             title={
               backendConnected
                 ? 'Backend aktiv'
@@ -1694,6 +1729,75 @@ export const App: React.FC = () => {
           )}
         </div>
       </header>
+
+      {/* UI Customization Overlay Popover (Theme, Accent, Sheet Invert) */}
+      {showThemeMenu && (
+        <div className="theme-popover studio-overlay-sheet">
+          <div className="row between gap-2">
+            <strong className="small row gap-1">
+              <Palette size={14} className="text-sky" /> Studio-Design
+            </strong>
+            <button type="button" className="btn-icon" onClick={() => setShowThemeMenu(false)}>
+              <X size={15} />
+            </button>
+          </div>
+          <div className="row gap-1 wrap">
+            {(
+              [
+                { id: 'obsidian', label: 'Obsidian' },
+                { id: 'concert', label: 'Konzertsaal' },
+                { id: 'daylight', label: 'Daylight' },
+              ] as Array<{ id: UiThemeMode; label: string }>
+            ).map((t) => (
+              <button
+                key={t.id}
+                type="button"
+                className={`btn btn-secondary btn-xs ${uiPrefs.theme === t.id ? 'active-chip' : ''}`}
+                onClick={() => setUiPrefs((p) => ({ ...p, theme: t.id }))}
+              >
+                {t.label}
+              </button>
+            ))}
+          </div>
+          <div className="row gap-2 wrap">
+            <span className="tiny muted">Akzent:</span>
+            {(
+              [
+                { id: 'emerald', hex: '#34d399', label: 'Smaragd' },
+                { id: 'gold', hex: '#d4a259', label: 'Messing' },
+                { id: 'sky', hex: '#38bdf8', label: 'Blau' },
+                { id: 'violet', hex: '#a78bfa', label: 'Violett' },
+                { id: 'coral', hex: '#fb7185', label: 'Koralle' },
+              ] as Array<{ id: UiAccentId; hex: string; label: string }>
+            ).map((ac) => (
+              <button
+                key={ac.id}
+                type="button"
+                title={ac.label}
+                onClick={() => setUiPrefs((p) => ({ ...p, accent: ac.id }))}
+                style={{
+                  width: 20,
+                  height: 20,
+                  borderRadius: '50%',
+                  backgroundColor: ac.hex,
+                  border: uiPrefs.accent === ac.id ? '2.5px solid #fff' : '1px solid rgba(148,163,184,0.45)',
+                  cursor: 'pointer',
+                }}
+                aria-label={ac.label}
+              />
+            ))}
+          </div>
+          <button
+            type="button"
+            className={`btn btn-secondary btn-xs ${uiPrefs.invertSheet ? 'active-chip' : ''}`}
+            onClick={() => setUiPrefs((p) => ({ ...p, invertSheet: !p.invertSheet }))}
+            style={{ justifyContent: 'center' }}
+          >
+            {uiPrefs.invertSheet ? <Sun size={13} /> : <Moon size={13} />}
+            Notenblatt invertieren (OLED Nachtmodus)
+          </button>
+        </div>
+      )}
 
       {/* Optional Server / Mode Settings Drawer */}
       {showServerSettings && (
@@ -2949,9 +3053,14 @@ export const App: React.FC = () => {
               initialScanPageIdx={practiceStartPageIdx}
               cacheKey={`${activeProject.updated_at}-practice`}
               canSwitchProject={projects.length > 1}
-              onOpenProjectPicker={() => setShowProjectPicker(true)}
+              onOpenProjectPicker={() => {
+                setDrawerSearch('');
+                setShowProjectPicker(true);
+              }}
               onOpenDetails={() => safeSwitchTab('detail')}
               onDirtyChange={setPracticeDirty}
+              invertSheet={uiPrefs.invertSheet}
+              onToggleInvertSheet={() => setUiPrefs((p) => ({ ...p, invertSheet: !p.invertSheet }))}
               onSaveMusicXml={!backendConnected ? handleSaveCorrectedMusicXml : undefined}
               onEditOriginalPage={
                 !backendConnected
@@ -3030,47 +3139,144 @@ export const App: React.FC = () => {
         </button>
       </nav>
 
-      {/* Compact Floating Project Picker Sheet (takes 0px vertical space when closed!) */}
+      {/* Slide-Over Library / Search / Bookmarks Drawer */}
       {showProjectPicker && (
-        <div className="modal-backdrop" onClick={() => setShowProjectPicker(false)}>
-          <div
-            className="modal-card picker-modal"
-            onClick={(e) => e.stopPropagation()}
-          >
+        <div className="library-slide-backdrop" onClick={() => setShowProjectPicker(false)}>
+          <aside className="library-slide-drawer" onClick={(e) => e.stopPropagation()}>
             <div className="modal-header">
-              <strong>Stück wechseln</strong>
+              <strong className="row gap-1">
+                <Library size={16} className="text-sky" /> Bibliothek &amp; Suche
+              </strong>
               <button className="btn-icon" onClick={() => setShowProjectPicker(false)}>
                 <X size={18} />
               </button>
             </div>
-            <div className="picker-list">
-              {projects.map((p) => {
-                const isCurrent = activeProject?.id === p.id;
-                return (
+            <div style={{ padding: '0.5rem 0.65rem', display: 'flex', flexDirection: 'column', gap: '0.45rem' }}>
+              <div className="search-box">
+                <Search size={14} className="muted" />
+                <input
+                  type="search"
+                  placeholder="Stück, Komponist, Tonart…"
+                  value={drawerSearch}
+                  onChange={(e) => setDrawerSearch(e.target.value)}
+                />
+              </div>
+              <div className="row gap-1 wrap">
+                <button
+                  type="button"
+                  className={`btn btn-secondary btn-xs ${drawerTab === 'all' ? 'active-chip' : ''}`}
+                  onClick={() => setDrawerTab('all')}
+                >
+                  Alle ({projects.length})
+                </button>
+                <button
+                  type="button"
+                  className={`btn btn-secondary btn-xs ${drawerTab === 'fav' ? 'active-chip' : ''}`}
+                  onClick={() => setDrawerTab('fav')}
+                >
+                  <Star size={12} /> Favoriten
+                </button>
+                {bookmarks.length > 0 && (
                   <button
-                    key={p.id}
                     type="button"
-                    className={`picker-item ${isCurrent ? 'active' : ''}`}
-                    onClick={() => {
-                      openProjectIn(p, 'practice');
-                      setShowProjectPicker(false);
-                    }}
+                    className={`btn btn-secondary btn-xs ${drawerTab === 'bookmarks' ? 'active-chip' : ''}`}
+                    onClick={() => setDrawerTab('bookmarks')}
                   >
-                    <div style={{ minWidth: 0, textAlign: 'left' }}>
-                      <div className="truncate">
-                        <strong>{p.name}</strong>
-                      </div>
-                      <div className="tiny muted truncate">
-                        {p.artist || 'Unbekannter Interpret'}
-                        {p.has_merged_musicxml ? ` · ${p.total_measures} Takte` : ' · Nur Vorlage'}
-                      </div>
-                    </div>
-                    {isCurrent && <CheckCircle2 size={16} className="text-sky" />}
+                    <Bookmark size={12} /> Heft ({bookmarks.length})
                   </button>
-                );
-              })}
+                )}
+              </div>
             </div>
-          </div>
+            <div className="picker-list" style={{ flex: 1 }}>
+              {drawerTab === 'bookmarks' && activeProject ? (
+                bookmarks
+                  .filter(
+                    (b) =>
+                      !drawerSearch.trim() ||
+                      b.title.toLowerCase().includes(drawerSearch.trim().toLowerCase())
+                  )
+                  .map((bm) => (
+                    <button
+                      key={bm.id}
+                      type="button"
+                      className="picker-item"
+                      onClick={() => {
+                        openProjectIn(activeProject, 'practice', bm.startPage - 1);
+                        setShowProjectPicker(false);
+                      }}
+                    >
+                      <span className="row gap-1">
+                        <Bookmark size={14} className="text-sky" />
+                        <strong>{bm.title}</strong>
+                      </span>
+                      <span className="tiny muted">S. {bm.startPage}</span>
+                    </button>
+                  ))
+              ) : (
+                projects
+                  .filter((p) => (drawerTab === 'fav' ? !!p.favorite : true))
+                  .filter((p) => {
+                    const q = drawerSearch.trim().toLowerCase();
+                    if (!q) return true;
+                    return (
+                      p.name.toLowerCase().includes(q) ||
+                      (p.artist || '').toLowerCase().includes(q) ||
+                      (p.musical_key || '').toLowerCase().includes(q)
+                    );
+                  })
+                  .map((p) => {
+                    const isCurrent = activeProject?.id === p.id;
+                    return (
+                      <button
+                        key={p.id}
+                        type="button"
+                        className={`picker-item ${isCurrent ? 'active' : ''}`}
+                        onClick={() => {
+                          openProjectIn(p, 'practice');
+                          setShowProjectPicker(false);
+                        }}
+                      >
+                        <div style={{ minWidth: 0, textAlign: 'left' }}>
+                          <div className="truncate">
+                            <strong>{p.name}</strong>
+                          </div>
+                          <div className="tiny muted truncate">
+                            {p.artist || 'Unbekannter Interpret'}
+                            {p.has_merged_musicxml
+                              ? ` · ${p.total_measures} Takte`
+                              : ` · ${p.pages.length} S.`}
+                          </div>
+                        </div>
+                        {isCurrent && <CheckCircle2 size={16} className="text-sky" />}
+                      </button>
+                    );
+                  })
+              )}
+            </div>
+            <div style={{ padding: '0.55rem 0.65rem', borderTop: '1px solid var(--border)' }} className="row gap-1">
+              <button
+                type="button"
+                className="btn btn-secondary btn-xs"
+                style={{ flex: 1 }}
+                onClick={() => {
+                  setShowProjectPicker(false);
+                  safeSwitchTab('library');
+                }}
+              >
+                <Library size={13} /> Alle verwalten
+              </button>
+              <button
+                type="button"
+                className="btn btn-primary btn-xs"
+                onClick={() => {
+                  setShowProjectPicker(false);
+                  setCameraMode('new');
+                }}
+              >
+                <Camera size={13} /> Scan
+              </button>
+            </div>
+          </aside>
         </div>
       )}
 
