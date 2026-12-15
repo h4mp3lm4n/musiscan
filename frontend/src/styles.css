@@ -2943,3 +2943,67 @@ h1, h2, h3, p {
   background: var(--sky);
   border-color: #fff;
 }
+
+/* Microphone Pitch Tracker Bar */
+.pitch-tracker-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.65rem;
+  padding: 0.32rem 0.65rem;
+  background: rgba(15, 23, 42, 0.92);
+  border-top: 1px solid rgba(56, 189, 248, 0.25);
+}
+
+.pitch-cent-meter {
+  position: relative;
+  flex: 1;
+  max-width: 240px;
+  height: 10px;
+  border-radius: 999px;
+  background: rgba(148, 163, 184, 0.22);
+  overflow: hidden;
+}
+
+.pitch-cent-center {
+  position: absolute;
+  left: 50%;
+  top: 0;
+  bottom: 0;
+  width: 2px;
+  transform: translateX(-50%);
+  background: rgba(248, 250, 252, 0.65);
+}
+
+.pitch-cent-needle {
+  position: absolute;
+  top: 1px;
+  bottom: 1px;
+  width: 8px;
+  border-radius: 999px;
+  transform: translateX(-50%);
+  transition: left 0.06s linear;
+}
+
+.pitch-cent-needle.in-tune {
+  background: #22c55e;
+}
+
+.pitch-cent-needle.near {
+  background: #f59e0b;
+}
+
+.pitch-cent-needle.off {
+  background: #ef4444;
+}
+
+/* Live Playback Measure Cursor Overlay on Original Scan/PDF */
+.scan-playback-cursor {
+  position: absolute;
+  z-index: 5;
+  pointer-events: none;
+  background: rgba(56, 189, 248, 0.2);
+  border: 2px solid rgba(2, 132, 199, 0.85);
+  border-radius: 5px;
+  transition: left 0.14s ease, top 0.14s ease, width 0.14s ease, height 0.14s ease;
+}

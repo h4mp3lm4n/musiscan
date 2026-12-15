@@ -39,6 +39,7 @@ interface NativeRecognizeResponse {
   musicxml: string;
   engine_used: string;
   shadow_normalized: boolean;
+  measure_boxes?: Array<{ measure: number; x0: number; y0: number; x1: number; y1: number }>;
 }
 
 export function isTauriNative(): boolean {
@@ -93,7 +94,11 @@ export async function recognizeViaTauriNative(
   engine: EngineMode,
   onStatus?: (msg: string) => void,
   onProgress?: (ev: OmrCvProgress) => void
-): Promise<{ musicxml: string; engineUsed: EngineMode }> {
+): Promise<{
+  musicxml: string;
+  engineUsed: EngineMode;
+  measureBoxes?: Array<{ measure: number; x0: number; y0: number; x1: number; y1: number }>;
+}> {
   const { invoke } = await import('@tauri-apps/api/core');
   const { listen } = await import('@tauri-apps/api/event');
 
@@ -116,6 +121,7 @@ export async function recognizeViaTauriNative(
         : res.engine_used === 'audiveris'
           ? 'audiveris'
           : 'hybrid') as EngineMode,
+      measureBoxes: Array.isArray(res.measure_boxes) ? res.measure_boxes : [],
     };
   } finally {
     unlisten();

@@ -3,10 +3,14 @@ use ndarray::{Array1, Array2, Array3, Array4};
 use ort::session::{builder::GraphOptimizationLevel, Session, SessionInputValue, SessionInputs};
 use ort::value::{DynValue, Tensor};
 use std::borrow::Cow;
-use std::path::Path;
+use std::path::{Path, PathBuf};
+use std::sync::{Mutex, OnceLock};
 
 use super::segnet::{TR_OMR_HEIGHT, TR_OMR_WIDTH};
 use super::vocab::{is_lower_position, EncodedSymbol, Vocabulary};
+
+static TRANSFORMER_CACHE: OnceLock<Mutex<Option<(PathBuf, PathBuf, HomrTransformer)>>> =
+    OnceLock::new();
 
 const MAX_SEQ_LEN: usize = 608;
 const BOS_TOKEN: i64 = 1;
@@ -31,6 +35,8 @@ impl HomrTransformer {
             .map_err(|e| format!("Encoder Optimierung Fehler: {e}"))?
             .with_intra_threads(threads)
             .map_err(|e| format!("Encoder Thread Fehler: {e}"))?
+            .with_inter_threads(1)
+            .map_err(|e| format!("Encoder Inter-Thread Fehler: {e}"))?
             .commit_from_file(encoder_path)
             .map_err(|e| format!("Encoder Modell konnte nicht geladen werden: {e}"))?;
 
@@ -40,6 +46,8 @@ impl HomrTransformer {
             .map_err(|e| format!("Decoder Optimierung Fehler: {e}"))?
             .with_intra_threads(threads)
             .map_err(|e| format!("Decoder Thread Fehler: {e}"))?
+            .with_inter_threads(1)
+            .map_err(|e| format!("Decoder Inter-Thread Fehler: {e}"))?
             .commit_from_file(decoder_path)
             .map_err(|e| format!("Decoder Modell konnte nicht geladen werden: {e}"))?;
 
@@ -48,6 +56,31 @@ impl HomrTransformer {
             decoder,
             vocab: Vocabulary::build(),
         })
+    }
+
+    pub fn with_cached<T, F>(
+        encoder_path: &Path,
+        decoder_path: &Path,
+        threads: usize,
+        f: F,
+    ) -> Result<T, String>
+    where
+        F: FnOnce(&mut HomrTransformer) -> Result<T, String>,
+    {
+        let cache = TRANSFORMER_CACHE.get_or_init(|| Mutex::new(None));
+        let mut guard = cache
+            .lock()
+            .map_err(|_| "Transformer Session-Cache Lock Fehler".to_string())?;
+        let need_load = match guard.as_ref() {
+            Some((ep, dp, _)) => ep.as_path() != encoder_path || dp.as_path() != decoder_path,
+            None => true,
+        };
+        if need_load {
+            let loaded = Self::load(encoder_path, decoder_path, threads)?;
+            *guard = Some((encoder_path.to_path_buf(), decoder_path.to_path_buf(), loaded));
+        }
+        let tr = &mut guard.as_mut().expect("transformer cached").2;
+        f(tr)
     }
 
     /// Runs homr Encoder + KV-cached Autoregressive Decoder on a 1280x256 grayscale system canvas.

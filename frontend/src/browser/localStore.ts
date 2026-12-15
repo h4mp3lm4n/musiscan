@@ -19,6 +19,7 @@ import {
   type OmrCvProgress,
 } from '../native/tauriBridge';
 import { splitPdfInBrowser } from './pdfSplit';
+import { forscoreStore } from './forscoreStore';
 
 const DB_NAME = 'musiscan_local_v1';
 const DB_VERSION = 1;
@@ -655,6 +656,28 @@ export const localStore = {
         musicxml = res.musicxml;
         engineUsed = res.engineUsed;
         midiBlob = await musicXmlToMidiInBrowser(musicxml);
+        if (res.measureBoxes && res.measureBoxes.length > 0) {
+          const pageIdx = Math.max(
+            0,
+            project.pages.findIndex((p) => p.id === pageId)
+          );
+          const offset = project.pages
+            .slice(0, pageIdx)
+            .reduce((acc, p) => acc + (p.measure_count || 0), 0);
+          const existing = forscoreStore.getMeasureBoxes(projectId).filter((b) => b.pageIdx !== pageIdx);
+          const nextBoxes = [
+            ...existing,
+            ...res.measureBoxes.map((b) => ({
+              pageIdx,
+              measure: offset + b.measure,
+              x0: b.x0,
+              y0: b.y0,
+              x1: b.x1,
+              y1: b.y1,
+            })),
+          ];
+          forscoreStore.saveMeasureBoxes(projectId, nextBoxes);
+        }
       } else {
         const res = await recognizeImageInBrowser(imgBlob, (msg) => {
           onStatus?.(msg);

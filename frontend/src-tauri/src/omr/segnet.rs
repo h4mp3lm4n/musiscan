@@ -3,9 +3,12 @@ use image::{codecs::jpeg::JpegEncoder, imageops::FilterType, GrayImage, Luma, Rg
 use ndarray::Array4;
 use ort::session::{builder::GraphOptimizationLevel, Session};
 use ort::value::Tensor;
-use std::path::Path;
+use std::path::{Path, PathBuf};
+use std::sync::{Mutex, OnceLock};
 
 use super::tempo::{detect_tempo_above_first_system, DetectedTempo};
+
+static SEGNET_CACHE: OnceLock<Mutex<Option<(PathBuf, Session)>>> = OnceLock::new();
 
 pub const SEGNET_WIN: usize = 320;
 pub const TR_OMR_HEIGHT: u32 = 256;
@@ -166,14 +169,28 @@ pub fn run_segnet<F>(
 where
     F: FnMut(usize, usize),
 {
-    let mut session = Session::builder()
-        .map_err(|e| format!("Segnet Session-Builder Fehler: {e}"))?
-        .with_optimization_level(GraphOptimizationLevel::Level3)
-        .map_err(|e| format!("Segnet Optimierung Fehler: {e}"))?
-        .with_intra_threads(threads)
-        .map_err(|e| format!("Segnet Thread Fehler: {e}"))?
-        .commit_from_file(segnet_model_path)
-        .map_err(|e| format!("Segnet Modell konnte nicht geladen werden: {e}"))?;
+    let cache = SEGNET_CACHE.get_or_init(|| Mutex::new(None));
+    let mut guard = cache
+        .lock()
+        .map_err(|_| "Segnet Session-Cache Lock Fehler".to_string())?;
+    let need_load = match guard.as_ref() {
+        Some((cached_path, _)) => cached_path.as_path() != segnet_model_path,
+        None => true,
+    };
+    if need_load {
+        let sess = Session::builder()
+            .map_err(|e| format!("Segnet Session-Builder Fehler: {e}"))?
+            .with_optimization_level(GraphOptimizationLevel::Level3)
+            .map_err(|e| format!("Segnet Optimierung Fehler: {e}"))?
+            .with_intra_threads(threads)
+            .map_err(|e| format!("Segnet Thread Fehler: {e}"))?
+            .with_inter_threads(1)
+            .map_err(|e| format!("Segnet Inter-Thread Fehler: {e}"))?
+            .commit_from_file(segnet_model_path)
+            .map_err(|e| format!("Segnet Modell konnte nicht geladen werden: {e}"))?;
+        *guard = Some((segnet_model_path.to_path_buf(), sess));
+    }
+    let session = &mut guard.as_mut().expect("segnet cached").1;
 
     let w = gray.width() as usize;
     let h = gray.height() as usize;

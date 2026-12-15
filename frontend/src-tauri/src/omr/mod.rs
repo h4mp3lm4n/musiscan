@@ -78,10 +78,21 @@ impl OmrProgressPayload {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct MeasureBox {
+    pub measure: usize,
+    pub x0: f32,
+    pub y0: f32,
+    pub x1: f32,
+    pub y1: f32,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct NativeRecognizeResult {
     pub musicxml: String,
     pub engine_used: String,
     pub shadow_normalized: bool,
+    #[serde(default)]
+    pub measure_boxes: Vec<MeasureBox>,
 }
 
 fn ensure_ort_initialized() -> Result<(), String> {
@@ -204,8 +215,8 @@ pub fn recognize_image_native(
     })?;
 
     let is_handwriting = engine == "handwriting";
-    let (musicxml, shadow_normalized) =
-        run_native_onnx_pipeline_with_mode(&raw_bytes, &model_paths, is_handwriting, |payload| {
+    let (musicxml, shadow_normalized, measure_boxes) =
+        run_native_onnx_pipeline_with_boxes(&raw_bytes, &model_paths, is_handwriting, |payload| {
             emit_cv_progress(app, payload);
         })?;
 
@@ -230,6 +241,7 @@ pub fn recognize_image_native(
             "hybrid".into()
         },
         shadow_normalized,
+        measure_boxes,
     })
 }
 
@@ -242,7 +254,8 @@ pub fn run_native_onnx_pipeline<F>(
 where
     F: FnMut(OmrProgressPayload),
 {
-    run_native_onnx_pipeline_with_mode(raw_bytes, model_paths, false, on_progress)
+    let (xml, shadow, _) = run_native_onnx_pipeline_with_boxes(raw_bytes, model_paths, false, on_progress)?;
+    Ok((xml, shadow))
 }
 
 /// Mode-aware pure-Rust + ONNX pipeline supporting both Printed (`handwriting = false`)
@@ -251,8 +264,22 @@ pub fn run_native_onnx_pipeline_with_mode<F>(
     raw_bytes: &[u8],
     model_paths: &models::HomrModelPaths,
     handwriting: bool,
-    mut on_progress: F,
+    on_progress: F,
 ) -> Result<(String, bool), String>
+where
+    F: FnMut(OmrProgressPayload),
+{
+    let (xml, shadow, _) =
+        run_native_onnx_pipeline_with_boxes(raw_bytes, model_paths, handwriting, on_progress)?;
+    Ok((xml, shadow))
+}
+
+pub fn run_native_onnx_pipeline_with_boxes<F>(
+    raw_bytes: &[u8],
+    model_paths: &models::HomrModelPaths,
+    handwriting: bool,
+    mut on_progress: F,
+) -> Result<(String, bool, Vec<MeasureBox>), String>
 where
     F: FnMut(OmrProgressPayload),
 {
@@ -384,12 +411,6 @@ where
         symbols_found: Some(0),
     });
 
-    let mut tr = transformer::HomrTransformer::load(
-        &model_paths.encoder,
-        &model_paths.decoder,
-        threads,
-    )?;
-
     let num_parts = systems
         .iter()
         .map(|s| s.part_slot + 1)
@@ -403,9 +424,17 @@ where
 
     // Aggregate visual bar counts per logical system (summing across horizontal split chunks)
     let mut system_bar_counts: Vec<usize> = vec![0usize; num_groups];
+    let mut group_bboxes: Vec<[f32; 4]> = vec![[1.0, 1.0, 0.0, 0.0]; num_groups];
     for s in &systems {
-        if num_parts == 1 && s.system_group < num_groups {
-            system_bar_counts[s.system_group] += s.visual_bar_count;
+        if s.system_group < num_groups {
+            let gb = &mut group_bboxes[s.system_group];
+            gb[0] = gb[0].min(s.bbox[0]);
+            gb[1] = gb[1].min(s.bbox[1]);
+            gb[2] = gb[2].max(s.bbox[2]);
+            gb[3] = gb[3].max(s.bbox[3]);
+            if num_parts == 1 {
+                system_bar_counts[s.system_group] += s.visual_bar_count;
+            }
         }
     }
 
@@ -418,145 +447,162 @@ where
     // or right-hand split chunks stay locked to the true clef during autoregressive decoding!
     let mut active_part_clef: std::collections::HashMap<usize, String> =
         std::collections::HashMap::new();
+    let mut group_decoded_bars: Vec<usize> = vec![0usize; num_groups];
 
     let mut note_sym_count: usize = 0;
-    for (idx, sys) in systems.iter().enumerate() {
-        let pct = 64 + ((idx * 30) / total_systems.max(1)) as u8;
-        on_progress(OmrProgressPayload {
-            percent: pct.min(94),
-            step: if num_parts >= 2 {
-                format!(
-                    "Zeile {}/{num_groups} · Stimme {}/{num_parts} ({note_sym_count} Symbole)…",
-                    sys.system_group + 1,
-                    sys.part_slot + 1
-                )
-            } else {
-                format!(
-                    "System {}/{total_systems} wird gelesen ({note_sym_count} Symbole)…",
-                    idx + 1
-                )
-            },
-            stage: Some("decode".into()),
-            preview_data_url: None,
-            systems: None,
-            active_system: Some(idx),
-            completed_systems: Some(idx),
-            symbols_found: Some(note_sym_count),
-        });
-        let clef_hint: Option<&str> = if handwriting && !sys.is_grandstaff {
-            active_part_clef.get(&sys.part_slot).map(|s| s.as_str())
-        } else {
-            None
-        };
-        let force_clef = handwriting
-            && !sys.is_grandstaff
-            && clef_hint.is_some()
-            && !sys.has_left_clef;
-        let (mut syms, mut best_conf) = if handwriting {
-            tr.predict_system_with_confidence(
-                &sys.canvas_gray,
-                sys.is_grandstaff,
-                clef_hint,
-                force_clef,
-            )?
-        } else {
-            (tr.predict_system(&sys.canvas_gray, sys.is_grandstaff)?, 1.0)
-        };
-        if handwriting {
-            // Confidence-Guided Multi-Variant Handwriting TTA:
-            // Run Pass 1 first; when model confidence or musical coherence is weak, test
-            // stroke-reinforced (for faint pencil/sepia) and crisp/cleaned (for heavy quill/bleed)
-            // variants and pick the candidate maximizing combined confidence + musical coherence!
-            let (mut best_score, needs_retry) =
-                score_handwriting_system(&syms, sys.visual_bar_count, best_conf);
-            let pass1_broken = syms.iter().filter(|s| s.rhythm.starts_with("note")).count() < 5
-                || !syms.iter().any(|s| s.rhythm.starts_with("clef_"))
-                || syms
-                    .iter()
-                    .filter(|s| s.rhythm.starts_with("note_") && s.rhythm.contains('G'))
-                    .count()
-                    >= 4;
-            // Require a clear margin (+10) to override a healthy Pass 1 so noisy TTA passes
-            // never degrade clean handwritten systems (only override when clearly better!).
-            let override_margin = if pass1_broken { 1 } else { 10 };
-            if needs_retry {
-                let reinforced = preprocess::reinforce_handwriting_canvas(&sys.canvas_gray);
-                if let Ok((syms2, conf2)) = tr.predict_system_with_confidence(
-                    &reinforced,
-                    sys.is_grandstaff,
-                    clef_hint,
-                    force_clef,
-                ) {
-                    let (score2, _) = score_handwriting_system(&syms2, sys.visual_bar_count, conf2);
-                    if score2 >= best_score + override_margin {
-                        syms = syms2;
-                        best_score = score2;
-                        best_conf = conf2;
-                    }
-                }
-                if best_conf < 0.72 || pass1_broken {
-                    let crisp = preprocess::crispen_handwriting_canvas(&sys.canvas_gray);
-                    if let Ok((syms3, conf3)) = tr.predict_system_with_confidence(
-                        &crisp,
+    transformer::HomrTransformer::with_cached(
+        &model_paths.encoder,
+        &model_paths.decoder,
+        threads,
+        |tr| -> Result<(), String> {
+            for (idx, sys) in systems.iter().enumerate() {
+                let pct = 64 + ((idx * 30) / total_systems.max(1)) as u8;
+                on_progress(OmrProgressPayload {
+                    percent: pct.min(94),
+                    step: if num_parts >= 2 {
+                        format!(
+                            "Zeile {}/{num_groups} · Stimme {}/{num_parts} ({note_sym_count} Symbole)…",
+                            sys.system_group + 1,
+                            sys.part_slot + 1
+                        )
+                    } else {
+                        format!(
+                            "System {}/{total_systems} wird gelesen ({note_sym_count} Symbole)…",
+                            idx + 1
+                        )
+                    },
+                    stage: Some("decode".into()),
+                    preview_data_url: None,
+                    systems: None,
+                    active_system: Some(idx),
+                    completed_systems: Some(idx),
+                    symbols_found: Some(note_sym_count),
+                });
+                let clef_hint: Option<&str> = if handwriting && !sys.is_grandstaff {
+                    active_part_clef.get(&sys.part_slot).map(|s| s.as_str())
+                } else {
+                    None
+                };
+                let force_clef = handwriting
+                    && !sys.is_grandstaff
+                    && clef_hint.is_some()
+                    && !sys.has_left_clef;
+                let (mut syms, mut best_conf) = if handwriting {
+                    tr.predict_system_with_confidence(
+                        &sys.canvas_gray,
                         sys.is_grandstaff,
                         clef_hint,
                         force_clef,
-                    ) {
-                        let (score3, _) =
-                            score_handwriting_system(&syms3, sys.visual_bar_count, conf3);
-                        if score3 >= best_score + override_margin {
-                            syms = syms3;
+                    )?
+                } else {
+                    (tr.predict_system(&sys.canvas_gray, sys.is_grandstaff)?, 1.0)
+                };
+                if handwriting {
+                    // Confidence-Guided Multi-Variant Handwriting TTA:
+                    // Run Pass 1 first; when model confidence or musical coherence is weak, test
+                    // stroke-reinforced (for faint pencil/sepia) and crisp/cleaned (for heavy quill/bleed)
+                    // variants and pick the candidate maximizing combined confidence + musical coherence!
+                    let (mut best_score, needs_retry) =
+                        score_handwriting_system(&syms, sys.visual_bar_count, best_conf);
+                    let pass1_broken = syms.iter().filter(|s| s.rhythm.starts_with("note")).count() < 5
+                        || !syms.iter().any(|s| s.rhythm.starts_with("clef_"))
+                        || syms
+                            .iter()
+                            .filter(|s| s.rhythm.starts_with("note_") && s.rhythm.contains('G'))
+                            .count()
+                            >= 4;
+                    // Require a clear margin (+10) to override a healthy Pass 1 so noisy TTA passes
+                    // never degrade clean handwritten systems (only override when clearly better!).
+                    let override_margin = if pass1_broken { 1 } else { 10 };
+                    if needs_retry {
+                        let reinforced = preprocess::reinforce_handwriting_canvas(&sys.canvas_gray);
+                        if let Ok((syms2, conf2)) = tr.predict_system_with_confidence(
+                            &reinforced,
+                            sys.is_grandstaff,
+                            clef_hint,
+                            force_clef,
+                        ) {
+                            let (score2, _) = score_handwriting_system(&syms2, sys.visual_bar_count, conf2);
+                            if score2 >= best_score + override_margin {
+                                syms = syms2;
+                                best_score = score2;
+                                best_conf = conf2;
+                            }
+                        }
+                        if best_conf < 0.72 || pass1_broken {
+                            let crisp = preprocess::crispen_handwriting_canvas(&sys.canvas_gray);
+                            if let Ok((syms3, conf3)) = tr.predict_system_with_confidence(
+                                &crisp,
+                                sys.is_grandstaff,
+                                clef_hint,
+                                force_clef,
+                            ) {
+                                let (score3, _) =
+                                    score_handwriting_system(&syms3, sys.visual_bar_count, conf3);
+                                if score3 >= best_score + override_margin {
+                                    syms = syms3;
+                                }
+                            }
                         }
                     }
+                    // Remember the first strong single-staff clef (e.g. G2 / F4) established on this part
+                    if !sys.is_grandstaff && !active_part_clef.contains_key(&sys.part_slot) {
+                        if let Some(first_clef) = extract_initial_non_c_clef(&syms) {
+                            active_part_clef.insert(sys.part_slot, first_clef);
+                        }
+                    }
+                    musicxml::sanitize_handwriting_symbols(&mut syms);
                 }
-            }
-            // Remember the first strong single-staff clef (e.g. G2 / F4) established on this part
-            if !sys.is_grandstaff && !active_part_clef.contains_key(&sys.part_slot) {
-                if let Some(first_clef) = extract_initial_non_c_clef(&syms) {
-                    active_part_clef.insert(sys.part_slot, first_clef);
+
+                // If a clefless continuation system (chunk 0) had System 0's clef+key strip prepended,
+                // drop any duplicated initial timeSignature token (which belongs only to System 0!).
+                if sys.chunk_idx == 0 && sys.has_prepended_header {
+                    strip_leading_time_sig(&mut syms);
                 }
-            }
-            musicxml::sanitize_handwriting_symbols(&mut syms);
-        }
 
-        // If a clefless continuation system (chunk 0) had System 0's clef+key strip prepended,
-        // drop any duplicated initial timeSignature token (which belongs only to System 0!).
-        if sys.chunk_idx == 0 && sys.has_prepended_header {
-            strip_leading_time_sig(&mut syms);
-        }
+                // If this is chunk 1+ of a horizontally split wide system, strip repeated leading
+                // clef/key/time headers (which came from the prepended header strip) before stitching!
+                if sys.chunk_idx > 0 {
+                    strip_chunk_continuation_header(&mut syms);
+                }
 
-        // If this is chunk 1+ of a horizontally split wide system, strip repeated leading
-        // clef/key/time headers (which came from the prepended header strip) before stitching!
-        if sys.chunk_idx > 0 {
-            strip_chunk_continuation_header(&mut syms);
-        }
+                if sys.part_slot == 0 && sys.system_group < num_groups {
+                    let bars_in_sys = syms
+                        .iter()
+                        .filter(|s| s.rhythm == "barline" || s.rhythm == "repeatEnd")
+                        .count();
+                    group_decoded_bars[sys.system_group] += bars_in_sys.max(sys.visual_bar_count);
+                }
 
-        note_sym_count += syms.iter().filter(|s| s.is_note_or_rest()).count();
-        if num_parts >= 2 {
-            if sys.is_grandstaff {
-                part_grand_flags[sys.part_slot] = true;
-            }
-            if sys.part_slot < num_parts && sys.system_group < num_groups {
-                if let Some(existing) = part_grid[sys.part_slot][sys.system_group].as_mut() {
-                    ensure_chunk_join_barline(&mut existing.symbols, &syms);
-                    existing.symbols.extend(syms);
-                    existing.visual_bar_count += sys.visual_bar_count;
+                note_sym_count += syms.iter().filter(|s| s.is_note_or_rest()).count();
+                if num_parts >= 2 {
+                    if sys.is_grandstaff {
+                        part_grand_flags[sys.part_slot] = true;
+                    }
+                    if sys.part_slot < num_parts && sys.system_group < num_groups {
+                        if let Some(existing) = part_grid[sys.part_slot][sys.system_group].as_mut() {
+                            ensure_chunk_join_barline(&mut existing.symbols, &syms);
+                            existing.symbols.extend(syms);
+                            existing.visual_bar_count += sys.visual_bar_count;
+                        } else {
+                            part_grid[sys.part_slot][sys.system_group] = Some(musicxml::PartSystemSlice {
+                                symbols: syms,
+                                visual_bar_count: sys.visual_bar_count,
+                            });
+                        }
+                    }
                 } else {
-                    part_grid[sys.part_slot][sys.system_group] = Some(musicxml::PartSystemSlice {
-                        symbols: syms,
-                        visual_bar_count: sys.visual_bar_count,
-                    });
+                    if sys.chunk_idx > 0 {
+                        ensure_chunk_join_barline(&mut all_symbols, &syms);
+                    } else if !all_symbols.is_empty() && !syms.is_empty() {
+                        all_symbols.push(EncodedSymbol::control("newline"));
+                    }
+                    all_symbols.extend(syms);
                 }
             }
-        } else {
-            if sys.chunk_idx > 0 {
-                ensure_chunk_join_barline(&mut all_symbols, &syms);
-            } else if !all_symbols.is_empty() && !syms.is_empty() {
-                all_symbols.push(EncodedSymbol::control("newline"));
-            }
-            all_symbols.extend(syms);
-        }
-    }
+            Ok(())
+        },
+    )?;
 
     if note_sym_count == 0 && all_symbols.is_empty() {
         return Err(
@@ -613,7 +659,74 @@ where
             handwriting,
         )
     };
-    Ok((xml, tele.shadow_normalized))
+    let measure_boxes = compute_measure_boxes(&xml, &group_bboxes, &group_decoded_bars);
+    Ok((xml, tele.shadow_normalized, measure_boxes))
+}
+
+fn compute_measure_boxes(
+    xml: &str,
+    group_bboxes: &[[f32; 4]],
+    group_decoded_bars: &[usize],
+) -> Vec<MeasureBox> {
+    let xml_measures = xml
+        .split("</part>")
+        .next()
+        .map(|p| p.matches("<measure ").count())
+        .unwrap_or(0);
+    let ng = group_bboxes.len();
+    if xml_measures == 0 || ng == 0 {
+        return Vec::new();
+    }
+
+    let weights: Vec<usize> = (0..ng)
+        .map(|g| group_decoded_bars.get(g).copied().unwrap_or(1).max(1))
+        .collect();
+    let total_w: usize = weights.iter().sum::<usize>().max(1);
+    let mut counts: Vec<usize> = weights
+        .iter()
+        .map(|&w| ((w * xml_measures) as f32 / total_w as f32).round().max(1.0) as usize)
+        .collect();
+    let mut assigned: usize = counts.iter().sum();
+    let mut gi = 0usize;
+    while assigned < xml_measures {
+        counts[gi % ng] += 1;
+        assigned += 1;
+        gi += 1;
+    }
+    while assigned > xml_measures {
+        if let Some(c) = counts.iter_mut().filter(|c| **c > 1).max() {
+            *c -= 1;
+            assigned -= 1;
+        } else {
+            break;
+        }
+    }
+
+    let mut out = Vec::with_capacity(xml_measures);
+    let mut m_num = 1usize;
+    for g in 0..ng {
+        let [gx0, gy0, gx1, gy1] = group_bboxes[g];
+        let x0 = gx0.clamp(0.0, 0.98);
+        let y0 = gy0.clamp(0.0, 0.98);
+        let x1 = gx1.clamp(x0 + 0.02, 1.0);
+        let y1 = gy1.clamp(y0 + 0.02, 1.0);
+        let cnt = counts[g].max(1);
+        let step = (x1 - x0) / cnt as f32;
+        for c in 0..cnt {
+            if m_num > xml_measures {
+                break;
+            }
+            out.push(MeasureBox {
+                measure: m_num,
+                x0: x0 + c as f32 * step,
+                y0,
+                x1: x0 + (c + 1) as f32 * step,
+                y1,
+            });
+            m_num += 1;
+        }
+    }
+    out
 }
 
 /// Extracts the first non-C clef emitted before the first note/rest (e.g. `"clef_G2"` or `"clef_F4"`).
@@ -785,6 +898,7 @@ fn run_audiveris_cli(
         musicxml: xml_text,
         engine_used: "audiveris".into(),
         shadow_normalized: tele.shadow_normalized,
+        measure_boxes: Vec::new(),
     })
 }
 

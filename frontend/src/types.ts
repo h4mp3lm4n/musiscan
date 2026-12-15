@@ -97,6 +97,24 @@ export interface AnnotationStamp {
   text: string;
   color: string;
   size?: number;
+  measure?: number; // optional anchored measure for cross-view display
+}
+
+export interface ScoreMeasureBox {
+  pageIdx: number; // 0-based page index
+  measure: number; // 1-based global measure number
+  x0: number; // normalized 0..1
+  y0: number;
+  x1: number;
+  y1: number;
+}
+
+export interface PageTransformMeta {
+  cropMode: 'none' | 'rect' | 'quad';
+  rect?: { x: number; y: number; w: number; h: number };
+  quad?: Array<{ x: number; y: number }>;
+  autoCropped?: boolean;
+  updatedAt: string;
 }
 
 export interface ScoreJumpLink {

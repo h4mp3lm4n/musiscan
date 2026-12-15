@@ -46,6 +46,8 @@ import {
   Save,
   Cable,
   Check,
+  Mic,
+  MicOff,
 } from 'lucide-react';
 import { api } from '../api';
 import { DEFAULT_ANNOTATION_LAYERS, MAX_ANNOTATION_LAYERS, forscoreStore } from '../browser/forscoreStore';
@@ -76,8 +78,15 @@ import {
   type MidiEvent,
   type MidiPortInfo,
 } from '../utils/midiBridge';
+import { startMicPitchTracker, type PitchReading } from '../utils/pitchDetector';
 import { usePinchZoom } from '../utils/usePinchZoom';
-import type { AnnotationLayer, AnnotationStamp, AnnotationStroke, ScoreJumpLink } from '../types';
+import type {
+  AnnotationLayer,
+  AnnotationStamp,
+  AnnotationStroke,
+  ScoreJumpLink,
+  ScoreMeasureBox,
+} from '../types';
 
 type InstrumentId =
   | 'acoustic_grand_piano'
@@ -447,9 +456,18 @@ export const ScorePreview: React.FC<ScorePreviewProps> = ({
   const [activePlaybackNotes, setActivePlaybackNotes] = useState<PlaybackKeyHighlight[]>([]);
   const [activeMidiInNotes, setActiveMidiInNotes] = useState<number[]>([]);
 
-  // MusicXML Draft Editing state
+  // MusicXML Draft Editing & Measure Boxes
   const [draftXml, setDraftXml] = useState<string | null>(null);
   const [unsavedXmlDirty, setUnsavedXmlDirty] = useState(false);
+  const [measureBoxes, setMeasureBoxes] = useState<ScoreMeasureBox[]>(() =>
+    projectId ? forscoreStore.getMeasureBoxes(projectId) : []
+  );
+
+  // Live Microphone Pitch Tracker
+  const [micActive, setMicActive] = useState(false);
+  const [micReading, setMicReading] = useState<PitchReading | null>(null);
+  const micStopRef = useRef<(() => void) | null>(null);
+  const tunerHzRef = useRef(442);
 
   const metronomeOnlyTimerRef = useRef<number | null>(null);
   const beatFlashTimerRef = useRef<number | null>(null);
@@ -566,6 +584,21 @@ export const ScorePreview: React.FC<ScorePreviewProps> = ({
   useEffect(() => {
     metronomeVisualOnRef.current = metronomeVisualOn;
   }, [metronomeVisualOn]);
+
+  useEffect(() => {
+    tunerHzRef.current = tunerHz;
+  }, [tunerHz]);
+
+  useEffect(() => {
+    setMeasureBoxes(projectId ? forscoreStore.getMeasureBoxes(projectId) : []);
+  }, [projectId, cacheKey]);
+
+  useEffect(() => {
+    return () => {
+      micStopRef.current?.();
+      micStopRef.current = null;
+    };
+  }, []);
 
   useEffect(() => {
     midiOutIdRef.current = selectedMidiOutId;
@@ -795,6 +828,28 @@ export const ScorePreview: React.FC<ScorePreviewProps> = ({
       const nextBpm = Math.max(40, Math.min(220, Math.round(60000 / avgMs)));
       setBpm(nextBpm);
     }
+  };
+
+  const toggleMicPitchTracker = async () => {
+    if (micActive) {
+      micStopRef.current?.();
+      micStopRef.current = null;
+      setMicActive(false);
+      setMicReading(null);
+      return;
+    }
+    setError(null);
+    setMicActive(true);
+    const stop = await startMicPitchTracker(
+      tunerHzRef,
+      (reading) => setMicReading(reading),
+      (errMsg) => {
+        setError(errMsg);
+        setMicActive(false);
+        setMicReading(null);
+      }
+    );
+    micStopRef.current = stop;
   };
 
   useEffect(() => {
@@ -1844,11 +1899,6 @@ export const ScorePreview: React.FC<ScorePreviewProps> = ({
       return;
     }
 
-    if (displayMode === 'scan') {
-      setDisplayMode('score');
-      return;
-    }
-
     if (stepsRef.current.length === 0) {
       setError('Keine abspielbaren Noten in der Partitur gefunden.');
       return;
@@ -2287,6 +2337,7 @@ export const ScorePreview: React.FC<ScorePreviewProps> = ({
         text: textVal,
         color: '#ef4444',
         size: drawTool === 'stamp' ? 28 : 22,
+        ...(displayMode !== 'scan' && musicXmlUrl ? { measure: currentMeasure } : {}),
       };
       setStamps((prev) => {
         const next = [...prev, nextStamp];
@@ -2414,6 +2465,47 @@ export const ScorePreview: React.FC<ScorePreviewProps> = ({
     loopEndIdx !== null ? stepsRef.current[loopEndIdx]?.measureNumber ?? totalMeasures : null;
 
   const currentOriginalPage = originalPages[scanPageIdx] ?? null;
+
+  const activeScanMeasureBox: ScoreMeasureBox | null = (() => {
+    if (!musicXmlUrl || totalMeasures <= 0) return null;
+    const exact = measureBoxes.find((b) => b.measure === currentMeasure);
+    if (exact) return exact;
+    if (originalPages.length === 0) return null;
+    const perPage = Math.max(1, Math.ceil(totalMeasures / originalPages.length));
+    const pageIdx = Math.min(
+      originalPages.length - 1,
+      Math.max(0, Math.floor((currentMeasure - 1) / perPage))
+    );
+    const localM = Math.max(0, (currentMeasure - 1) % perPage);
+    const row = Math.floor(localM / 4);
+    const col = localM % 4;
+    const rows = Math.max(3, Math.ceil(perPage / 4));
+    return {
+      pageIdx,
+      measure: currentMeasure,
+      x0: 0.08 + col * 0.21,
+      y0: 0.1 + (row / rows) * 0.78,
+      x1: 0.08 + (col + 1) * 0.21,
+      y1: 0.1 + ((row + 0.85) / rows) * 0.78,
+    };
+  })();
+
+  useEffect(() => {
+    if (
+      isPlaying &&
+      displayMode === 'scan' &&
+      activeScanMeasureBox &&
+      activeScanMeasureBox.pageIdx !== scanPageIdx &&
+      activeScanMeasureBox.pageIdx < originalPages.length
+    ) {
+      setScanPageIdx(activeScanMeasureBox.pageIdx);
+      setHalfPageSplit(false);
+    }
+  }, [activeScanMeasureBox, displayMode, isPlaying, originalPages.length, scanPageIdx]);
+
+  const micMatchesPlayback =
+    !!micReading &&
+    activePlaybackNotes.some((p) => ((p.midi % 12) + 12) % 12 === ((micReading.midi % 12) + 12) % 12);
 
   return (
     <div
@@ -2797,6 +2889,15 @@ export const ScorePreview: React.FC<ScorePreviewProps> = ({
             </div>
 
             {/* Voices / Hands Toggle (Choir SATB, Vocal+Piano, Piano RH/LH one-hand practice) */}
+            <button
+              type="button"
+              className={`btn btn-secondary btn-xs ${micActive ? 'active-chip' : ''}`}
+              onClick={() => void toggleMicPitchTracker()}
+              title="Mikrofon Pitch-Tracking: prüft Stimmgenauigkeit live"
+            >
+              {micActive ? <Mic size={13} /> : <MicOff size={13} />}
+              <span className="hide-sm tiny">Pitch</span>
+            </button>
             {staffTracks.length >= 2 && (
               <button
                 type="button"
@@ -3845,6 +3946,26 @@ export const ScorePreview: React.FC<ScorePreviewProps> = ({
                 )}
               </div>
               <div className="row gap-1">
+                {musicXmlUrl && (
+                  <button
+                    type="button"
+                    className={`btn btn-xs ${isPlaying ? 'btn-primary' : 'btn-secondary'}`}
+                    onClick={() => void handlePlayPause()}
+                    disabled={audioLoading || loading || stepCount === 0}
+                    title="Noten direkt über dem Originalblatt abspielen (mit Takt-Markierung)"
+                  >
+                    {isPlaying ? <Pause size={13} /> : <Play size={13} />}
+                    <span className="hide-xs">{isPlaying ? 'Pause' : `T.${currentMeasure}`}</span>
+                  </button>
+                )}
+                <button
+                  type="button"
+                  className={`btn btn-secondary btn-xs ${micActive ? 'active-chip' : ''}`}
+                  onClick={() => void toggleMicPitchTracker()}
+                  title="Mikrofon Pitch-Tracking: Stimmgenauigkeit prüfen"
+                >
+                  {micActive ? <Mic size={13} /> : <MicOff size={13} />}
+                </button>
                 <button
                   type="button"
                   className={`btn btn-secondary btn-xs ${
@@ -3873,6 +3994,26 @@ export const ScorePreview: React.FC<ScorePreviewProps> = ({
           originalPages.length <= 1 &&
           !(onEditOriginalPage && currentOriginalPage) && (
             <div className="audio-bar" style={{ justifyContent: 'flex-end' }}>
+              {musicXmlUrl && (
+                <button
+                  type="button"
+                  className={`btn btn-xs ${isPlaying ? 'btn-primary' : 'btn-secondary'}`}
+                  onClick={() => void handlePlayPause()}
+                  disabled={audioLoading || loading || stepCount === 0}
+                  title="Noten direkt über dem Originalblatt abspielen (mit Takt-Markierung)"
+                >
+                  {isPlaying ? <Pause size={13} /> : <Play size={13} />}
+                  <span className="hide-xs">{isPlaying ? 'Pause' : `T.${currentMeasure}`}</span>
+                </button>
+              )}
+              <button
+                type="button"
+                className={`btn btn-secondary btn-xs ${micActive ? 'active-chip' : ''}`}
+                onClick={() => void toggleMicPitchTracker()}
+                title="Mikrofon Pitch-Tracking: Stimmgenauigkeit prüfen"
+              >
+                {micActive ? <Mic size={13} /> : <MicOff size={13} />}
+              </button>
               <button
                 type="button"
                 className={`btn btn-secondary btn-xs ${
@@ -3885,6 +4026,37 @@ export const ScorePreview: React.FC<ScorePreviewProps> = ({
               </button>
             </div>
           )}
+
+        {micActive && (
+          <div className="pitch-tracker-bar">
+            <div className="row gap-2">
+              <Mic size={13} className="text-sky" />
+              <strong style={{ minWidth: 36 }}>{micReading?.noteName ?? '—'}</strong>
+              <span className="tiny muted">
+                {micReading ? `${Math.round(micReading.freq)} Hz` : 'Ton anspielen / singen…'}
+              </span>
+              {micMatchesPlayback && <span className="badge badge-done">Treffer!</span>}
+            </div>
+            <div className="pitch-cent-meter" title="Stimmungs-Abweichung in Cent (-50 bis +50)">
+              <span className="pitch-cent-center" />
+              {micReading && (
+                <span
+                  className={`pitch-cent-needle ${
+                    Math.abs(micReading.cents) <= 12
+                      ? 'in-tune'
+                      : Math.abs(micReading.cents) <= 25
+                        ? 'near'
+                        : 'off'
+                  }`}
+                  style={{ left: `${50 + Math.max(-46, Math.min(46, micReading.cents))}%` }}
+                />
+              )}
+            </div>
+            <span className="tiny" style={{ minWidth: 46, textAlign: 'right' }}>
+              {micReading ? `${micReading.cents > 0 ? '+' : ''}${micReading.cents} ct` : '0 ct'}
+            </span>
+          </div>
+        )}
       </div>
 
       {/* Main Sheet / Original Canvas (internally scrollable, chrome stays locked!) */}
@@ -3948,6 +4120,20 @@ export const ScorePreview: React.FC<ScorePreviewProps> = ({
                   }
                 />
                 {displayMode === 'scan' &&
+                  (isPlaying || isPaused) &&
+                  activeScanMeasureBox &&
+                  activeScanMeasureBox.pageIdx === scanPageIdx && (
+                    <div
+                      className="scan-playback-cursor"
+                      style={{
+                        left: `${activeScanMeasureBox.x0 * 100}%`,
+                        top: `${activeScanMeasureBox.y0 * 100}%`,
+                        width: `${Math.max(4, (activeScanMeasureBox.x1 - activeScanMeasureBox.x0) * 100)}%`,
+                        height: `${Math.max(4, (activeScanMeasureBox.y1 - activeScanMeasureBox.y0) * 100)}%`,
+                      }}
+                    />
+                  )}
+                {displayMode === 'scan' &&
                   jumpLinks
                     .filter((lnk) => lnk.fromPage === scanPageIdx)
                     .map((lnk) => (
@@ -3995,21 +4181,36 @@ export const ScorePreview: React.FC<ScorePreviewProps> = ({
                         ))}
                       {stamps
                         .filter((sm) => isLayerVisible(sm.layer))
-                        .map((sm) => (
-                          <text
-                            key={sm.id}
-                            x={sm.x}
-                            y={sm.y}
-                            fill={sm.color}
-                            fontSize={sm.size ?? 26}
-                            fontWeight="700"
-                            fontFamily="sans-serif"
-                            dominantBaseline="middle"
-                            textAnchor="middle"
-                          >
-                            {sm.text}
-                          </text>
-                        ))}
+                        .map((sm) => {
+                          let sx = sm.x;
+                          let sy = sm.y;
+                          if (sm.measure) {
+                            const mBox = measureBoxes.find(
+                              (b) => b.measure === sm.measure && b.pageIdx === scanPageIdx
+                            );
+                            if (mBox) {
+                              sx = ((mBox.x0 + mBox.x1) / 2) * 1000;
+                              sy = Math.max(20, mBox.y0 * 1000 - 12);
+                            } else {
+                              return null;
+                            }
+                          }
+                          return (
+                            <text
+                              key={sm.id}
+                              x={sx}
+                              y={sy}
+                              fill={sm.color}
+                              fontSize={sm.size ?? 26}
+                              fontWeight="700"
+                              fontFamily="sans-serif"
+                              dominantBaseline="middle"
+                              textAnchor="middle"
+                            >
+                              {sm.text}
+                            </text>
+                          );
+                        })}
                     </svg>
                   )}
               </div>

@@ -2,9 +2,11 @@ import type {
   AnnotationLayer,
   AnnotationStamp,
   AnnotationStroke,
+  PageTransformMeta,
   ProjectInfo,
   ScoreBookmark,
   ScoreJumpLink,
+  ScoreMeasureBox,
   SetlistInfo,
 } from '../types';
 
@@ -15,6 +17,8 @@ const STAMPS_KEY = 'musiscan_stamps_v1';
 const LINKS_KEY = 'musiscan_links_v1';
 const BOOKMARKS_KEY = 'musiscan_bookmarks_v1';
 const LAYERS_KEY = 'musiscan_annotation_layers_v1';
+const MEASURE_BOXES_KEY = 'musiscan_measure_boxes_v1';
+const PAGE_TRANSFORMS_KEY = 'musiscan_page_transforms_v1';
 
 export const MAX_ANNOTATION_LAYERS = 6;
 
@@ -159,7 +163,14 @@ export const forscoreStore = {
       delete allAnn[projectId];
       writeJson(ANNOTATIONS_KEY, allAnn);
     }
-    for (const storeKey of [STAMPS_KEY, LINKS_KEY, BOOKMARKS_KEY, LAYERS_KEY]) {
+    for (const storeKey of [
+      STAMPS_KEY,
+      LINKS_KEY,
+      BOOKMARKS_KEY,
+      LAYERS_KEY,
+      MEASURE_BOXES_KEY,
+      PAGE_TRANSFORMS_KEY,
+    ]) {
       const m = readJson<Record<string, unknown[]>>(storeKey, {});
       if (projectId in m) {
         delete m[projectId];
@@ -262,5 +273,35 @@ export const forscoreStore = {
     const all = readJson<Record<string, AnnotationLayer[]>>(LAYERS_KEY, {});
     all[projectId] = layers;
     writeJson(LAYERS_KEY, all);
+  },
+
+  // ---- Recognized measure bounding boxes (for live playback cursor over original photo) ----
+  getMeasureBoxes(projectId: string): ScoreMeasureBox[] {
+    const all = readJson<Record<string, ScoreMeasureBox[]>>(MEASURE_BOXES_KEY, {});
+    return Array.isArray(all[projectId]) ? all[projectId] : [];
+  },
+
+  saveMeasureBoxes(projectId: string, boxes: ScoreMeasureBox[]): void {
+    const all = readJson<Record<string, ScoreMeasureBox[]>>(MEASURE_BOXES_KEY, {});
+    all[projectId] = boxes;
+    writeJson(MEASURE_BOXES_KEY, all);
+  },
+
+  // ---- Non-destructive per-page crop/transform metadata ----
+  getPageTransforms(projectId: string): Record<string, PageTransformMeta> {
+    const all = readJson<Record<string, Record<string, PageTransformMeta>>>(PAGE_TRANSFORMS_KEY, {});
+    return all[projectId] ?? {};
+  },
+
+  savePageTransform(projectId: string, pageId: string, meta: PageTransformMeta | null): void {
+    const all = readJson<Record<string, Record<string, PageTransformMeta>>>(PAGE_TRANSFORMS_KEY, {});
+    const cur = { ...(all[projectId] ?? {}) };
+    if (meta) {
+      cur[pageId] = meta;
+    } else {
+      delete cur[pageId];
+    }
+    all[projectId] = cur;
+    writeJson(PAGE_TRANSFORMS_KEY, all);
   },
 };

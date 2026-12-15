@@ -68,9 +68,11 @@ import { ProjectMetadataEditor } from './components/ProjectMetadataEditor';
 import { ScorePreview, type OriginalPageAsset } from './components/ScorePreview';
 import { ScanProgressOverlay, type LiveCvState } from './components/ScanProgressOverlay';
 import {
+  cropRectBlob,
   DEFAULT_ENHANCE,
   DEFAULT_QUAD_CORNERS,
   DEFAULT_RECT_CROP,
+  detectSheetBoundsRect,
   processPageImageBlob,
 } from './utils/imageEnhance';
 import { usePinchZoom } from './utils/usePinchZoom';
@@ -661,6 +663,7 @@ export const App: React.FC = () => {
       if (origBlob) {
         setEditingPage((prev) => (prev ? { ...prev, blob: origBlob } : null));
       }
+      forscoreStore.savePageTransform(editingPage.projectId, editingPage.page.id, null);
       setEditingPageHasBackup(false);
       setPageEditorState({
         cropMode: 'none',
@@ -689,6 +692,12 @@ export const App: React.FC = () => {
         nextBlob
       );
       syncProject(updated);
+      forscoreStore.savePageTransform(editingPage.projectId, editingPage.page.id, {
+        cropMode: pageEditorState.cropMode,
+        ...(pageEditorState.cropMode === 'rect' ? { rect: pageEditorState.rect } : {}),
+        ...(pageEditorState.cropMode === 'quad' ? { quad: pageEditorState.quad } : {}),
+        updatedAt: new Date().toISOString(),
+      });
       const updatedPage = updated.pages.find((p) => p.id === editingPage.page.id);
       setEditingPage(null);
       if (reRecognize && updatedPage) {
@@ -1200,6 +1209,41 @@ export const App: React.FC = () => {
       setBookmarks(merged);
     } catch (err) {
       setErrorBanner(err instanceof Error ? err.message : 'CSV-Import fehlgeschlagen.');
+    }
+  };
+
+  const handleAutoCropAllPages = async () => {
+    if (!activeProject || backendConnected || activeProject.pages.length === 0) return;
+    setErrorBanner(null);
+    setBusyMessage('Blattränder werden non-destruktiv zugeschnitten…');
+    try {
+      let latest = activeProject;
+      let changedCount = 0;
+      for (let i = 0; i < latest.pages.length; i++) {
+        const p = latest.pages[i];
+        const blob = await localStore.getPageImageBlob(latest.id, p.id);
+        if (!blob) continue;
+        const bmp = await createImageBitmap(blob);
+        const rect = detectSheetBoundsRect(bmp, 0);
+        bmp.close();
+        if (rect.x <= 0.005 && rect.y <= 0.005 && rect.w >= 0.99 && rect.h >= 0.99) continue;
+        const cropped = await cropRectBlob(blob, rect);
+        latest = await localStore.replacePageImage(latest.id, p.id, cropped);
+        forscoreStore.savePageTransform(latest.id, p.id, {
+          cropMode: 'rect',
+          rect,
+          autoCropped: true,
+          updatedAt: new Date().toISOString(),
+        });
+        changedCount++;
+      }
+      if (changedCount > 0) {
+        syncProject(latest);
+      }
+    } catch (err) {
+      setErrorBanner(err instanceof Error ? err.message : 'Auto-Crop fehlgeschlagen.');
+    } finally {
+      setBusyMessage(null);
     }
   };
 
@@ -2563,6 +2607,17 @@ export const App: React.FC = () => {
                         disabled={!!busyMessage || !activeEngineInfo?.available}
                       >
                         <RefreshCw size={14} /> Neu erkennen
+                      </button>
+                    )}
+                    {!backendConnected && activeProject.pages.length >= 1 && (
+                      <button
+                        type="button"
+                        className="btn btn-secondary btn-sm"
+                        onClick={() => void handleAutoCropAllPages()}
+                        disabled={!!busyMessage}
+                        title="Weiße/dunkle Ränder aller Seiten automatisch beschneiden (Original bleibt als Backup erhalten)"
+                      >
+                        <Crop size={14} /> Auto-Crop
                       </button>
                     )}
                     {!backendConnected && activeProject.pages.length >= 2 && (
