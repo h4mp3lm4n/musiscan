@@ -107,7 +107,8 @@ function blobToDataUrl(blob: Blob): Promise<string> {
   });
 }
 
-type AppTab = 'library' | 'scan' | 'detail' | 'practice';
+type StudioOverlay = null | 'library' | 'detail' | 'scan' | 'theme';
+type DetailSubTab = 'pages' | 'info' | 'export';
 
 interface BeforeInstallPromptEvent extends Event {
   prompt: () => Promise<void>;
@@ -128,7 +129,8 @@ function defaultScanTitle(firstFile?: File): string {
 }
 
 export const App: React.FC = () => {
-  const [activeTab, setActiveTab] = useState<AppTab>('library');
+  const [activeOverlay, setActiveOverlay] = useState<StudioOverlay>(null);
+  const [detailSubTab, setDetailSubTab] = useState<DetailSubTab>('pages');
   const [backendConnected, setBackendConnected] = useState(false);
   const [capabilities, setCapabilities] = useState<SystemCapabilities | null>(null);
   const [taxonomy, setTaxonomy] = useState<LibraryTaxonomy>({
@@ -178,11 +180,7 @@ export const App: React.FC = () => {
 
   // Modals & Overlays
   const [cameraMode, setCameraMode] = useState<'new' | 'append' | null>(null);
-  const [showProjectPicker, setShowProjectPicker] = useState(false);
-  const [drawerSearch, setDrawerSearch] = useState('');
-  const [drawerTab, setDrawerTab] = useState<'all' | 'fav' | 'bookmarks'>('all');
   const [uiPrefs, setUiPrefs] = useState<UiPreferences>(() => loadUiPreferences());
-  const [showThemeMenu, setShowThemeMenu] = useState(false);
   const [lightboxPageIdx, setLightboxPageIdx] = useState<number | null>(null);
   const [lightboxZoom, setLightboxZoom] = useState(1.0);
   const [showNewProjectForm, setShowNewProjectForm] = useState(false);
@@ -199,7 +197,6 @@ export const App: React.FC = () => {
   });
   const [savingPageEdit, setSavingPageEdit] = useState(false);
   const [editingPageHasBackup, setEditingPageHasBackup] = useState(false);
-  const [showServerSettings, setShowServerSettings] = useState(false);
   const [backendUrlInput, setBackendUrlInput] = useState(getBackendOrigin());
   const [busyMessage, setBusyMessage] = useState<string | null>(null);
   const [busyPercent, setBusyPercent] = useState<number | null>(null);
@@ -229,7 +226,7 @@ export const App: React.FC = () => {
   const exitHintTimerRef = useRef<number | null>(null);
   const browserExitingRef = useRef<boolean>(false);
   const backStateRef = useRef({
-    activeTab,
+    activeOverlay,
     practiceDirty,
     cameraMode,
     editingPage,
@@ -238,13 +235,11 @@ export const App: React.FC = () => {
     deleteConfirmProject,
     isDeletingProject,
     setlistModalProjectId,
-    showProjectPicker,
-    showServerSettings,
   });
 
   useEffect(() => {
     backStateRef.current = {
-      activeTab,
+      activeOverlay,
       practiceDirty,
       cameraMode,
       editingPage,
@@ -253,11 +248,9 @@ export const App: React.FC = () => {
       deleteConfirmProject,
       isDeletingProject,
       setlistModalProjectId,
-      showProjectPicker,
-      showServerSettings,
     };
   }, [
-    activeTab,
+    activeOverlay,
     practiceDirty,
     cameraMode,
     editingPage,
@@ -266,8 +259,6 @@ export const App: React.FC = () => {
     deleteConfirmProject,
     isDeletingProject,
     setlistModalProjectId,
-    showProjectPicker,
-    showServerSettings,
   ]);
 
   const clearExitHint = useCallback(() => {
@@ -280,10 +271,10 @@ export const App: React.FC = () => {
   }, []);
 
   useEffect(() => {
-    if (activeTab !== 'library') {
+    if (activeOverlay !== null) {
       clearExitHint();
     }
-  }, [activeTab, clearExitHint]);
+  }, [activeOverlay, clearExitHint]);
 
   useEffect(() => {
     return () => {
@@ -326,13 +317,8 @@ export const App: React.FC = () => {
         clearExitHint();
         return 'handled';
       }
-      if (s.showProjectPicker) {
-        setShowProjectPicker(false);
-        clearExitHint();
-        return 'handled';
-      }
-      if (s.showServerSettings) {
-        setShowServerSettings(false);
+      if (s.activeOverlay !== null) {
+        setActiveOverlay(null);
         clearExitHint();
         return 'handled';
       }
@@ -342,15 +328,12 @@ export const App: React.FC = () => {
         return 'handled';
       }
 
-      if (s.activeTab !== 'library') {
-        if (s.activeTab === 'practice' && s.practiceDirty) {
-          if (!window.confirm('Es gibt ungespeicherte Änderungen an den Noten. Verwerfen?')) {
-            clearExitHint();
-            return 'handled';
-          }
-          setPracticeDirty(false);
+      if (s.practiceDirty) {
+        if (!window.confirm('Es gibt ungespeicherte Änderungen an den Noten. Verwerfen?')) {
+          clearExitHint();
+          return 'handled';
         }
-        setActiveTab('library');
+        setPracticeDirty(false);
         clearExitHint();
         return 'handled';
       }
@@ -592,7 +575,7 @@ export const App: React.FC = () => {
   const handleSaveBackendUrl = (e: React.FormEvent) => {
     e.preventDefault();
     setBackendOrigin(backendUrlInput);
-    setShowServerSettings(false);
+    setActiveOverlay(null);
     void loadInitial();
   };
 
@@ -629,7 +612,7 @@ export const App: React.FC = () => {
     const target = projects.find((p) => p.id === firstId);
     if (!target) return;
     setActiveSetlistId(sl.id);
-    openProjectIn(target, 'practice');
+    openProjectOverlay(target, null);
   };
 
   const handleSaveCorrectedMusicXml = async (xmlText: string) => {
@@ -848,7 +831,8 @@ export const App: React.FC = () => {
       syncProject(created);
       setNewProjectName('');
       setSelectedPageId(null);
-      setActiveTab('detail');
+      setDetailSubTab('pages');
+      setActiveOverlay('detail');
       void refreshTaxonomy(backendConnected);
     } catch (err) {
       setErrorBanner(err instanceof Error ? err.message : 'Projekt konnte nicht erstellt werden.');
@@ -873,8 +857,10 @@ export const App: React.FC = () => {
       if (activeProject?.id === projectId) {
         setActiveProject(remaining[0] ?? null);
         setSelectedPageId(remaining[0]?.pages[0]?.id ?? null);
-        if (activeTab === 'detail' || activeTab === 'practice') {
-          setActiveTab('library');
+        if (remaining.length === 0) {
+          setActiveOverlay(null);
+        } else if (activeOverlay === 'detail') {
+          setActiveOverlay('library');
         }
       }
       setDeleteConfirmProject(null);
@@ -974,7 +960,7 @@ export const App: React.FC = () => {
       previewUrl: file.type.startsWith('image/') ? URL.createObjectURL(file) : null,
     }));
     setStagedPages((prev) => [...prev, ...items]);
-    setActiveTab('scan');
+    setActiveOverlay('scan');
   };
 
   const removeStagedPage = (id: string) => {
@@ -1028,9 +1014,11 @@ export const App: React.FC = () => {
 
       if (runOmrNow && activeEngineInfo?.available && withPages.pages.length > 0) {
         const recognized = await runRecognitionForProject(withPages, false);
-        setActiveTab(recognized.has_merged_musicxml ? 'practice' : 'detail');
+        setDetailSubTab('pages');
+        setActiveOverlay(recognized.has_merged_musicxml ? null : 'detail');
       } else {
-        setActiveTab('detail');
+        setDetailSubTab('pages');
+        setActiveOverlay('detail');
       }
     } catch (err) {
       setErrorBanner(err instanceof Error ? err.message : 'Scan konnte nicht gestartet werden.');
@@ -1289,21 +1277,6 @@ export const App: React.FC = () => {
     }
   };
 
-  const safeSwitchTab = (nextTab: AppTab) => {
-    if (
-      activeTab === 'practice' &&
-      practiceDirty &&
-      nextTab !== 'practice' &&
-      !window.confirm('Es gibt ungespeicherte Änderungen an den Noten. Verwerfen?')
-    ) {
-      return;
-    }
-    if (nextTab !== 'practice' && practiceDirty) {
-      setPracticeDirty(false);
-    }
-    setActiveTab(nextTab);
-  };
-
   const handleImportScoreFile = async (e: React.ChangeEvent<HTMLInputElement>) => {
     const file = e.target.files?.[0];
     e.target.value = '';
@@ -1389,7 +1362,10 @@ export const App: React.FC = () => {
         }
         syncProject(updated);
         setPracticeStartPageIdx(0);
-        setActiveTab(updated.has_merged_musicxml || updated.pages.length > 0 ? 'practice' : 'detail');
+        setDetailSubTab('pages');
+        setActiveOverlay(
+          updated.has_merged_musicxml || updated.pages.length > 0 ? null : 'detail'
+        );
         void refreshTaxonomy(backendConnected);
       } catch (err) {
         setErrorBanner(err instanceof Error ? err.message : 'Archiv-Import fehlgeschlagen.');
@@ -1411,7 +1387,7 @@ export const App: React.FC = () => {
         : await localStore.importScore(target.id, file);
       syncProject(updated);
       setPracticeStartPageIdx(0);
-      setActiveTab('practice');
+      setActiveOverlay(null);
       void refreshTaxonomy(backendConnected);
     } catch (err) {
       setErrorBanner(err instanceof Error ? err.message : 'Import fehlgeschlagen.');
@@ -1484,7 +1460,7 @@ export const App: React.FC = () => {
     try {
       const updated = await runRecognitionForProject(activeProject, force);
       if (updated.has_merged_musicxml) {
-        setActiveTab('practice');
+        setActiveOverlay(null);
       }
     } catch (err) {
       setErrorBanner(err instanceof Error ? err.message : 'Erkennung fehlgeschlagen.');
@@ -1603,9 +1579,8 @@ export const App: React.FC = () => {
 
   const activeEngineInfo = capabilities?.engines.find((e) => e.id === selectedEngine);
 
-  const openProjectIn = (proj: ProjectInfo, tab: AppTab, startPageIdx = 0) => {
+  const openProjectOverlay = (proj: ProjectInfo, overlay: StudioOverlay, startPageIdx = 0) => {
     if (
-      activeTab === 'practice' &&
       practiceDirty &&
       proj.id !== activeProject?.id &&
       !window.confirm('Es gibt ungespeicherte Änderungen an den Noten. Verwerfen?')
@@ -1622,7 +1597,10 @@ export const App: React.FC = () => {
     if (capabilities?.engines.some((e) => e.id === 'handwriting' && e.available)) {
       setSelectedEngine(isHandwritten ? 'handwriting' : 'hybrid');
     }
-    setActiveTab(tab);
+    if (overlay === 'detail') {
+      setDetailSubTab('pages');
+    }
+    setActiveOverlay(overlay);
   };
 
   const originalPages: OriginalPageAsset[] = useMemo(() => {
@@ -1642,194 +1620,9 @@ export const App: React.FC = () => {
   };
 
   return (
-    <div className="app-shell">
-      {/* Compact Fixed Top Bar */}
-      <header className="topbar">
-        <div className="brand" onClick={() => setActiveTab('library')} style={{ cursor: 'pointer' }}>
-          <img src="./icon.png" alt="MusiScan Logo" className="brand-logo-img" />
-          <div>
-            <h1>MusiScan</h1>
-            <span className="subtitle hide-xs">Noten-OCR &amp; Übe-Studio</span>
-          </div>
-        </div>
-
-        {/* Desktop 3-Tab Navigation */}
-        <nav className="desktop-nav" aria-label="Hauptnavigation">
-          <button
-            className={`nav-pill ${activeTab === 'library' || activeTab === 'detail' ? 'active' : ''}`}
-            onClick={() => safeSwitchTab('library')}
-          >
-            <Library size={15} /> Bibliothek
-          </button>
-          <button
-            className={`nav-pill ${activeTab === 'scan' ? 'active' : ''}`}
-            onClick={() => safeSwitchTab('scan')}
-          >
-            <ScanLine size={15} /> Neuer Scan
-          </button>
-          <button
-            className={`nav-pill ${activeTab === 'practice' ? 'active' : ''}`}
-            onClick={() => safeSwitchTab('practice')}
-          >
-            <Headphones size={15} /> Üben
-          </button>
-        </nav>
-
-        <div className="row gap-1">
-          <button
-            className="btn btn-primary btn-xs"
-            onClick={() => setCameraMode('new')}
-            disabled={!!busyMessage}
-            title="Neues Stück direkt mit der Kamera scannen"
-          >
-            <Camera size={15} /> <span className="hide-sm">Neuer Scan</span>
-          </button>
-
-          <button
-            type="button"
-            className={`btn-icon ${showThemeMenu ? 'text-sky' : ''}`}
-            onClick={() => {
-              setShowThemeMenu((v) => !v);
-              setShowServerSettings(false);
-            }}
-            title="Design, Farben & Nacht-Invertierung anpassen"
-          >
-            <Palette size={17} />
-          </button>
-
-          <button
-            className="btn-icon"
-            onClick={() => {
-              setShowServerSettings((v) => !v);
-              setShowThemeMenu(false);
-            }}
-            title={
-              backendConnected
-                ? 'Backend aktiv'
-                : isTauriNative()
-                  ? 'Nativ (Rust + ONNX) aktiv'
-                  : 'Browser-Modus aktiv (Einstellungen)'
-            }
-          >
-            {backendConnected || isTauriNative() ? (
-              <Cpu size={17} className="text-green" />
-            ) : (
-              <Settings size={17} />
-            )}
-          </button>
-
-          {installPrompt && (
-            <button
-              className="btn btn-secondary btn-xs hide-xs"
-              onClick={handleInstallPwa}
-              title="Als App installieren"
-            >
-              <Smartphone size={14} /> Installieren
-            </button>
-          )}
-        </div>
-      </header>
-
-      {/* UI Customization Overlay Popover (Theme, Accent, Sheet Invert) */}
-      {showThemeMenu && (
-        <div className="theme-popover studio-overlay-sheet">
-          <div className="row between gap-2">
-            <strong className="small row gap-1">
-              <Palette size={14} className="text-sky" /> Studio-Design
-            </strong>
-            <button type="button" className="btn-icon" onClick={() => setShowThemeMenu(false)}>
-              <X size={15} />
-            </button>
-          </div>
-          <div className="row gap-1 wrap">
-            {(
-              [
-                { id: 'obsidian', label: 'Obsidian' },
-                { id: 'concert', label: 'Konzertsaal' },
-                { id: 'daylight', label: 'Daylight' },
-              ] as Array<{ id: UiThemeMode; label: string }>
-            ).map((t) => (
-              <button
-                key={t.id}
-                type="button"
-                className={`btn btn-secondary btn-xs ${uiPrefs.theme === t.id ? 'active-chip' : ''}`}
-                onClick={() => setUiPrefs((p) => ({ ...p, theme: t.id }))}
-              >
-                {t.label}
-              </button>
-            ))}
-          </div>
-          <div className="row gap-2 wrap">
-            <span className="tiny muted">Akzent:</span>
-            {(
-              [
-                { id: 'emerald', hex: '#34d399', label: 'Smaragd' },
-                { id: 'gold', hex: '#d4a259', label: 'Messing' },
-                { id: 'sky', hex: '#38bdf8', label: 'Blau' },
-                { id: 'violet', hex: '#a78bfa', label: 'Violett' },
-                { id: 'coral', hex: '#fb7185', label: 'Koralle' },
-              ] as Array<{ id: UiAccentId; hex: string; label: string }>
-            ).map((ac) => (
-              <button
-                key={ac.id}
-                type="button"
-                title={ac.label}
-                onClick={() => setUiPrefs((p) => ({ ...p, accent: ac.id }))}
-                style={{
-                  width: 20,
-                  height: 20,
-                  borderRadius: '50%',
-                  backgroundColor: ac.hex,
-                  border: uiPrefs.accent === ac.id ? '2.5px solid #fff' : '1px solid rgba(148,163,184,0.45)',
-                  cursor: 'pointer',
-                }}
-                aria-label={ac.label}
-              />
-            ))}
-          </div>
-          <button
-            type="button"
-            className={`btn btn-secondary btn-xs ${uiPrefs.invertSheet ? 'active-chip' : ''}`}
-            onClick={() => setUiPrefs((p) => ({ ...p, invertSheet: !p.invertSheet }))}
-            style={{ justifyContent: 'center' }}
-          >
-            {uiPrefs.invertSheet ? <Sun size={13} /> : <Moon size={13} />}
-            Notenblatt invertieren (OLED Nachtmodus)
-          </button>
-        </div>
-      )}
-
-      {/* Optional Server / Mode Settings Drawer */}
-      {showServerSettings && (
-        <div className="banner-busy" style={{ justifyContent: 'space-between', flexWrap: 'wrap' }}>
-          <div className="row gap-2 small">
-            <Globe size={15} className="text-sky" />
-            <span>
-              {backendConnected
-                ? 'Verbunden mit lokalem Backend.'
-                : isTauriNative()
-                  ? 'Native Erkennungs-Engine aktiv.'
-                  : 'Browser-Modus aktiv. Optional eigenes Backend verbinden:'}
-            </span>
-          </div>
-          <form onSubmit={handleSaveBackendUrl} className="row gap-2">
-            <input
-              type="url"
-              placeholder="Leer = Lokal/Nativ, oder http://localhost:8000"
-              value={backendUrlInput}
-              onChange={(e) => setBackendUrlInput(e.target.value)}
-              className="url-input"
-              style={{ padding: '0.28rem 0.55rem', fontSize: '0.8rem' }}
-            />
-            <button type="submit" className="btn btn-primary btn-xs">
-              Speichern
-            </button>
-          </form>
-        </div>
-      )}
-
+    <div className="app-shell sheet-first-shell">
       {errorBanner && (
-        <div className="banner-error">
+        <div className="banner-error studio-toast-top">
           <AlertCircle size={16} />
           <span style={{ flex: 1 }}>{errorBanner}</span>
           <button className="btn-link" onClick={() => setErrorBanner(null)}>
@@ -1880,65 +1673,237 @@ export const App: React.FC = () => {
         onChange={handleAppendFileChange}
       />
 
-      {/* ==================== VIEW 1: BIBLIOTHEK ==================== */}
-      {activeTab === 'library' && (
-        <main className="view-scroll">
-          <div className="view-container">
-            <section className="card library-header-card">
-              <div className="row between wrap gap-2">
-                <div className="row gap-2">
-                  <h2>Bibliothek</h2>
-                  <span className="badge badge-pending">{projects.length}</span>
-                </div>
-                <div className="row gap-1 wrap">
-                  <button
-                    className="btn btn-primary btn-xs"
-                    onClick={() => setActiveTab('scan')}
-                  >
-                    <ScanLine size={14} /> Neuer Scan
-                  </button>
-                  <button
-                    className="btn btn-secondary btn-xs"
-                    onClick={() => importInputRef.current?.click()}
-                  >
-                    <Upload size={14} /> Import
-                  </button>
-                  <button
-                    type="button"
-                    className={`btn btn-secondary btn-xs ${showNewProjectForm ? 'active-chip' : ''}`}
-                    onClick={() => setShowNewProjectForm((v) => !v)}
-                    title="Leeres Projekt anlegen"
-                  >
-                    <FolderPlus size={14} /> <span className="hide-xs">Leer</span>
-                  </button>
-                  {!backendConnected && (
-                    <button
-                      className="btn btn-secondary btn-xs"
-                      onClick={async () => {
-                        setBusyMessage('Demo-Vorlagen werden wiederhergestellt…');
-                        try {
-                          const list = await localStore.resetDemos();
-                          setProjects(list);
-                          setActiveProject(list[0] ?? null);
-                          void refreshTaxonomy(false);
-                        } finally {
-                          setBusyMessage(null);
-                        }
-                      }}
-                      title="Alle Demo-Vorlagen zurücksetzen"
-                    >
-                      <RefreshCw size={13} />
-                    </button>
-                  )}
+      {/* ==================== PRIMARY SHEET-FIRST STAGE ==================== */}
+      <main className="practice-shell">
+        {activeProject && (activeUrls.mergedXml || originalPages.length > 0) ? (
+          <ScorePreview
+            projectId={activeProject.id}
+            title={
+              activeProject.artist
+                ? `${activeProject.name} – ${activeProject.artist}`
+                : activeProject.name
+            }
+            musicXmlUrl={activeUrls.mergedXml}
+            midiUrl={activeUrls.mergedMidi}
+            originalPages={originalPages}
+            initialScanPageIdx={practiceStartPageIdx}
+            cacheKey={`${activeProject.updated_at}-practice`}
+            canSwitchProject={projects.length > 0}
+            onOpenLibrary={() => setActiveOverlay('library')}
+            onOpenScanMenu={() => setActiveOverlay('scan')}
+            onOpenThemeMenu={() => setActiveOverlay('theme')}
+            onOpenDetails={() => {
+              setDetailSubTab('pages');
+              setActiveOverlay('detail');
+            }}
+            onDirtyChange={setPracticeDirty}
+            invertSheet={uiPrefs.invertSheet}
+            onToggleInvertSheet={() => setUiPrefs((p) => ({ ...p, invertSheet: !p.invertSheet }))}
+            onSaveMusicXml={!backendConnected ? handleSaveCorrectedMusicXml : undefined}
+            onEditOriginalPage={
+              !backendConnected
+                ? (pageId) => {
+                    const p = activeProject.pages.find((x) => x.id === pageId);
+                    if (p) void openPageImageEditor(p);
+                  }
+                : undefined
+            }
+            setlistNav={
+              activeSetlist && activeSetlistIndex >= 0
+                ? {
+                    name: activeSetlist.name,
+                    index: activeSetlistIndex,
+                    total: activeSetlistProjects.length,
+                    onPrev: () => {
+                      const prev = activeSetlistProjects[activeSetlistIndex - 1];
+                      if (prev) openProjectOverlay(prev, null);
+                    },
+                    onNext: () => {
+                      const next = activeSetlistProjects[activeSetlistIndex + 1];
+                      if (next) openProjectOverlay(next, null);
+                    },
+                    onExit: () => setActiveSetlistId(null),
+                  }
+                : null
+            }
+          />
+        ) : (
+          <div className="welcome-studio-wrap">
+            <section className="card welcome-studio-card">
+              <div className="row gap-2" style={{ justifyContent: 'center' }}>
+                <img src="./icon.png" alt="MusiScan Logo" className="brand-logo-img" />
+                <div style={{ textAlign: 'left' }}>
+                  <h2 style={{ margin: 0 }}>MusiScan Studio</h2>
+                  <span className="tiny muted">Noten-OCR &amp; digitales Übe-Studio</span>
                 </div>
               </div>
+              {activeProject ? (
+                <p className="muted small">
+                  Projekt <strong>{activeProject.name}</strong> hat noch keine Seiten oder Noten.
+                </p>
+              ) : (
+                <p className="muted small">
+                  Öffne ein Stück aus deiner Bibliothek, scanne ein Notenblatt oder importiere MusicXML.
+                </p>
+              )}
+              <div className="row gap-2 wrap" style={{ justifyContent: 'center' }}>
+                <button
+                  type="button"
+                  className="btn btn-primary btn-sm"
+                  onClick={() => setCameraMode('new')}
+                  disabled={!!busyMessage}
+                >
+                  <Camera size={15} /> Kamera-Scan
+                </button>
+                <button
+                  type="button"
+                  className="btn btn-secondary btn-sm"
+                  onClick={() => setActiveOverlay('scan')}
+                >
+                  <ScanLine size={15} /> Datei / PDF
+                </button>
+                <button
+                  type="button"
+                  className="btn btn-secondary btn-sm"
+                  onClick={() => setActiveOverlay('library')}
+                >
+                  <Library size={15} /> Bibliothek ({projects.length})
+                </button>
+                {activeProject && (
+                  <button
+                    type="button"
+                    className="btn btn-secondary btn-sm"
+                    onClick={() => {
+                      setDetailSubTab('pages');
+                      setActiveOverlay('detail');
+                    }}
+                  >
+                    <Edit3 size={15} /> Seiten hinzufügen
+                  </button>
+                )}
+              </div>
+            </section>
 
+            <div className="studio-floating-dock" role="toolbar" aria-label="Studio Navigation">
+              <button
+                type="button"
+                className="dock-btn"
+                onClick={() => setActiveOverlay('library')}
+                title="Bibliothek & Setlists"
+              >
+                <Library size={17} />
+              </button>
+              <button
+                type="button"
+                className="dock-btn dock-play"
+                onClick={() => setActiveOverlay('scan')}
+                title="Neuer Scan / Import"
+              >
+                <Camera size={17} />
+              </button>
+              {activeProject && (
+                <button
+                  type="button"
+                  className="dock-btn"
+                  onClick={() => {
+                    setDetailSubTab('pages');
+                    setActiveOverlay('detail');
+                  }}
+                  title="Projekt-Details"
+                >
+                  <Edit3 size={17} />
+                </button>
+              )}
+              <button
+                type="button"
+                className="dock-btn"
+                onClick={() => setActiveOverlay('theme')}
+                title="Design & System"
+              >
+                <Palette size={17} />
+              </button>
+            </div>
+          </div>
+        )}
+      </main>
+
+      {/* ==================== STUDIO GLASS OVERLAYS ==================== */}
+
+      {/* 1. BIBLIOTHEK OVERLAY */}
+      {activeOverlay === 'library' && (
+        <div className="studio-sheet-backdrop" onClick={() => setActiveOverlay(null)}>
+          <section
+            className="studio-sheet-modal"
+            onClick={(e) => e.stopPropagation()}
+            aria-label="Bibliothek"
+          >
+            <div className="studio-sheet-header">
+              <div className="row gap-2">
+                <Library size={18} className="text-sky" />
+                <h2>Bibliothek</h2>
+                <span className="badge badge-pending">{projects.length}</span>
+              </div>
+              <div className="row gap-1 wrap">
+                <button
+                  type="button"
+                  className="btn btn-primary btn-xs"
+                  onClick={() => setActiveOverlay('scan')}
+                >
+                  <ScanLine size={14} /> Neuer Scan
+                </button>
+                <button
+                  type="button"
+                  className="btn btn-secondary btn-xs"
+                  onClick={() => importInputRef.current?.click()}
+                >
+                  <Upload size={14} /> Import
+                </button>
+                <button
+                  type="button"
+                  className={`btn btn-secondary btn-xs ${showNewProjectForm ? 'active-chip' : ''}`}
+                  onClick={() => setShowNewProjectForm((v) => !v)}
+                  title="Leeres Projekt anlegen"
+                >
+                  <FolderPlus size={14} /> <span className="hide-xs">Leer</span>
+                </button>
+                {!backendConnected && (
+                  <button
+                    type="button"
+                    className="btn btn-secondary btn-xs"
+                    onClick={async () => {
+                      setBusyMessage('Demo-Vorlagen werden wiederhergestellt…');
+                      try {
+                        const list = await localStore.resetDemos();
+                        setProjects(list);
+                        setActiveProject(list[0] ?? null);
+                        void refreshTaxonomy(false);
+                      } finally {
+                        setBusyMessage(null);
+                      }
+                    }}
+                    title="Alle Demo-Vorlagen zurücksetzen"
+                  >
+                    <RefreshCw size={13} />
+                  </button>
+                )}
+                <button
+                  type="button"
+                  className="btn-icon"
+                  onClick={() => setActiveOverlay(null)}
+                  title="Bibliothek schließen"
+                >
+                  <X size={18} />
+                </button>
+              </div>
+            </div>
+
+            <div className="studio-sheet-body">
               <div className="library-toolbar-compact">
                 <div className="search-box library-search-box">
                   <Search size={15} className="muted" />
                   <input
                     type="text"
-                    placeholder="Stück, Komponist oder Tag suchen…"
+                    placeholder="Stück, Komponist, Tonart oder Tag suchen…"
                     value={searchQuery}
                     onChange={(e) => setSearchQuery(e.target.value)}
                   />
@@ -2002,52 +1967,68 @@ export const App: React.FC = () => {
                   </button>
                 </form>
               )}
-            </section>
 
-            {groupBy === 'setlist' ? (
-              <section className="card">
-                <div className="row between wrap gap-2">
-                  <div>
-                    <h3>Setlists &amp; Konzertprogramme</h3>
-                    <p className="muted tiny">
-                      Wie in forScore: Stücke zu Programmen bündeln und nahtlos nacheinander üben.
-                    </p>
-                  </div>
-                  <div className="row gap-2 wrap">
-                    <form onSubmit={handleCreateSetlist} className="new-project-form">
-                      <input
-                        type="text"
-                        placeholder="Neue Setlist (z. B. Konzert)…"
-                        value={newSetlistName}
-                        onChange={(e) => setNewSetlistName(e.target.value)}
-                      />
-                      <button type="submit" className="btn btn-primary btn-sm">
-                        <Plus size={14} /> Anlegen
-                      </button>
-                    </form>
-                    <input
-                      ref={bundleImportInputRef}
-                      type="file"
-                      accept=".json,.musiscan.json"
-                      style={{ display: 'none' }}
-                      onChange={(e) => {
-                        const f = e.target.files?.[0];
-                        e.target.value = '';
-                        if (f) void handleImportSetlistBundle(f);
-                      }}
-                    />
+              {activeProject && bookmarks.length > 0 && (
+                <div className="row gap-1 wrap" style={{ marginTop: '0.2rem' }}>
+                  <span className="tiny muted row gap-1">
+                    <Bookmark size={12} className="text-sky" /> Aktuelles Heft:
+                  </span>
+                  {bookmarks.map((bm) => (
                     <button
+                      key={bm.id}
                       type="button"
-                      className="btn btn-secondary btn-sm"
-                      onClick={() => bundleImportInputRef.current?.click()}
-                      title="Geteilte Konzertmappe (.musiscan.json) importieren"
+                      className="ab-btn"
+                      onClick={() => openProjectOverlay(activeProject, null, bm.startPage - 1)}
                     >
-                      <Upload size={14} /> Mappe importieren
+                      {bm.title} (S.{bm.startPage})
                     </button>
-                  </div>
+                  ))}
                 </div>
+              )}
 
+              {groupBy === 'setlist' ? (
                 <div className="setlist-stack">
+                  <div className="row between wrap gap-2">
+                    <div>
+                      <h3>Setlists &amp; Konzertprogramme</h3>
+                      <p className="muted tiny">
+                        Stücke zu Programmen bündeln und nahtlos nacheinander üben.
+                      </p>
+                    </div>
+                    <div className="row gap-2 wrap">
+                      <form onSubmit={handleCreateSetlist} className="new-project-form">
+                        <input
+                          type="text"
+                          placeholder="Neue Setlist (z. B. Konzert)…"
+                          value={newSetlistName}
+                          onChange={(e) => setNewSetlistName(e.target.value)}
+                        />
+                        <button type="submit" className="btn btn-primary btn-sm">
+                          <Plus size={14} /> Anlegen
+                        </button>
+                      </form>
+                      <input
+                        ref={bundleImportInputRef}
+                        type="file"
+                        accept=".json,.musiscan.json"
+                        style={{ display: 'none' }}
+                        onChange={(e) => {
+                          const f = e.target.files?.[0];
+                          e.target.value = '';
+                          if (f) void handleImportSetlistBundle(f);
+                        }}
+                      />
+                      <button
+                        type="button"
+                        className="btn btn-secondary btn-sm"
+                        onClick={() => bundleImportInputRef.current?.click()}
+                        title="Geteilte Konzertmappe (.musiscan.json) importieren"
+                      >
+                        <Upload size={14} /> Mappe importieren
+                      </button>
+                    </div>
+                  </div>
+
                   {setlists.map((sl) => {
                     const slProjs = sl.project_ids
                       .map((id) => projects.find((p) => p.id === id))
@@ -2073,7 +2054,7 @@ export const App: React.FC = () => {
                               className="btn btn-secondary btn-xs"
                               disabled={slProjs.length === 0}
                               onClick={() => handleExportSetlistCsv(sl, slProjs)}
-                              title="Programm-Ablauf als CSV-Tabelle für Probe/Konzert exportieren"
+                              title="Programm-Ablauf als CSV-Tabelle exportieren"
                             >
                               CSV
                             </button>
@@ -2096,8 +2077,7 @@ export const App: React.FC = () => {
 
                         {slProjs.length === 0 ? (
                           <p className="muted tiny">
-                            Noch leer – wähle unten Stücke aus oder nutze das Setlist-Symbol in der
-                            Bibliothek.
+                            Noch leer – nutze das Setlist-Symbol bei einem Stück oder wähle unten.
                           </p>
                         ) : (
                           <div className="forscore-list">
@@ -2150,7 +2130,6 @@ export const App: React.FC = () => {
                           </div>
                         )}
 
-                        {/* Quick-add pieces dropdown */}
                         <div className="row gap-1 wrap">
                           <select
                             className="audio-select"
@@ -2178,153 +2157,92 @@ export const App: React.FC = () => {
                     );
                   })}
                 </div>
-              </section>
-            ) : projects.length === 0 ? (
-              <section className="card empty-state">
-                <FileMusic size={38} className="muted" />
-                <h3>Noch keine Noten gespeichert</h3>
-                <p className="muted small">
-                  Starte einen neuen Scan (Kamera, Bild oder PDF) oder importiere MusicXML.
-                </p>
-                <div className="row gap-2 wrap" style={{ justifyContent: 'center' }}>
-                  <button className="btn btn-primary" onClick={() => setActiveTab('scan')}>
-                    <ScanLine size={16} /> Neuen Scan starten
-                  </button>
-                  <button
-                    className="btn btn-secondary"
-                    onClick={() => importInputRef.current?.click()}
-                  >
-                    <Upload size={16} /> MusicXML importieren
-                  </button>
+              ) : projects.length === 0 ? (
+                <div className="empty-state">
+                  <FileMusic size={38} className="muted" />
+                  <h3>Noch keine Noten gespeichert</h3>
+                  <p className="muted small">
+                    Starte einen neuen Scan (Kamera, Bild oder PDF) oder importiere MusicXML.
+                  </p>
+                  <div className="row gap-2 wrap" style={{ justifyContent: 'center' }}>
+                    <button
+                      type="button"
+                      className="btn btn-primary"
+                      onClick={() => setActiveOverlay('scan')}
+                    >
+                      <ScanLine size={16} /> Neuen Scan starten
+                    </button>
+                    <button
+                      type="button"
+                      className="btn btn-secondary"
+                      onClick={() => importInputRef.current?.click()}
+                    >
+                      <Upload size={16} /> MusicXML importieren
+                    </button>
+                  </div>
                 </div>
-              </section>
-            ) : (
-              groupedProjects.map((group) => (
-                <section key={group.label} className="library-section">
-                  {groupBy !== 'none' && <h3 className="group-heading-lg">{group.label}</h3>}
-                  {group.items.length === 0 ? (
-                    <p className="muted small" style={{ padding: '0.5rem' }}>
-                      Keine Stücke in dieser Ansicht gefunden.
-                    </p>
-                  ) : libraryLayout === 'list' ? (
-                    <div className="forscore-list-card">
-                      {group.items.map((proj) => {
-                        const isSelected = activeProject?.id === proj.id;
-                        return (
-                          <div
-                            key={`${group.label}-${proj.id}`}
-                            className={`forscore-row ${isSelected ? 'selected' : ''}`}
-                          >
-                            <button
-                              type="button"
-                              className={`star-btn ${proj.favorite ? 'filled' : ''}`}
-                              onClick={() => toggleFavorite(proj)}
-                              title={proj.favorite ? 'Aus Favoriten entfernen' : 'Als Favorit markieren'}
-                            >
-                              <Star size={16} fill={proj.favorite ? 'currentColor' : 'none'} />
-                            </button>
-
+              ) : (
+                groupedProjects.map((group) => (
+                  <section key={group.label} className="library-section">
+                    {groupBy !== 'none' && <h3 className="group-heading-lg">{group.label}</h3>}
+                    {group.items.length === 0 ? (
+                      <p className="muted small" style={{ padding: '0.5rem' }}>
+                        Keine Stücke in dieser Ansicht gefunden.
+                      </p>
+                    ) : libraryLayout === 'list' ? (
+                      <div className="forscore-list-card">
+                        {group.items.map((proj) => {
+                          const isSelected = activeProject?.id === proj.id;
+                          return (
                             <div
-                              className="forscore-row-main"
-                              onClick={() => {
-                                setActiveSetlistId(null);
-                                openProjectIn(proj, 'practice');
-                              }}
+                              key={`${group.label}-${proj.id}`}
+                              className={`forscore-row ${isSelected ? 'selected' : ''}`}
                             >
-                              <div className="row gap-1" style={{ minWidth: 0 }}>
-                                <strong className="truncate">{proj.name}</strong>
-                                {proj.voice_label && (
-                                  <span className="mini-voice">{proj.voice_label}</span>
-                                )}
-                                {proj.musical_key && (
-                                  <span className="mini-key">{proj.musical_key}</span>
-                                )}
-                              </div>
-                              <div className="row gap-1 wrap tiny muted">
-                                <span className="truncate">
-                                  {proj.artist || 'Unbekannt'}
-                                  {proj.genre ? ` · ${proj.genre}` : ''}
-                                </span>
-                                {proj.has_merged_musicxml ? (
-                                  <span className="text-green">· {proj.total_measures} T.</span>
-                                ) : (
-                                  <span className="text-amber">· Vorlage</span>
-                                )}
-                                {proj.difficulty && proj.difficulty > 0 ? (
-                                  <span className="text-amber">
-                                    · {'★'.repeat(proj.difficulty)}
-                                  </span>
-                                ) : null}
-                              </div>
-                            </div>
+                              <button
+                                type="button"
+                                className={`star-btn ${proj.favorite ? 'filled' : ''}`}
+                                onClick={() => toggleFavorite(proj)}
+                                title={
+                                  proj.favorite ? 'Aus Favoriten entfernen' : 'Als Favorit markieren'
+                                }
+                              >
+                                <Star size={16} fill={proj.favorite ? 'currentColor' : 'none'} />
+                              </button>
 
-                            <div className="row gap-1">
-                              <button
-                                className="btn-icon"
-                                onClick={() => setSetlistModalProjectId(proj.id)}
-                                title="Zu Setlist hinzufügen"
-                              >
-                                <ListMusic size={15} />
-                              </button>
-                              <button
-                                className="btn-icon"
-                                onClick={() => openProjectIn(proj, 'detail')}
-                                title="Details, Seiten & Metadaten"
-                              >
-                                <Edit3 size={15} />
-                              </button>
-                              <button
-                                className="btn-icon danger-hover"
-                                onClick={() => requestDeleteProject(proj)}
-                                title="Projekt löschen"
-                              >
-                                <Trash2 size={15} />
-                              </button>
-                              <button
-                                className="btn btn-primary btn-xs"
-                                disabled={!proj.has_merged_musicxml && proj.pages.length === 0}
+                              <div
+                                className="forscore-row-main"
                                 onClick={() => {
                                   setActiveSetlistId(null);
-                                  openProjectIn(proj, 'practice');
+                                  openProjectOverlay(proj, null);
                                 }}
-                                title="Üben"
                               >
-                                <Play size={13} />
-                              </button>
-                            </div>
-                          </div>
-                        );
-                      })}
-                    </div>
-                  ) : (
-                    <div className="library-grid">
-                      {group.items.map((proj) => {
-                        const isSelected = activeProject?.id === proj.id;
-                        return (
-                          <div
-                            key={`${group.label}-${proj.id}`}
-                            className={`library-card ${isSelected ? 'selected' : ''}`}
-                          >
-                            <div className="row between" style={{ alignItems: 'flex-start' }}>
-                              <div style={{ minWidth: 0 }}>
-                                <div className="row gap-1">
-                                  <button
-                                    type="button"
-                                    className={`star-btn ${proj.favorite ? 'filled' : ''}`}
-                                    onClick={() => toggleFavorite(proj)}
-                                  >
-                                    <Star size={14} fill={proj.favorite ? 'currentColor' : 'none'} />
-                                  </button>
-                                  <strong className="library-card-title truncate">
-                                    {proj.name}
-                                  </strong>
+                                <div className="row gap-1" style={{ minWidth: 0 }}>
+                                  <strong className="truncate">{proj.name}</strong>
+                                  {proj.voice_label && (
+                                    <span className="mini-voice">{proj.voice_label}</span>
+                                  )}
+                                  {proj.musical_key && (
+                                    <span className="mini-key">{proj.musical_key}</span>
+                                  )}
                                 </div>
-                                <div className="muted small truncate">
-                                  {proj.artist || 'Unbekannter Interpret'}
-                                  {proj.genre ? ` · ${proj.genre}` : ''}
-                                  {proj.musical_key ? ` · ${proj.musical_key}` : ''}
+                                <div className="row gap-1 wrap tiny muted">
+                                  <span className="truncate">
+                                    {proj.artist || 'Unbekannt'}
+                                    {proj.genre ? ` · ${proj.genre}` : ''}
+                                  </span>
+                                  {proj.has_merged_musicxml ? (
+                                    <span className="text-green">· {proj.total_measures} T.</span>
+                                  ) : (
+                                    <span className="text-amber">· Vorlage</span>
+                                  )}
+                                  {proj.difficulty && proj.difficulty > 0 ? (
+                                    <span className="text-amber">
+                                      · {'★'.repeat(proj.difficulty)}
+                                    </span>
+                                  ) : null}
                                 </div>
                               </div>
+
                               <div className="row gap-1">
                                 <button
                                   className="btn-icon"
@@ -2334,104 +2252,176 @@ export const App: React.FC = () => {
                                   <ListMusic size={15} />
                                 </button>
                                 <button
+                                  className="btn-icon"
+                                  onClick={() => openProjectOverlay(proj, 'detail')}
+                                  title="Details, Seiten & Metadaten"
+                                >
+                                  <Edit3 size={15} />
+                                </button>
+                                <button
                                   className="btn-icon danger-hover"
-                                  title="Projekt löschen"
                                   onClick={() => requestDeleteProject(proj)}
+                                  title="Projekt löschen"
                                 >
                                   <Trash2 size={15} />
                                 </button>
                               </div>
                             </div>
-
-                            <div className="row gap-1 wrap">
-                              {proj.pages.length > 0 ? (
-                                <span className="badge badge-pending">
-                                  Vorlage ({proj.pages.length} S.)
-                                </span>
-                              ) : (
-                                <span className="badge badge-pending">Ohne Vorlage</span>
-                              )}
-                              {proj.has_merged_musicxml ? (
-                                <span className="badge badge-done">
-                                  <CheckCircle2 size={11} /> MusicXML ({proj.total_measures} T.)
-                                </span>
-                              ) : (
-                                <span className="badge badge-warn">
-                                  <Clock size={11} /> Noch nicht erkannt
-                                </span>
-                              )}
-                              {proj.has_merged_midi && <span className="badge badge-done">MIDI</span>}
-                            </div>
-
-                            {proj.tags.length > 0 && (
-                              <div className="row gap-1 wrap">
-                                {proj.tags.map((t) => (
-                                  <span key={t} className="mini-tag">
-                                    {t}
-                                  </span>
-                                ))}
+                          );
+                        })}
+                      </div>
+                    ) : (
+                      <div className="library-grid">
+                        {group.items.map((proj) => {
+                          const isSelected = activeProject?.id === proj.id;
+                          return (
+                            <div
+                              key={`${group.label}-${proj.id}`}
+                              className={`library-card ${isSelected ? 'selected' : ''}`}
+                            >
+                              <div className="row between" style={{ alignItems: 'flex-start' }}>
+                                <div style={{ minWidth: 0 }}>
+                                  <div className="row gap-1">
+                                    <button
+                                      type="button"
+                                      className={`star-btn ${proj.favorite ? 'filled' : ''}`}
+                                      onClick={() => toggleFavorite(proj)}
+                                    >
+                                      <Star size={14} fill={proj.favorite ? 'currentColor' : 'none'} />
+                                    </button>
+                                    <strong className="library-card-title truncate">
+                                      {proj.name}
+                                    </strong>
+                                  </div>
+                                  <div className="muted small truncate">
+                                    {proj.artist || 'Unbekannter Interpret'}
+                                    {proj.genre ? ` · ${proj.genre}` : ''}
+                                    {proj.musical_key ? ` · ${proj.musical_key}` : ''}
+                                  </div>
+                                </div>
+                                <div className="row gap-1">
+                                  <button
+                                    className="btn-icon"
+                                    onClick={() => setSetlistModalProjectId(proj.id)}
+                                    title="Zu Setlist hinzufügen"
+                                  >
+                                    <ListMusic size={15} />
+                                  </button>
+                                  <button
+                                    className="btn-icon danger-hover"
+                                    title="Projekt löschen"
+                                    onClick={() => requestDeleteProject(proj)}
+                                  >
+                                    <Trash2 size={15} />
+                                  </button>
+                                </div>
                               </div>
-                            )}
 
-                            <div className="library-card-actions">
-                              <button
-                                className="btn btn-primary btn-sm"
-                                disabled={!proj.has_merged_musicxml && proj.pages.length === 0}
-                                onClick={() => {
-                                  setActiveSetlistId(null);
-                                  openProjectIn(proj, 'practice');
-                                }}
-                              >
-                                <Play size={14} /> Üben
-                              </button>
-                              <button
-                                className="btn btn-secondary btn-sm"
-                                onClick={() => openProjectIn(proj, 'detail')}
-                              >
-                                <Edit3 size={14} /> Details
-                              </button>
+                              <div className="row gap-1 wrap">
+                                {proj.pages.length > 0 ? (
+                                  <span className="badge badge-pending">
+                                    Vorlage ({proj.pages.length} S.)
+                                  </span>
+                                ) : (
+                                  <span className="badge badge-pending">Ohne Vorlage</span>
+                                )}
+                                {proj.has_merged_musicxml ? (
+                                  <span className="badge badge-done">
+                                    <CheckCircle2 size={11} /> MusicXML ({proj.total_measures} T.)
+                                  </span>
+                                ) : (
+                                  <span className="badge badge-warn">
+                                    <Clock size={11} /> Noch nicht erkannt
+                                  </span>
+                                )}
+                              </div>
+
+                              {proj.tags.length > 0 && (
+                                <div className="row gap-1 wrap">
+                                  {proj.tags.map((t) => (
+                                    <span key={t} className="mini-tag">
+                                      {t}
+                                    </span>
+                                  ))}
+                                </div>
+                              )}
+
+                              <div className="library-card-actions">
+                                <button
+                                  className="btn btn-primary btn-sm"
+                                  disabled={!proj.has_merged_musicxml && proj.pages.length === 0}
+                                  onClick={() => {
+                                    setActiveSetlistId(null);
+                                    openProjectOverlay(proj, null);
+                                  }}
+                                >
+                                  <Play size={14} /> Öffnen
+                                </button>
+                                <button
+                                  className="btn btn-secondary btn-sm"
+                                  onClick={() => openProjectOverlay(proj, 'detail')}
+                                >
+                                  <Edit3 size={14} /> Details
+                                </button>
+                              </div>
                             </div>
-                          </div>
-                        );
-                      })}
-                    </div>
-                  )}
-                </section>
-              ))
-            )}
-          </div>
-        </main>
+                          );
+                        })}
+                      </div>
+                    )}
+                  </section>
+                ))
+              )}
+            </div>
+          </section>
+        </div>
       )}
 
-      {/* ==================== VIEW 2: NEUER SCAN (IMMER NEUES PROJEKT!) ==================== */}
-      {activeTab === 'scan' && (
-        <main className="view-scroll">
-          <div className="view-container">
-            <section
-              className={`card dropzone ${isDragging ? 'dragging' : ''}`}
-              onDragOver={(e) => {
-                e.preventDefault();
-                setIsDragging(true);
-              }}
-              onDragLeave={() => setIsDragging(false)}
-              onDrop={handleNewScanDrop}
-            >
-              <div className="scan-hero">
-                <h2>Neues Stück scannen</h2>
-                <p className="muted small">
-                  Sammle erst <strong>alle Seiten</strong> per Kamera, Bild oder PDF – erst danach
-                  startet die Erkennung für das komplette neue Projekt in einem Durchgang.
+      {/* 2. NEUER SCAN & IMPORT OVERLAY */}
+      {activeOverlay === 'scan' && (
+        <div className="studio-sheet-backdrop" onClick={() => setActiveOverlay(null)}>
+          <section
+            className="studio-sheet-modal studio-scan-popup"
+            onClick={(e) => e.stopPropagation()}
+            aria-label="Neuer Scan & Import"
+          >
+            <div className="studio-sheet-header">
+              <div className="row gap-2">
+                <ScanLine size={18} className="text-sky" />
+                <h2>Neuer Scan &amp; Import</h2>
+              </div>
+              <button
+                type="button"
+                className="btn-icon"
+                onClick={() => setActiveOverlay(null)}
+                title="Schließen"
+              >
+                <X size={18} />
+              </button>
+            </div>
+
+            <div className="studio-sheet-body">
+              <div
+                className={`dropzone studio-dropzone ${isDragging ? 'dragging' : ''}`}
+                onDragOver={(e) => {
+                  e.preventDefault();
+                  setIsDragging(true);
+                }}
+                onDragLeave={() => setIsDragging(false)}
+                onDrop={handleNewScanDrop}
+              >
+                <p className="muted small" style={{ margin: 0 }}>
+                  Sammle alle Seiten per Kamera, Bild oder PDF – danach startet die Erkennung in
+                  einem Durchgang.
                 </p>
 
-                <div className="scan-title-row">
-                  <input
-                    type="text"
-                    className="scan-title-input"
-                    placeholder="Optional: Titel des Stücks (sonst automatisch aus Datei / Datum)"
-                    value={newScanTitle}
-                    onChange={(e) => setNewScanTitle(e.target.value)}
-                  />
-                </div>
+                <input
+                  type="text"
+                  className="scan-title-input"
+                  placeholder="Optional: Titel des Stücks (sonst automatisch)"
+                  value={newScanTitle}
+                  onChange={(e) => setNewScanTitle(e.target.value)}
+                />
 
                 <div className="scan-cta-grid">
                   <button
@@ -2439,14 +2429,12 @@ export const App: React.FC = () => {
                     onClick={() => setCameraMode('new')}
                     disabled={!!busyMessage}
                   >
-                    <Camera size={22} />
+                    <Camera size={20} />
                     <div>
                       <strong>
                         {stagedPages.length > 0 ? '+ Weitere Seite (Kamera)' : 'Kamera-Scan'}
                       </strong>
-                      <span className="tiny">
-                        Ausrichtungsraster, Blitz-LED &amp; Serienaufnahme
-                      </span>
+                      <span className="tiny">Auto-Scan, Ausrichtungsraster &amp; Serie</span>
                     </div>
                   </button>
 
@@ -2455,102 +2443,107 @@ export const App: React.FC = () => {
                     onClick={() => newScanFileInputRef.current?.click()}
                     disabled={!!busyMessage}
                   >
-                    <ImagePlus size={22} />
+                    <ImagePlus size={20} />
                     <div>
                       <strong>
                         {stagedPages.length > 0 ? '+ Bilder / PDF ergänzen' : 'Bilder / PDF laden'}
                       </strong>
-                      <span className="tiny">PNG, JPG oder mehrseitige PDF-Partitur</span>
+                      <span className="tiny">PNG, JPG oder mehrseitiges PDF</span>
                     </div>
                   </button>
                 </div>
-              </div>
-            </section>
 
-            {/* Multi-Page Scan Queue BEFORE running OMR */}
-            {stagedPages.length > 0 && (
-              <section className="card">
-                <div className="row between wrap gap-2">
-                  <div>
-                    <h3>Scan-Stapel ({stagedPages.length} Datei(en) bereit)</h3>
-                    <span className="muted tiny">
-                      Füge erst alle gewünschten Seiten hinzu und starte dann die Erkennung.
-                    </span>
-                  </div>
-                  <div className="row gap-1 wrap">
-                    <button
-                      className="btn btn-primary btn-sm"
-                      onClick={() => void commitStagedScan(true)}
-                      disabled={!!busyMessage || !activeEngineInfo?.available}
-                    >
-                      <Play size={15} /> Jetzt erkennen ({stagedPages.length})
-                    </button>
-                    <button
-                      className="btn btn-secondary btn-sm"
-                      onClick={() => void commitStagedScan(false)}
-                      disabled={!!busyMessage}
-                    >
-                      Nur speichern
-                    </button>
-                    <button
-                      className="btn-icon danger-hover"
-                      onClick={clearStagedPages}
-                      disabled={!!busyMessage}
-                      title="Stapel leeren"
-                    >
-                      <Trash2 size={15} />
-                    </button>
-                  </div>
+                <div className="row gap-1 wrap">
+                  <button
+                    type="button"
+                    className="btn btn-secondary btn-xs"
+                    onClick={() => importInputRef.current?.click()}
+                  >
+                    <Upload size={13} /> MusicXML / Archiv (.musiscan.json) importieren
+                  </button>
                 </div>
+              </div>
 
-                <div className={`pages-grid ${stagedPages.length === 1 ? 'single-page' : ''}`}>
-                  {stagedPages.map((sp, idx) => (
-                    <div key={sp.id} className="page-card">
-                      <div className="page-thumb-wrap">
-                        <span className="page-num">Seite {idx + 1}</span>
-                        {sp.previewUrl ? (
-                          <img src={sp.previewUrl} alt={sp.file.name} className="page-thumb" />
-                        ) : (
-                          <FileMusic size={34} className="muted" />
-                        )}
-                      </div>
-                      <div className="page-meta">
-                        <strong className="truncate">{sp.file.name}</strong>
-                        <div className="page-actions">
-                          <div className="row gap-1">
+              {stagedPages.length > 0 && (
+                <div className="card">
+                  <div className="row between wrap gap-2">
+                    <div>
+                      <h3>Scan-Stapel ({stagedPages.length})</h3>
+                      <span className="muted tiny">
+                        Alle Seiten prüfen und Erkennung starten.
+                      </span>
+                    </div>
+                    <div className="row gap-1 wrap">
+                      <button
+                        className="btn btn-primary btn-sm"
+                        onClick={() => void commitStagedScan(true)}
+                        disabled={!!busyMessage || !activeEngineInfo?.available}
+                      >
+                        <Play size={15} /> Jetzt erkennen ({stagedPages.length})
+                      </button>
+                      <button
+                        className="btn btn-secondary btn-sm"
+                        onClick={() => void commitStagedScan(false)}
+                        disabled={!!busyMessage}
+                      >
+                        Nur speichern
+                      </button>
+                      <button
+                        className="btn-icon danger-hover"
+                        onClick={clearStagedPages}
+                        disabled={!!busyMessage}
+                        title="Stapel leeren"
+                      >
+                        <Trash2 size={15} />
+                      </button>
+                    </div>
+                  </div>
+
+                  <div className={`pages-grid ${stagedPages.length === 1 ? 'single-page' : ''}`}>
+                    {stagedPages.map((sp, idx) => (
+                      <div key={sp.id} className="page-card">
+                        <div className="page-thumb-wrap">
+                          <span className="page-num">Seite {idx + 1}</span>
+                          {sp.previewUrl ? (
+                            <img src={sp.previewUrl} alt={sp.file.name} className="page-thumb" />
+                          ) : (
+                            <FileMusic size={34} className="muted" />
+                          )}
+                        </div>
+                        <div className="page-meta">
+                          <strong className="truncate">{sp.file.name}</strong>
+                          <div className="page-actions">
+                            <div className="row gap-1">
+                              <button
+                                className="btn-icon"
+                                disabled={idx === 0}
+                                onClick={() => moveStagedPage(idx, -1)}
+                              >
+                                <ArrowUp size={14} />
+                              </button>
+                              <button
+                                className="btn-icon"
+                                disabled={idx === stagedPages.length - 1}
+                                onClick={() => moveStagedPage(idx, 1)}
+                              >
+                                <ArrowDown size={14} />
+                              </button>
+                            </div>
                             <button
-                              className="btn-icon"
-                              disabled={idx === 0}
-                              onClick={() => moveStagedPage(idx, -1)}
+                              className="btn-icon danger-hover"
+                              onClick={() => removeStagedPage(sp.id)}
                             >
-                              <ArrowUp size={14} />
-                            </button>
-                            <button
-                              className="btn-icon"
-                              disabled={idx === stagedPages.length - 1}
-                              onClick={() => moveStagedPage(idx, 1)}
-                            >
-                              <ArrowDown size={14} />
+                              <Trash2 size={14} />
                             </button>
                           </div>
-                          <button
-                            className="btn-icon danger-hover"
-                            onClick={() => removeStagedPage(sp.id)}
-                          >
-                            <Trash2 size={14} />
-                          </button>
                         </div>
                       </div>
-                    </div>
-                  ))}
+                    ))}
+                  </div>
                 </div>
-              </section>
-            )}
+              )}
 
-            {/* Compact OMR Mode Picker (Gedruckte Noten vs Handschrift) */}
-            {capabilities && (
-              <section className="card">
-                <h3>Vorlagen-Typ &amp; Erkennungsmodus</h3>
+              {capabilities && (
                 <div className="engine-grid">
                   {capabilities.engines.map((eng) => (
                     <button
@@ -2564,13 +2557,11 @@ export const App: React.FC = () => {
                       <div className="row between">
                         <div className="row gap-2">
                           {eng.id === 'hybrid' ? (
-                            <Award size={16} className="text-green" />
+                            <Award size={15} className="text-green" />
                           ) : eng.id === 'handwriting' ? (
-                            <Sparkles size={16} className="text-violet" />
-                          ) : eng.id === 'standard' ? (
-                            <Cpu size={16} className="text-sky" />
+                            <Sparkles size={15} className="text-violet" />
                           ) : (
-                            <Sparkles size={16} className="text-violet" />
+                            <Cpu size={15} className="text-sky" />
                           )}
                           <strong>{eng.name}</strong>
                         </div>
@@ -2582,701 +2573,610 @@ export const App: React.FC = () => {
                     </button>
                   ))}
                 </div>
-              </section>
-            )}
-          </div>
-        </main>
+              )}
+            </div>
+          </section>
+        </div>
       )}
 
-      {/* ==================== VIEW 3: PROJEKT-DETAILS (SEITEN ANHÄNGEN & VOLLBILD) ==================== */}
-      {activeTab === 'detail' && activeProject && (
-        <main className="view-scroll">
-          <div className="view-container">
-            <section className="card">
-              <div className="row between wrap gap-2">
-                <div className="row gap-2" style={{ minWidth: 0 }}>
+      {/* 3. PROJEKT-DETAILS OVERLAY (3 Sub-Tabs: Seiten & Scan | Infos & Heft | Export) */}
+      {activeOverlay === 'detail' && activeProject && (
+        <div className="studio-sheet-backdrop" onClick={() => setActiveOverlay(null)}>
+          <section
+            className="studio-sheet-modal"
+            onClick={(e) => e.stopPropagation()}
+            aria-label="Projekt-Details"
+          >
+            <div className="studio-sheet-header">
+              <div style={{ minWidth: 0 }}>
+                <h2 className="truncate">{activeProject.name}</h2>
+                <span className="muted tiny">
+                  {activeProject.pages.length} Seite(n)
+                  {activeProject.has_merged_musicxml
+                    ? ` · ${activeProject.total_measures} Takte erkannt`
+                    : ' · Noch nicht erkannt'}
+                </span>
+              </div>
+              <div className="row gap-1">
+                {(activeProject.has_merged_musicxml || activeProject.pages.length > 0) && (
                   <button
-                    className="btn btn-secondary btn-sm"
-                    onClick={() => setActiveTab('library')}
+                    type="button"
+                    className="btn btn-primary btn-xs"
+                    onClick={() => {
+                      setPracticeStartPageIdx(0);
+                      setActiveOverlay(null);
+                    }}
                   >
-                    <ArrowLeft size={15} /> Bibliothek
+                    <Headphones size={14} /> Ansehen
                   </button>
-                  <div style={{ minWidth: 0 }}>
-                    <h2 className="truncate">{activeProject.name}</h2>
-                    <span className="muted tiny">
-                      {activeProject.pages.length} Seite(n)
-                      {activeProject.has_merged_musicxml
-                        ? ` · ${activeProject.total_measures} Takte erkannt`
-                        : ' · Noch nicht erkannt'}
-                    </span>
-                  </div>
-                </div>
+                )}
+                <button
+                  type="button"
+                  className="btn-icon"
+                  onClick={() => setActiveOverlay(null)}
+                  title="Details schließen"
+                >
+                  <X size={18} />
+                </button>
+              </div>
+            </div>
 
-                <div className="row gap-1 wrap">
-                  {(activeProject.has_merged_musicxml || activeProject.pages.length > 0) && (
-                    <button
-                      className="btn btn-primary btn-sm"
-                      onClick={() => {
-                        setPracticeStartPageIdx(0);
-                        setActiveTab('practice');
-                      }}
-                    >
-                      <Headphones size={15} /> Üben
-                    </button>
+            <div className="studio-detail-tabs">
+              <div className="segmented">
+                <button
+                  type="button"
+                  className={detailSubTab === 'pages' ? 'active' : ''}
+                  onClick={() => setDetailSubTab('pages')}
+                >
+                  Seiten &amp; Scan ({activeProject.pages.length})
+                </button>
+                <button
+                  type="button"
+                  className={detailSubTab === 'info' ? 'active' : ''}
+                  onClick={() => setDetailSubTab('info')}
+                >
+                  Infos &amp; Heft
+                </button>
+                <button
+                  type="button"
+                  className={detailSubTab === 'export' ? 'active' : ''}
+                  onClick={() => setDetailSubTab('export')}
+                >
+                  Export &amp; Verwalten
+                </button>
+              </div>
+            </div>
+
+            <div className="studio-sheet-body">
+              {detailSubTab === 'pages' && (
+                <>
+                  <div className="row between wrap gap-2">
+                    <div className="row gap-1 wrap">
+                      <button
+                        className="btn btn-secondary btn-xs"
+                        onClick={() => setCameraMode('append')}
+                        disabled={!!busyMessage}
+                      >
+                        <Plus size={13} /> <Camera size={13} /> Kamera
+                      </button>
+                      <button
+                        className="btn btn-secondary btn-xs"
+                        onClick={() => appendFileInputRef.current?.click()}
+                        disabled={!!busyMessage}
+                      >
+                        <Plus size={13} /> <ImagePlus size={13} /> Datei/PDF
+                      </button>
+                      {!backendConnected && activeProject.pages.length >= 1 && (
+                        <button
+                          type="button"
+                          className="btn btn-secondary btn-xs"
+                          onClick={() => void handleAutoCropAllPages()}
+                          disabled={!!busyMessage}
+                        >
+                          <Crop size={13} /> Auto-Crop
+                        </button>
+                      )}
+                      {!backendConnected && activeProject.pages.length >= 2 && (
+                        <>
+                          <button
+                            type="button"
+                            className={`btn btn-secondary btn-xs ${selectingPages ? 'active-chip' : ''}`}
+                            onClick={() => {
+                              setSelectingPages((v) => !v);
+                              setSelectedPageIds([]);
+                            }}
+                            disabled={!!busyMessage}
+                          >
+                            <Check size={13} /> {selectingPages ? 'Abbrechen' : 'Seiten wählen'}
+                          </button>
+                          {selectingPages && selectedPageIds.length > 0 && (
+                            <button
+                              type="button"
+                              className="btn btn-primary btn-xs"
+                              onClick={() => void handleCloneSelectedPages()}
+                              disabled={!!busyMessage}
+                            >
+                              <FolderPlus size={13} /> Extrahieren ({selectedPageIds.length})
+                            </button>
+                          )}
+                        </>
+                      )}
+                    </div>
+
+                    {activeProject.pages.length > 0 && (
+                      <div className="row gap-1 wrap">
+                        {capabilities && capabilities.engines.length > 1 && (
+                          <div className="segmented">
+                            {capabilities.engines.map((eng) => (
+                              <button
+                                key={eng.id}
+                                type="button"
+                                className={selectedEngine === eng.id ? 'active' : ''}
+                                onClick={() => setSelectedEngine(eng.id)}
+                                disabled={!!busyMessage || !eng.available}
+                              >
+                                {eng.short_label}
+                              </button>
+                            ))}
+                          </div>
+                        )}
+                        <button
+                          className="btn btn-primary btn-xs"
+                          onClick={() => void handleRecognizeAll(false)}
+                          disabled={!!busyMessage || !activeEngineInfo?.available}
+                        >
+                          <Play size={13} /> Erkennen
+                        </button>
+                        {activeProject.pages.some((p) => p.status === 'done') && (
+                          <button
+                            className="btn btn-secondary btn-xs"
+                            onClick={() => void handleRecognizeAll(true)}
+                            disabled={!!busyMessage || !activeEngineInfo?.available}
+                          >
+                            <RefreshCw size={13} /> Neu
+                          </button>
+                        )}
+                      </div>
+                    )}
+                  </div>
+
+                  {activeProject.pages.length === 0 ? (
+                    <div className="empty-state" style={{ padding: '1.25rem 1rem' }}>
+                      <p className="muted small">
+                        Dieses Projekt enthält noch keine Bild- oder PDF-Seiten.
+                      </p>
+                      <div className="row gap-2 wrap" style={{ justifyContent: 'center' }}>
+                        <button
+                          className="btn btn-primary btn-sm"
+                          onClick={() => setCameraMode('append')}
+                        >
+                          <Camera size={15} /> Seite fotografieren
+                        </button>
+                        <button
+                          className="btn btn-secondary btn-sm"
+                          onClick={() => appendFileInputRef.current?.click()}
+                        >
+                          <ImagePlus size={15} /> Bilder / PDF anhängen
+                        </button>
+                      </div>
+                    </div>
+                  ) : (
+                    <div className={`pages-grid ${activeProject.pages.length === 1 ? 'single-page' : ''}`}>
+                      {activeProject.pages.map((page, index) => {
+                        const isPicked = selectedPageIds.includes(page.id);
+                        const togglePick = () =>
+                          setSelectedPageIds((prev) =>
+                            prev.includes(page.id)
+                              ? prev.filter((id) => id !== page.id)
+                              : [...prev, page.id]
+                          );
+                        return (
+                          <div
+                            key={page.id}
+                            className={`page-card ${
+                              selectingPages
+                                ? isPicked
+                                  ? 'selected'
+                                  : ''
+                                : selectedPage?.id === page.id
+                                  ? 'selected'
+                                  : ''
+                            }`}
+                            onClick={() => (selectingPages ? togglePick() : setSelectedPageId(page.id))}
+                          >
+                            <div
+                              className="page-thumb-wrap"
+                              onClick={(e) => {
+                                e.stopPropagation();
+                                if (selectingPages) {
+                                  togglePick();
+                                  return;
+                                }
+                                setSelectedPageId(page.id);
+                                openLightboxAt(index);
+                              }}
+                            >
+                              <span className="page-num">Seite {index + 1}</span>
+                              {selectingPages ? (
+                                <span className={`page-select-check ${isPicked ? 'checked' : ''}`}>
+                                  {isPicked && <Check size={13} />}
+                                </span>
+                              ) : (
+                                <span className="page-fs-badge">
+                                  <Maximize2 size={12} />
+                                </span>
+                              )}
+                              {pageImageUrls[page.id] && (
+                                <img
+                                  src={pageImageUrls[page.id]}
+                                  alt={page.filename}
+                                  className="page-thumb"
+                                  loading="lazy"
+                                />
+                              )}
+                            </div>
+                            <div className="page-meta">
+                              <strong className="truncate">{page.filename}</strong>
+                              <div className="row gap-1 wrap">
+                                {page.status === 'done' && (
+                                  <span className="badge badge-done">
+                                    <CheckCircle2 size={12} /> {page.measure_count} T.
+                                  </span>
+                                )}
+                                {page.status === 'pending' && (
+                                  <span className="badge badge-pending">
+                                    <Clock size={12} /> Bereit
+                                  </span>
+                                )}
+                                {page.status === 'error' && (
+                                  <span className="badge badge-error" title={page.error_message ?? ''}>
+                                    <AlertCircle size={12} /> Fehler
+                                  </span>
+                                )}
+                                {page.duration_sec !== null && (
+                                  <span className="tiny muted">{page.duration_sec}s</span>
+                                )}
+                              </div>
+                              <div className="page-actions" onClick={(e) => e.stopPropagation()}>
+                                <div className="row gap-1">
+                                  <button
+                                    className="btn-icon"
+                                    disabled={index === 0 || !!busyMessage}
+                                    onClick={() => void handleMovePage(index, -1)}
+                                  >
+                                    <ArrowUp size={14} />
+                                  </button>
+                                  <button
+                                    className="btn-icon"
+                                    disabled={
+                                      index === activeProject.pages.length - 1 || !!busyMessage
+                                    }
+                                    onClick={() => void handleMovePage(index, 1)}
+                                  >
+                                    <ArrowDown size={14} />
+                                  </button>
+                                </div>
+                                <div className="row gap-1">
+                                  {!backendConnected && (
+                                    <button
+                                      className="btn btn-secondary btn-xs"
+                                      disabled={!!busyMessage}
+                                      onClick={() => void openPageImageEditor(page)}
+                                    >
+                                      <SlidersHorizontal size={12} /> Bearbeiten
+                                    </button>
+                                  )}
+                                  <button
+                                    className="btn btn-secondary btn-xs"
+                                    disabled={!!busyMessage || !activeEngineInfo?.available}
+                                    onClick={() => void handleRecognizeSingle(page)}
+                                  >
+                                    <RefreshCw size={12} /> {page.status === 'done' ? 'Neu' : 'Scan'}
+                                  </button>
+                                  <button
+                                    className="btn-icon danger-hover"
+                                    disabled={!!busyMessage}
+                                    onClick={() => void handleDeletePage(page.id)}
+                                  >
+                                    <Trash2 size={14} />
+                                  </button>
+                                </div>
+                              </div>
+                            </div>
+                          </div>
+                        );
+                      })}
+                    </div>
                   )}
+                </>
+              )}
+
+              {detailSubTab === 'info' && (
+                <>
+                  <ProjectMetadataEditor
+                    project={activeProject}
+                    taxonomy={taxonomy}
+                    onSave={async (patch) => {
+                      const { musical_key, difficulty, notes, voice_label, ...basePatch } = patch;
+                      forscoreStore.saveProjectMeta(activeProject.id, {
+                        musical_key,
+                        difficulty,
+                        notes,
+                        voice_label,
+                      });
+                      const updated = backendConnected
+                        ? await api.updateProject(activeProject.id, basePatch)
+                        : await localStore.updateProject(activeProject.id, basePatch);
+                      syncProject(updated);
+                      void refreshTaxonomy(backendConnected);
+                    }}
+                  />
+
+                  {activeProject.pages.length >= 2 && (
+                    <div className="card" style={{ marginTop: '0.65rem' }}>
+                      <div className="row between wrap gap-2" style={{ marginBottom: '0.5rem' }}>
+                        <div>
+                          <h3>Lesezeichen / Stücke im Heft</h3>
+                          <span className="muted tiny">
+                            Markiere Sätze oder Nummern für direkten Sprung.
+                          </span>
+                        </div>
+                        <div className="row gap-1">
+                          <input
+                            ref={bookmarkCsvInputRef}
+                            type="file"
+                            accept=".csv,.txt"
+                            style={{ display: 'none' }}
+                            onChange={handleImportBookmarksCsv}
+                          />
+                          <button
+                            type="button"
+                            className="btn btn-secondary btn-xs"
+                            onClick={() => bookmarkCsvInputRef.current?.click()}
+                          >
+                            <Upload size={12} /> CSV Import
+                          </button>
+                          {bookmarks.length > 0 && (
+                            <button
+                              type="button"
+                              className="btn btn-secondary btn-xs"
+                              onClick={handleExportBookmarksCsv}
+                            >
+                              <Download size={12} /> CSV Export
+                            </button>
+                          )}
+                        </div>
+                      </div>
+                      <form className="row gap-1 wrap" onSubmit={handleAddBookmark}>
+                        <input
+                          type="text"
+                          placeholder="Titel / Satz (z. B. Allegro, Nr. 4)…"
+                          value={newBookmarkTitle}
+                          onChange={(e) => setNewBookmarkTitle(e.target.value)}
+                          style={{ flex: '1 1 180px' }}
+                        />
+                        <label className="row gap-1 tiny muted">
+                          Ab S.
+                          <input
+                            type="number"
+                            min={1}
+                            max={activeProject.pages.length}
+                            value={newBookmarkPage}
+                            onChange={(e) =>
+                              setNewBookmarkPage(Math.max(1, parseInt(e.target.value, 10) || 1))
+                            }
+                            style={{ width: 64 }}
+                          />
+                        </label>
+                        <button
+                          type="submit"
+                          className="btn btn-secondary btn-sm"
+                          disabled={!newBookmarkTitle.trim()}
+                        >
+                          <Bookmark size={14} /> Merken
+                        </button>
+                      </form>
+
+                      {bookmarks.length > 0 && (
+                        <div className="bookmark-list">
+                          {bookmarks.map((bm) => (
+                            <div key={bm.id} className="bookmark-item">
+                              <button
+                                type="button"
+                                className="btn btn-secondary btn-xs"
+                                style={{ flex: 1, justifyContent: 'space-between' }}
+                                onClick={() =>
+                                  openProjectOverlay(activeProject, null, bm.startPage - 1)
+                                }
+                              >
+                                <span className="row gap-1">
+                                  <Bookmark size={13} className="text-sky" />
+                                  <strong>{bm.title}</strong>
+                                </span>
+                                <span className="tiny muted">S. {bm.startPage} →</span>
+                              </button>
+                              <button
+                                type="button"
+                                className="btn-icon danger-hover"
+                                onClick={() => handleDeleteBookmark(bm.id)}
+                                title="Lesezeichen löschen"
+                              >
+                                <Trash2 size={13} />
+                              </button>
+                            </div>
+                          ))}
+                        </div>
+                      )}
+                    </div>
+                  )}
+                </>
+              )}
+
+              {detailSubTab === 'export' && (
+                <div className="row gap-2 wrap">
                   <button
                     className="btn btn-secondary btn-sm"
                     onClick={() => void handleExportProjectArchive(activeProject)}
                     disabled={!!busyMessage}
-                    title="Komplettes Stück (Seiten, Noten & Annotationen) als .musiscan.json sichern/teilen"
                   >
-                    <Download size={14} /> Export
+                    <Download size={14} /> Projekt-Archiv (.musiscan.json)
                   </button>
                   {activeProject.pages.length > 0 && (
                     <button
                       className="btn btn-secondary btn-sm"
                       onClick={() => void handlePrintAnnotatedProject(activeProject)}
                       disabled={!!busyMessage}
-                      title="Vorlagen inkl. aller Annotationen & Stempel drucken oder als PDF speichern"
                     >
-                      <Printer size={14} /> Druck / PDF
+                      <Printer size={14} /> Drucken / PDF mit Annotationen
                     </button>
                   )}
                   <button
                     className="btn btn-secondary btn-sm"
-                    onClick={() => setCameraMode('append')}
-                    disabled={!!busyMessage}
-                    title="Weitere Seite mit Kamera an dieses Projekt anhängen"
+                    onClick={() => setSetlistModalProjectId(activeProject.id)}
                   >
-                    <Plus size={14} /> <Camera size={14} /> Seite
-                  </button>
-                  <button
-                    className="btn btn-secondary btn-sm"
-                    onClick={() => appendFileInputRef.current?.click()}
-                    disabled={!!busyMessage}
-                    title="Weitere Bilder oder PDF-Seiten an dieses Projekt anhängen"
-                  >
-                    <Plus size={14} /> <ImagePlus size={14} /> Datei/PDF
+                    <ListMusic size={14} /> Setlists verwalten
                   </button>
                   <button
                     className="btn btn-danger btn-sm"
                     onClick={() => requestDeleteProject(activeProject)}
                     disabled={!!busyMessage}
-                    title="Dieses Projekt dauerhaft löschen"
                   >
-                    <Trash2 size={14} /> Löschen
+                    <Trash2 size={14} /> Projekt dauerhaft löschen
                   </button>
-                </div>
-              </div>
-            </section>
-
-            {/* Pages Gallery with Fullscreen Original Lightbox & OMR Actions */}
-            <section className="card">
-              <div className="row between wrap gap-2">
-                <div>
-                  <h3>Vorlagen &amp; Seiten ({activeProject.pages.length})</h3>
-                  <span className="muted tiny">
-                    Auf eine Vorschau tippen, um die Original-Vorlage im Vollbild zu betrachten.
-                  </span>
-                </div>
-
-                {activeProject.pages.length > 0 && (
-                  <div className="row gap-1 wrap">
-                    {capabilities && capabilities.engines.length > 1 && (
-                      <div className="segmented" title="Vorlagen-Typ für die Erkennung wählen">
-                        {capabilities.engines.map((eng) => (
-                          <button
-                            key={eng.id}
-                            type="button"
-                            className={selectedEngine === eng.id ? 'active' : ''}
-                            onClick={() => setSelectedEngine(eng.id)}
-                            disabled={!!busyMessage || !eng.available}
-                          >
-                            {eng.short_label}
-                          </button>
-                        ))}
-                      </div>
-                    )}
-                    <button
-                      className="btn btn-primary btn-sm"
-                      onClick={() => void handleRecognizeAll(false)}
-                      disabled={!!busyMessage || !activeEngineInfo?.available}
-                    >
-                      <Play size={14} /> Erkennen
-                    </button>
-                    {activeProject.pages.some((p) => p.status === 'done') && (
-                      <button
-                        className="btn btn-secondary btn-sm"
-                        onClick={() => void handleRecognizeAll(true)}
-                        disabled={!!busyMessage || !activeEngineInfo?.available}
-                      >
-                        <RefreshCw size={14} /> Neu erkennen
-                      </button>
-                    )}
-                    {!backendConnected && activeProject.pages.length >= 1 && (
-                      <button
-                        type="button"
-                        className="btn btn-secondary btn-sm"
-                        onClick={() => void handleAutoCropAllPages()}
-                        disabled={!!busyMessage}
-                        title="Weiße/dunkle Ränder aller Seiten automatisch beschneiden (Original bleibt als Backup erhalten)"
-                      >
-                        <Crop size={14} /> Auto-Crop
-                      </button>
-                    )}
-                    {!backendConnected && activeProject.pages.length >= 2 && (
-                      <>
-                        <button
-                          type="button"
-                          className={`btn btn-secondary btn-sm ${selectingPages ? 'active-chip' : ''}`}
-                          onClick={() => {
-                            setSelectingPages((v) => !v);
-                            setSelectedPageIds([]);
-                          }}
-                          disabled={!!busyMessage}
-                          title="Einzelne Seiten aus einem PDF/Scan als neues Projekt extrahieren"
-                        >
-                          <Check size={14} /> {selectingPages ? 'Abbrechen' : 'Seiten wählen'}
-                        </button>
-                        {selectingPages && selectedPageIds.length > 0 && (
-                          <button
-                            type="button"
-                            className="btn btn-primary btn-sm"
-                            onClick={() => void handleCloneSelectedPages()}
-                            disabled={!!busyMessage}
-                          >
-                            <FolderPlus size={14} /> Als neues Projekt ({selectedPageIds.length})
-                          </button>
-                        )}
-                      </>
-                    )}
-                  </div>
-                )}
-              </div>
-
-              {activeProject.pages.length === 0 ? (
-                <div className="empty-state" style={{ padding: '1.5rem 1rem' }}>
-                  <p className="muted small">
-                    Dieses Projekt enthält noch keine Bild- oder PDF-Seiten.
-                  </p>
-                  <div className="row gap-2 wrap" style={{ justifyContent: 'center' }}>
-                    <button
-                      className="btn btn-primary btn-sm"
-                      onClick={() => setCameraMode('append')}
-                    >
-                      <Camera size={15} /> Seite fotografieren
-                    </button>
-                    <button
-                      className="btn btn-secondary btn-sm"
-                      onClick={() => appendFileInputRef.current?.click()}
-                    >
-                      <ImagePlus size={15} /> Bilder / PDF anhängen
-                    </button>
-                  </div>
-                </div>
-              ) : (
-                <div className={`pages-grid ${activeProject.pages.length === 1 ? 'single-page' : ''}`}>
-                  {activeProject.pages.map((page, index) => {
-                    const isPicked = selectedPageIds.includes(page.id);
-                    const togglePick = () =>
-                      setSelectedPageIds((prev) =>
-                        prev.includes(page.id)
-                          ? prev.filter((id) => id !== page.id)
-                          : [...prev, page.id]
-                      );
-                    return (
-                    <div
-                      key={page.id}
-                      className={`page-card ${
-                        selectingPages ? (isPicked ? 'selected' : '') : selectedPage?.id === page.id ? 'selected' : ''
-                      }`}
-                      onClick={() => (selectingPages ? togglePick() : setSelectedPageId(page.id))}
-                    >
-                      <div
-                        className="page-thumb-wrap"
-                        onClick={(e) => {
-                          e.stopPropagation();
-                          if (selectingPages) {
-                            togglePick();
-                            return;
-                          }
-                          setSelectedPageId(page.id);
-                          openLightboxAt(index);
-                        }}
-                        title={
-                          selectingPages
-                            ? 'Seite für neues Projekt aus-/abwählen'
-                            : 'Original-Vorlage im Vollbild öffnen'
-                        }
-                      >
-                        <span className="page-num">Seite {index + 1}</span>
-                        {selectingPages ? (
-                          <span className={`page-select-check ${isPicked ? 'checked' : ''}`}>
-                            {isPicked && <Check size={13} />}
-                          </span>
-                        ) : (
-                          <span className="page-fs-badge">
-                            <Maximize2 size={12} />
-                          </span>
-                        )}
-                        {pageImageUrls[page.id] && (
-                          <img
-                            src={pageImageUrls[page.id]}
-                            alt={page.filename}
-                            className="page-thumb"
-                            loading="lazy"
-                          />
-                        )}
-                      </div>
-                      <div className="page-meta">
-                        <strong className="truncate">{page.filename}</strong>
-                        <div className="row gap-1 wrap">
-                          {page.status === 'done' && (
-                            <span className="badge badge-done">
-                              <CheckCircle2 size={12} /> {page.measure_count} Takte
-                            </span>
-                          )}
-                          {page.status === 'pending' && (
-                            <span className="badge badge-pending">
-                              <Clock size={12} /> Bereit
-                            </span>
-                          )}
-                          {page.status === 'error' && (
-                            <span className="badge badge-error" title={page.error_message ?? ''}>
-                              <AlertCircle size={12} /> Fehler
-                            </span>
-                          )}
-                          {page.duration_sec !== null && (
-                            <span className="tiny muted">{page.duration_sec}s</span>
-                          )}
-                        </div>
-                        {page.error_message && (
-                          <p className="tiny text-red truncate" title={page.error_message}>
-                            {page.error_message}
-                          </p>
-                        )}
-                        <div className="page-actions" onClick={(e) => e.stopPropagation()}>
-                          <div className="row gap-1">
-                            <button
-                              className="btn-icon"
-                              disabled={index === 0 || !!busyMessage}
-                              onClick={() => void handleMovePage(index, -1)}
-                              title="Nach vorne"
-                            >
-                              <ArrowUp size={14} />
-                            </button>
-                            <button
-                              className="btn-icon"
-                              disabled={index === activeProject.pages.length - 1 || !!busyMessage}
-                              onClick={() => void handleMovePage(index, 1)}
-                              title="Nach hinten"
-                            >
-                              <ArrowDown size={14} />
-                            </button>
-                          </div>
-                          <div className="row gap-1">
-                            {!backendConnected && (
-                              <button
-                                className="btn btn-secondary btn-xs"
-                                disabled={!!busyMessage}
-                                onClick={() => void openPageImageEditor(page)}
-                                title="Bild nachträglich zuschneiden, entzerren, Schatten entfernen & Kontrast erhöhen"
-                              >
-                                <SlidersHorizontal size={12} /> Bearbeiten
-                              </button>
-                            )}
-                            <button
-                              className="btn btn-secondary btn-xs"
-                              disabled={!!busyMessage || !activeEngineInfo?.available}
-                              onClick={() => void handleRecognizeSingle(page)}
-                            >
-                              <RefreshCw size={12} /> {page.status === 'done' ? 'Neu' : 'Erkennen'}
-                            </button>
-                            <button
-                              className="btn-icon danger-hover"
-                              disabled={!!busyMessage}
-                              onClick={() => void handleDeletePage(page.id)}
-                              title="Seite löschen"
-                            >
-                              <Trash2 size={14} />
-                            </button>
-                          </div>
-                        </div>
-                      </div>
-                    </div>
-                  );
-                  })}
                 </div>
               )}
-            </section>
-
-            {/* Metadata & Smart Tags */}
-            <section className="card">
-              <h3>Stück-Details, Interpret &amp; Tags</h3>
-              <ProjectMetadataEditor
-                project={activeProject}
-                taxonomy={taxonomy}
-                onSave={async (patch) => {
-                  const { musical_key, difficulty, notes, voice_label, ...basePatch } = patch;
-                  forscoreStore.saveProjectMeta(activeProject.id, {
-                    musical_key,
-                    difficulty,
-                    notes,
-                    voice_label,
-                  });
-                  const updated = backendConnected
-                    ? await api.updateProject(activeProject.id, basePatch)
-                    : await localStore.updateProject(activeProject.id, basePatch);
-                  syncProject(updated);
-                  void refreshTaxonomy(backendConnected);
-                }}
-              />
-            </section>
-
-            {/* Lesezeichen / Stücke im Heft (for multi-page scores & books) */}
-            {activeProject.pages.length >= 2 && (
-              <section className="card">
-                <div className="row between wrap gap-2" style={{ marginBottom: '0.5rem' }}>
-                  <div>
-                    <h3>Lesezeichen / Stücke im Heft</h3>
-                    <span className="muted tiny">
-                      Markiere einzelne Stücke oder Sätze in einem mehrseitigen Notenheft für
-                      direkten Sprung beim Üben.
-                    </span>
-                  </div>
-                  <div className="row gap-1">
-                    <input
-                      ref={bookmarkCsvInputRef}
-                      type="file"
-                      accept=".csv,.txt"
-                      style={{ display: 'none' }}
-                      onChange={handleImportBookmarksCsv}
-                    />
-                    <button
-                      type="button"
-                      className="btn btn-secondary btn-xs"
-                      onClick={() => bookmarkCsvInputRef.current?.click()}
-                      title="Lesezeichen aus CSV-Liste (Titel;Startseite) importieren"
-                    >
-                      <Upload size={12} /> CSV Import
-                    </button>
-                    {bookmarks.length > 0 && (
-                      <button
-                        type="button"
-                        className="btn btn-secondary btn-xs"
-                        onClick={handleExportBookmarksCsv}
-                        title="Lesezeichen als CSV-Datei exportieren"
-                      >
-                        <Download size={12} /> CSV Export
-                      </button>
-                    )}
-                  </div>
-                </div>
-                <form className="row gap-1 wrap" onSubmit={handleAddBookmark}>
-                  <input
-                    type="text"
-                    placeholder="Titel / Satz (z. B. Allegro, Nr. 4)…"
-                    value={newBookmarkTitle}
-                    onChange={(e) => setNewBookmarkTitle(e.target.value)}
-                    style={{ flex: '1 1 180px' }}
-                  />
-                  <label className="row gap-1 tiny muted">
-                    Ab Seite
-                    <input
-                      type="number"
-                      min={1}
-                      max={activeProject.pages.length}
-                      value={newBookmarkPage}
-                      onChange={(e) =>
-                        setNewBookmarkPage(Math.max(1, parseInt(e.target.value, 10) || 1))
-                      }
-                      style={{ width: 64 }}
-                    />
-                  </label>
-                  <button
-                    type="submit"
-                    className="btn btn-secondary btn-sm"
-                    disabled={!newBookmarkTitle.trim()}
-                  >
-                    <Bookmark size={14} /> Merken
-                  </button>
-                </form>
-
-                {bookmarks.length > 0 && (
-                  <div className="bookmark-list">
-                    {bookmarks.map((bm) => (
-                      <div key={bm.id} className="bookmark-item">
-                        <button
-                          type="button"
-                          className="btn btn-secondary btn-xs"
-                          style={{ flex: 1, justifyContent: 'space-between' }}
-                          onClick={() => openProjectIn(activeProject, 'practice', bm.startPage - 1)}
-                        >
-                          <span className="row gap-1">
-                            <Bookmark size={13} className="text-sky" />
-                            <strong>{bm.title}</strong>
-                          </span>
-                          <span className="tiny muted">S. {bm.startPage} →</span>
-                        </button>
-                        <button
-                          type="button"
-                          className="btn-icon danger-hover"
-                          onClick={() => handleDeleteBookmark(bm.id)}
-                          title="Lesezeichen löschen"
-                        >
-                          <Trash2 size={13} />
-                        </button>
-                      </div>
-                    ))}
-                  </div>
-                )}
-              </section>
-            )}
-          </div>
-        </main>
-      )}
-
-      {/* ==================== VIEW 4: ÜBEN & ABSPIELEN (FIXIERTES LAYOUT!) ==================== */}
-      {activeTab === 'practice' && (
-        <main className="practice-shell">
-          {activeProject && (activeUrls.mergedXml || originalPages.length > 0) ? (
-            <ScorePreview
-              projectId={activeProject.id}
-              title={
-                activeProject.artist
-                  ? `${activeProject.name} – ${activeProject.artist}`
-                  : activeProject.name
-              }
-              musicXmlUrl={activeUrls.mergedXml}
-              midiUrl={activeUrls.mergedMidi}
-              originalPages={originalPages}
-              initialScanPageIdx={practiceStartPageIdx}
-              cacheKey={`${activeProject.updated_at}-practice`}
-              canSwitchProject={projects.length > 1}
-              onOpenProjectPicker={() => {
-                setDrawerSearch('');
-                setShowProjectPicker(true);
-              }}
-              onOpenDetails={() => safeSwitchTab('detail')}
-              onDirtyChange={setPracticeDirty}
-              invertSheet={uiPrefs.invertSheet}
-              onToggleInvertSheet={() => setUiPrefs((p) => ({ ...p, invertSheet: !p.invertSheet }))}
-              onSaveMusicXml={!backendConnected ? handleSaveCorrectedMusicXml : undefined}
-              onEditOriginalPage={
-                !backendConnected
-                  ? (pageId) => {
-                      const p = activeProject.pages.find((x) => x.id === pageId);
-                      if (p) void openPageImageEditor(p);
-                    }
-                  : undefined
-              }
-              setlistNav={
-                activeSetlist && activeSetlistIndex >= 0
-                  ? {
-                      name: activeSetlist.name,
-                      index: activeSetlistIndex,
-                      total: activeSetlistProjects.length,
-                      onPrev: () => {
-                        const prev = activeSetlistProjects[activeSetlistIndex - 1];
-                        if (prev) openProjectIn(prev, 'practice');
-                      },
-                      onNext: () => {
-                        const next = activeSetlistProjects[activeSetlistIndex + 1];
-                        if (next) openProjectIn(next, 'practice');
-                      },
-                      onExit: () => setActiveSetlistId(null),
-                    }
-                  : null
-              }
-            />
-          ) : (
-            <div className="view-scroll">
-              <div className="view-container">
-                <section className="card empty-state">
-                  <Headphones size={40} className="muted" />
-                  <h3>Kein Stück zum Üben geöffnet</h3>
-                  <p className="muted small">
-                    Wähle ein Stück aus deiner Bibliothek, starte einen neuen Scan oder importiere
-                    MusicXML.
-                  </p>
-                  <div className="row gap-2 wrap" style={{ justifyContent: 'center' }}>
-                    <button className="btn btn-primary" onClick={() => setActiveTab('library')}>
-                      <Library size={16} /> Zur Bibliothek
-                    </button>
-                    <button className="btn btn-secondary" onClick={() => setActiveTab('scan')}>
-                      <ScanLine size={16} /> Neuer Scan
-                    </button>
-                  </div>
-                </section>
-              </div>
             </div>
-          )}
-        </main>
+          </section>
+        </div>
       )}
 
-      {/* Mobile Bottom Tab Bar (Flex Footer — NEVER overlaps or causes outer scroll!) */}
-      <nav className="mobile-bottom-nav" aria-label="Mobile Navigation">
-        <button
-          className={activeTab === 'library' || activeTab === 'detail' ? 'active' : ''}
-          onClick={() => safeSwitchTab('library')}
-        >
-          <Library size={19} />
-          <span>Bibliothek</span>
-        </button>
-        <button
-          className={activeTab === 'scan' ? 'active' : ''}
-          onClick={() => safeSwitchTab('scan')}
-        >
-          <ScanLine size={19} />
-          <span>Neuer Scan</span>
-        </button>
-        <button
-          className={activeTab === 'practice' ? 'active' : ''}
-          onClick={() => safeSwitchTab('practice')}
-        >
-          <Headphones size={19} />
-          <span>Üben</span>
-        </button>
-      </nav>
-
-      {/* Slide-Over Library / Search / Bookmarks Drawer */}
-      {showProjectPicker && (
-        <div className="library-slide-backdrop" onClick={() => setShowProjectPicker(false)}>
-          <aside className="library-slide-drawer" onClick={(e) => e.stopPropagation()}>
-            <div className="modal-header">
-              <strong className="row gap-1">
-                <Library size={16} className="text-sky" /> Bibliothek &amp; Suche
-              </strong>
-              <button className="btn-icon" onClick={() => setShowProjectPicker(false)}>
+      {/* 4. DESIGN, NACHTMODUS & SYSTEM POP-UP */}
+      {activeOverlay === 'theme' && (
+        <div className="studio-sheet-backdrop" onClick={() => setActiveOverlay(null)}>
+          <section
+            className="studio-sheet-modal studio-scan-popup"
+            onClick={(e) => e.stopPropagation()}
+            aria-label="Design und System"
+          >
+            <div className="studio-sheet-header">
+              <div className="row gap-2">
+                <Palette size={18} className="text-sky" />
+                <h2>Studio-Design &amp; System</h2>
+              </div>
+              <button
+                type="button"
+                className="btn-icon"
+                onClick={() => setActiveOverlay(null)}
+                title="Schließen"
+              >
                 <X size={18} />
               </button>
             </div>
-            <div style={{ padding: '0.5rem 0.65rem', display: 'flex', flexDirection: 'column', gap: '0.45rem' }}>
-              <div className="search-box">
-                <Search size={14} className="muted" />
-                <input
-                  type="search"
-                  placeholder="Stück, Komponist, Tonart…"
-                  value={drawerSearch}
-                  onChange={(e) => setDrawerSearch(e.target.value)}
-                />
-              </div>
-              <div className="row gap-1 wrap">
-                <button
-                  type="button"
-                  className={`btn btn-secondary btn-xs ${drawerTab === 'all' ? 'active-chip' : ''}`}
-                  onClick={() => setDrawerTab('all')}
-                >
-                  Alle ({projects.length})
-                </button>
-                <button
-                  type="button"
-                  className={`btn btn-secondary btn-xs ${drawerTab === 'fav' ? 'active-chip' : ''}`}
-                  onClick={() => setDrawerTab('fav')}
-                >
-                  <Star size={12} /> Favoriten
-                </button>
-                {bookmarks.length > 0 && (
-                  <button
-                    type="button"
-                    className={`btn btn-secondary btn-xs ${drawerTab === 'bookmarks' ? 'active-chip' : ''}`}
-                    onClick={() => setDrawerTab('bookmarks')}
-                  >
-                    <Bookmark size={12} /> Heft ({bookmarks.length})
-                  </button>
-                )}
-              </div>
-            </div>
-            <div className="picker-list" style={{ flex: 1 }}>
-              {drawerTab === 'bookmarks' && activeProject ? (
-                bookmarks
-                  .filter(
-                    (b) =>
-                      !drawerSearch.trim() ||
-                      b.title.toLowerCase().includes(drawerSearch.trim().toLowerCase())
-                  )
-                  .map((bm) => (
+
+            <div className="studio-sheet-body">
+              <div>
+                <span className="tiny muted">Farbschema</span>
+                <div className="row gap-1 wrap" style={{ marginTop: '0.35rem' }}>
+                  {(
+                    [
+                      { id: 'obsidian', label: 'Obsidian' },
+                      { id: 'concert', label: 'Konzertsaal' },
+                      { id: 'daylight', label: 'Daylight' },
+                    ] as Array<{ id: UiThemeMode; label: string }>
+                  ).map((t) => (
                     <button
-                      key={bm.id}
+                      key={t.id}
                       type="button"
-                      className="picker-item"
-                      onClick={() => {
-                        openProjectIn(activeProject, 'practice', bm.startPage - 1);
-                        setShowProjectPicker(false);
-                      }}
+                      className={`btn btn-secondary btn-xs ${uiPrefs.theme === t.id ? 'active-chip' : ''}`}
+                      onClick={() => setUiPrefs((p) => ({ ...p, theme: t.id }))}
                     >
-                      <span className="row gap-1">
-                        <Bookmark size={14} className="text-sky" />
-                        <strong>{bm.title}</strong>
-                      </span>
-                      <span className="tiny muted">S. {bm.startPage}</span>
+                      {t.label}
                     </button>
-                  ))
-              ) : (
-                projects
-                  .filter((p) => (drawerTab === 'fav' ? !!p.favorite : true))
-                  .filter((p) => {
-                    const q = drawerSearch.trim().toLowerCase();
-                    if (!q) return true;
-                    return (
-                      p.name.toLowerCase().includes(q) ||
-                      (p.artist || '').toLowerCase().includes(q) ||
-                      (p.musical_key || '').toLowerCase().includes(q)
-                    );
-                  })
-                  .map((p) => {
-                    const isCurrent = activeProject?.id === p.id;
-                    return (
-                      <button
-                        key={p.id}
-                        type="button"
-                        className={`picker-item ${isCurrent ? 'active' : ''}`}
-                        onClick={() => {
-                          openProjectIn(p, 'practice');
-                          setShowProjectPicker(false);
-                        }}
-                      >
-                        <div style={{ minWidth: 0, textAlign: 'left' }}>
-                          <div className="truncate">
-                            <strong>{p.name}</strong>
-                          </div>
-                          <div className="tiny muted truncate">
-                            {p.artist || 'Unbekannter Interpret'}
-                            {p.has_merged_musicxml
-                              ? ` · ${p.total_measures} Takte`
-                              : ` · ${p.pages.length} S.`}
-                          </div>
-                        </div>
-                        {isCurrent && <CheckCircle2 size={16} className="text-sky" />}
-                      </button>
-                    );
-                  })
+                  ))}
+                </div>
+              </div>
+
+              <div>
+                <span className="tiny muted">Akzentfarbe</span>
+                <div className="row gap-2 wrap" style={{ marginTop: '0.35rem' }}>
+                  {(
+                    [
+                      { id: 'emerald', hex: '#34d399', label: 'Smaragd' },
+                      { id: 'gold', hex: '#d4a259', label: 'Messing' },
+                      { id: 'sky', hex: '#38bdf8', label: 'Blau' },
+                      { id: 'violet', hex: '#a78bfa', label: 'Violett' },
+                      { id: 'coral', hex: '#fb7185', label: 'Koralle' },
+                    ] as Array<{ id: UiAccentId; hex: string; label: string }>
+                  ).map((ac) => (
+                    <button
+                      key={ac.id}
+                      type="button"
+                      title={ac.label}
+                      onClick={() => setUiPrefs((p) => ({ ...p, accent: ac.id }))}
+                      style={{
+                        width: 24,
+                        height: 24,
+                        borderRadius: '50%',
+                        backgroundColor: ac.hex,
+                        border:
+                          uiPrefs.accent === ac.id
+                            ? '2.5px solid #fff'
+                            : '1px solid rgba(148,163,184,0.45)',
+                        cursor: 'pointer',
+                      }}
+                      aria-label={ac.label}
+                    />
+                  ))}
+                </div>
+              </div>
+
+              <button
+                type="button"
+                className={`btn btn-secondary btn-sm ${uiPrefs.invertSheet ? 'active-chip' : ''}`}
+                onClick={() => setUiPrefs((p) => ({ ...p, invertSheet: !p.invertSheet }))}
+                style={{ justifyContent: 'center' }}
+              >
+                {uiPrefs.invertSheet ? <Sun size={15} /> : <Moon size={15} />}
+                Notenblatt invertieren (OLED Nachtmodus)
+              </button>
+
+              {installPrompt && (
+                <button
+                  type="button"
+                  className="btn btn-primary btn-sm"
+                  onClick={handleInstallPwa}
+                >
+                  <Smartphone size={15} /> App installieren
+                </button>
               )}
+
+              <div className="card" style={{ marginTop: '0.35rem' }}>
+                <div className="row gap-2 small" style={{ marginBottom: '0.45rem' }}>
+                  <Globe size={15} className="text-sky" />
+                  <span>
+                    {backendConnected
+                      ? 'Verbunden mit lokalem Backend.'
+                      : isTauriNative()
+                        ? 'Native Erkennungs-Engine (Rust + ONNX) aktiv.'
+                        : 'Browser-Modus aktiv. Optional Backend verbinden:'}
+                  </span>
+                </div>
+                <form onSubmit={handleSaveBackendUrl} className="row gap-2 wrap">
+                  <input
+                    type="url"
+                    placeholder="Leer = Lokal/Nativ, oder http://localhost:8000"
+                    value={backendUrlInput}
+                    onChange={(e) => setBackendUrlInput(e.target.value)}
+                    className="url-input"
+                    style={{ flex: 1, padding: '0.35rem 0.6rem', fontSize: '0.82rem' }}
+                  />
+                  <button type="submit" className="btn btn-primary btn-xs">
+                    Speichern
+                  </button>
+                </form>
+              </div>
             </div>
-            <div style={{ padding: '0.55rem 0.65rem', borderTop: '1px solid var(--border)' }} className="row gap-1">
-              <button
-                type="button"
-                className="btn btn-secondary btn-xs"
-                style={{ flex: 1 }}
-                onClick={() => {
-                  setShowProjectPicker(false);
-                  safeSwitchTab('library');
-                }}
-              >
-                <Library size={13} /> Alle verwalten
-              </button>
-              <button
-                type="button"
-                className="btn btn-primary btn-xs"
-                onClick={() => {
-                  setShowProjectPicker(false);
-                  setCameraMode('new');
-                }}
-              >
-                <Camera size={13} /> Scan
-              </button>
-            </div>
-          </aside>
+          </section>
         </div>
       )}
 

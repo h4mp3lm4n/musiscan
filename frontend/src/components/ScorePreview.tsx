@@ -51,6 +51,8 @@ import {
   Moon,
   Sun,
   Library,
+  Camera,
+  Palette,
 } from 'lucide-react';
 import { api } from '../api';
 import { DEFAULT_ANNOTATION_LAYERS, MAX_ANNOTATION_LAYERS, forscoreStore } from '../browser/forscoreStore';
@@ -262,6 +264,9 @@ interface ScorePreviewProps {
   cacheKey: string;
   canSwitchProject?: boolean;
   onOpenProjectPicker?: () => void;
+  onOpenLibrary?: () => void;
+  onOpenScanMenu?: () => void;
+  onOpenThemeMenu?: () => void;
   onOpenDetails?: () => void;
   onSaveMusicXml?: (xmlText: string) => Promise<void>;
   onEditOriginalPage?: (pageId: string) => void;
@@ -369,6 +374,9 @@ export const ScorePreview: React.FC<ScorePreviewProps> = ({
   cacheKey,
   canSwitchProject = false,
   onOpenProjectPicker,
+  onOpenLibrary,
+  onOpenScanMenu,
+  onOpenThemeMenu,
   onOpenDetails,
   onSaveMusicXml,
   onEditOriginalPage,
@@ -434,10 +442,9 @@ export const ScorePreview: React.FC<ScorePreviewProps> = ({
   const [halfPageMode, setHalfPageMode] = useState(false);
   const [halfPageSplit, setHalfPageSplit] = useState(false);
   const [isFullscreen, setIsFullscreen] = useState(false);
-  const [fsChromeVisible, setFsChromeVisible] = useState(true);
-  const [showAudioSettings, setShowAudioSettings] = useState(false);
-  const [showVoiceMixer, setShowVoiceMixer] = useState(false);
-  const [showNoteFix, setShowNoteFix] = useState(false);
+  const [chromeHidden, setChromeHidden] = useState(false);
+  const [activePopup, setActivePopup] = useState<null | 'player' | 'tools' | 'pen' | 'editor'>(null);
+  const [playerSubTab, setPlayerSubTab] = useState<'playback' | 'mixer'>('playback');
   const [showKeyboardRoll, setShowKeyboardRoll] = useState(false);
   const [staffTracks, setStaffTracks] = useState<StaffTrackInfo[]>([]);
   const audibleStaffKeysRef = useRef<Set<number>>(new Set());
@@ -512,7 +519,6 @@ export const ScorePreview: React.FC<ScorePreviewProps> = ({
       : DEFAULT_ANNOTATION_LAYERS.map((l) => ({ ...l }))
   );
   const [activeLayer, setActiveLayer] = useState<number>(1);
-  const [showLayerPanel, setShowLayerPanel] = useState(false);
   const [pendingDeleteLayerId, setPendingDeleteLayerId] = useState<number | null>(null);
   const undoStackRef = useRef<Array<{ kind: 'stroke' | 'stamp' | 'link'; id: string }>>([]);
   const isLayerVisible = (layerId?: number) =>
@@ -645,7 +651,7 @@ export const ScorePreview: React.FC<ScorePreviewProps> = ({
     setTransposeSemitones(0);
     setEmphasizedStaffKey(null);
     setPracticeTargetStaffKey(null);
-    setShowNoteFix(false);
+    setActivePopup(null);
     setSelectedNoteIdx(null);
     setDrawTool('off');
     setActiveStroke(null);
@@ -659,7 +665,6 @@ export const ScorePreview: React.FC<ScorePreviewProps> = ({
         : DEFAULT_ANNOTATION_LAYERS.map((l) => ({ ...l }));
       setLayers(nextLayers);
       setActiveLayer(nextLayers[0]?.id ?? 1);
-      setShowLayerPanel(false);
       setPendingDeleteLayerId(null);
       undoStackRef.current = [];
     }
@@ -742,7 +747,7 @@ export const ScorePreview: React.FC<ScorePreviewProps> = ({
     const onFsChange = () => {
       if (!document.fullscreenElement && isFullscreen) {
         setIsFullscreen(false);
-        setFsChromeVisible(true);
+        setChromeHidden(false);
       }
     };
     document.addEventListener('fullscreenchange', onFsChange);
@@ -752,7 +757,7 @@ export const ScorePreview: React.FC<ScorePreviewProps> = ({
   const toggleFullscreen = async () => {
     const next = !isFullscreen;
     setIsFullscreen(next);
-    setFsChromeVisible(!next);
+    setChromeHidden(next);
     try {
       if (next && stageRef.current?.requestFullscreen) {
         await stageRef.current.requestFullscreen();
@@ -1128,7 +1133,9 @@ export const ScorePreview: React.FC<ScorePreviewProps> = ({
     setLoopEndIdx(null);
     setLoopEnabled(false);
     setStaffTracks([]);
-    setShowVoiceMixer(false);
+    if (playerSubTab === 'mixer') {
+      setPlayerSubTab('playback');
+    }
 
     if (!musicXmlUrl || displayMode === 'scan' || !containerRef.current) return;
 
@@ -2211,7 +2218,7 @@ export const ScorePreview: React.FC<ScorePreviewProps> = ({
 
   // Sync 1-Click OMR Measure Notes when editor is open
   useEffect(() => {
-    if (!showNoteFix || !rawXmlRef.current) {
+    if (activePopup !== 'editor' || !rawXmlRef.current) {
       setFixNotes([]);
       return;
     }
@@ -2220,7 +2227,7 @@ export const ScorePreview: React.FC<ScorePreviewProps> = ({
     if (selectedNoteIdx !== null && selectedNoteIdx >= list.length) {
       setSelectedNoteIdx(list.length > 0 ? 0 : null);
     }
-  }, [showNoteFix, fixMeasure, musicXmlUrl, cacheKey]);
+  }, [activePopup, fixMeasure, musicXmlUrl, cacheKey]);
 
   const handleApplyNoteFix = async (action: MeasureNoteEditAction) => {
     if (!rawXmlRef.current || selectedNoteIdx === null || !onSaveMusicXml || savingFix) return;
@@ -2269,10 +2276,52 @@ export const ScorePreview: React.FC<ScorePreviewProps> = ({
     rawXmlRef.current = orig;
     setDraftXml(null);
     setUnsavedXmlDirty(false);
-    if (showNoteFix) {
+    if (activePopup === 'editor') {
       setFixNotes(listMeasureNotesFromXml(orig, fixMeasure));
     }
     await rerenderXmlTextInOsmd(orig, fixMeasure);
+  };
+
+  const guardDiscardUnsavedEditor = (): boolean => {
+    if (unsavedXmlDirty) {
+      if (!window.confirm('Ungespeicherte Notenänderungen verwerfen?')) return false;
+      void handleDiscardDraftXml();
+    }
+    return true;
+  };
+
+  const switchDisplayMode = (nextMode: DisplayMode) => {
+    if (activePopup === 'editor' && nextMode === 'scan' && !guardDiscardUnsavedEditor()) {
+      return;
+    }
+    if (nextMode === 'scan' && activePopup === 'editor') {
+      setActivePopup(null);
+    }
+    setDisplayMode(nextMode);
+  };
+
+  const toggleStudioPopup = (target: 'player' | 'tools' | 'pen' | 'editor') => {
+    if (activePopup === 'editor' && target !== 'editor' && !guardDiscardUnsavedEditor()) {
+      return;
+    }
+    if (activePopup === target) {
+      if (target === 'editor' && !guardDiscardUnsavedEditor()) return;
+      if (target === 'pen') setDrawTool('off');
+      setActivePopup(null);
+      return;
+    }
+    if (target === 'editor') {
+      setDisplayMode('score');
+      setFixMeasure(currentMeasure);
+      setSelectedNoteIdx(0);
+      seekToMeasure(currentMeasure);
+    }
+    if (target === 'pen') {
+      setDrawTool((cur) => (cur === 'off' ? 'red' : cur));
+    } else if (drawTool !== 'off') {
+      setDrawTool('off');
+    }
+    setActivePopup(target);
   };
 
   const playPreviewMidiKey = (midi: number) => {
@@ -2594,11 +2643,13 @@ export const ScorePreview: React.FC<ScorePreviewProps> = ({
       ? staffTracks.find((t) => t.staffKey === practiceTargetStaffKey)?.label
       : staffTracks.find((t) => t.muted)?.label;
 
+  const openLibraryAction = onOpenLibrary ?? onOpenProjectPicker;
+
   return (
     <div
       ref={stageRef}
-      className={`practice-stage ${isFullscreen ? 'is-fullscreen' : ''} ${
-        isFullscreen && !fsChromeVisible ? 'fs-chrome-hidden' : ''
+      className={`practice-stage sheet-first-stage ${isFullscreen ? 'is-fullscreen' : ''} ${
+        chromeHidden ? 'stage-chrome-hidden' : ''
       }`}
     >
       {beatFlash && (
@@ -2608,1613 +2659,205 @@ export const ScorePreview: React.FC<ScorePreviewProps> = ({
           aria-hidden="true"
         />
       )}
-      {isFullscreen && !fsChromeVisible && (
+      {chromeHidden && (
         <div className="fs-floating-toggle">
           <button
             type="button"
             className="btn btn-secondary btn-xs"
-            onClick={() => setFsChromeVisible(true)}
-            title="Menüleisten im Vollbild einblenden"
+            onClick={() => setChromeHidden(false)}
+            title="Menü-Leisten wieder einblenden"
           >
             <SlidersHorizontal size={13} /> Menü
           </button>
-          <button
-            type="button"
-            className="btn btn-secondary btn-xs"
-            onClick={() => void toggleFullscreen()}
-            title="Vollbild beenden"
-          >
-            <Minimize2 size={13} />
-          </button>
-        </div>
-      )}
-      {/* Ultra-Compact Pinned Controls */}
-      <div className="stage-controls">
-        {/* Optional forScore-style Setlist Bar */}
-        {setlistNav && (
-          <div className="setlist-practice-bar">
+          {isFullscreen && (
             <button
               type="button"
-              className="btn-icon"
-              disabled={setlistNav.index <= 0}
-              onClick={setlistNav.onPrev}
-              title="Vorheriges Stück in Setlist"
+              className="btn btn-secondary btn-xs"
+              onClick={() => void toggleFullscreen()}
+              title="Vollbild beenden"
             >
-              <ChevronLeft size={15} />
+              <Minimize2 size={13} />
             </button>
-            <span className="tiny truncate">
-              Setlist: <strong>{setlistNav.name}</strong> ({setlistNav.index + 1}/{setlistNav.total})
-            </span>
-            <div className="row gap-1">
-              <button
-                type="button"
-                className="btn-icon"
-                disabled={setlistNav.index >= setlistNav.total - 1}
-                onClick={setlistNav.onNext}
-                title="Nächstes Stück in Setlist"
-              >
-                <ChevronRight size={15} />
-              </button>
-              <button
-                type="button"
-                className="btn-icon"
-                onClick={setlistNav.onExit}
-                title="Setlist-Modus verlassen"
-              >
-                <X size={13} />
-              </button>
-            </div>
-          </div>
-        )}
+          )}
+        </div>
+      )}
 
-        {/* Row 1: Clickable Piece Switcher + View Mode + Zoom + Fullscreen */}
-        <div className="stage-row-top">
-          <div className="row gap-1" style={{ minWidth: 0, flex: '1 1 auto' }}>
-            {canSwitchProject && onOpenProjectPicker ? (
+      {/* Minimal Floating Top Pill (Obsidian Glass) */}
+      {!chromeHidden && (
+        <div className="sheet-top-stack">
+          <div className="sheet-top-pill">
+            {openLibraryAction ? (
               <button
                 type="button"
-                className="piece-picker-btn"
-                onClick={onOpenProjectPicker}
-                title="Anderes Stück wählen"
+                className="sheet-title-btn"
+                onClick={openLibraryAction}
+                title="Bibliothek & Stückauswahl öffnen"
               >
                 <span className="truncate">{title}</span>
-                <ChevronDown size={15} style={{ flexShrink: 0 }} />
+                <ChevronDown size={14} style={{ flexShrink: 0 }} />
               </button>
             ) : (
-              <div className="stage-title truncate" title={title}>
-                <strong>{title}</strong>
+              <div className="sheet-title-btn" title={title}>
+                <strong className="truncate">{title}</strong>
               </div>
             )}
-            {onOpenDetails && !isFullscreen && (
-              <button
-                type="button"
-                className="btn-icon"
-                onClick={onOpenDetails}
-                title="Seiten & Projekt-Details öffnen"
-              >
-                <FileText size={15} />
-              </button>
-            )}
-          </div>
 
-          <div className="row gap-1">
-            {/* View Mode Switcher */}
-            <div className="segmented">
+            <span className="sheet-progress-chip">
+              {displayMode === 'scan' && originalPages.length > 0
+                ? `S.${scanPageIdx + 1}/${originalPages.length}`
+                : totalMeasures > 0
+                  ? `T.${currentMeasure}/${totalMeasures}`
+                  : hasOriginal
+                    ? `${originalPages.length} S.`
+                    : 'Noten'}
+            </span>
+
+            <div className="segmented sheet-mode-tabs">
               <button
                 type="button"
-                className={displayMode === 'score' ? 'active' : ''}
-                onClick={() => setDisplayMode('score')}
+                className={displayMode === 'score' && activePopup !== 'editor' ? 'active' : ''}
+                onClick={() => switchDisplayMode('score')}
                 disabled={!musicXmlUrl}
                 title="Notensatz (MusicXML)"
               >
-                <Music size={14} /> <span className="hide-xs">Noten</span>
+                <Music size={13} /> <span className="hide-xs">Noten</span>
               </button>
               {hasOriginal && (
                 <button
                   type="button"
                   className={displayMode === 'scan' ? 'active' : ''}
-                  onClick={() => setDisplayMode('scan')}
+                  onClick={() => switchDisplayMode('scan')}
                   title="Original-Vorlage (Bild / PDF)"
                 >
-                  <FileText size={14} /> <span className="hide-xs">Vorlage</span>
+                  <FileText size={13} /> <span className="hide-xs">Vorlage</span>
+                </button>
+              )}
+              {musicXmlUrl && onSaveMusicXml && (
+                <button
+                  type="button"
+                  className={activePopup === 'editor' ? 'active' : ''}
+                  onClick={() => toggleStudioPopup('editor')}
+                  title="Noten-Editor & Takt-Korrektur"
+                >
+                  <Wrench size={13} />
+                  <span className="hide-xs">Editor{unsavedXmlDirty ? ' •' : ''}</span>
                 </button>
               )}
               {hasOriginal && musicXmlUrl && (
                 <button
                   type="button"
                   className={`hide-sm ${displayMode === 'split' ? 'active' : ''}`}
-                  onClick={() => setDisplayMode('split')}
+                  onClick={() => switchDisplayMode('split')}
                   title="Vorlage & Notensatz nebeneinander"
                 >
-                  <Columns2 size={14} /> Vergleich
+                  <Columns2 size={13} /> <span className="hide-md">Vergleich</span>
                 </button>
               )}
             </div>
 
-            {/* Compact Zoom */}
-            <div className="zoom-group">
-              <button className="btn-icon" onClick={() => nudgeZoom(-0.1)} title="Verkleinern">
-                <ZoomOut size={14} />
-              </button>
-              <select
-                className="zoom-select hide-xs"
-                value={
-                  displayMode === 'scan'
-                    ? scanZoom <= 1.01
-                      ? 'auto'
-                      : String(scanZoom)
-                    : zoomMode === 'auto'
-                      ? 'auto'
-                      : String(zoom)
-                }
-                onChange={(e) => handleZoomSelect(e.target.value)}
-                title="Zoomstufe wählen"
-              >
-                <option value="auto">
-                  Auto ({Math.round((displayMode === 'scan' ? scanZoom : zoom) * 100)}%)
-                </option>
-                {ZOOM_PRESETS.map((p) => (
-                  <option key={p} value={String(p)}>
-                    {Math.round(p * 100)}%
-                  </option>
-                ))}
-              </select>
-              <button className="btn-icon" onClick={() => nudgeZoom(0.1)} title="Vergrößern">
-                <ZoomIn size={14} />
-              </button>
-            </div>
-
-            {projectId && (
+            {onOpenDetails && (
               <button
                 type="button"
-                className={`btn btn-secondary btn-xs ${drawTool !== 'off' ? 'active-chip' : ''}`}
-                onClick={() => setDrawTool((t) => (t === 'off' ? 'red' : 'off'))}
-                title="Fingersätze, Stempel, Text, Sprunglinks & Markierungen ins Blatt zeichnen"
+                className="sheet-icon-btn"
+                onClick={onOpenDetails}
+                title="Projekt-Details, Seiten, Infos & Export"
               >
-                <PenTool size={14} />
-                {annotations.length + stamps.length > 0 && (
-                  <span className="tiny">{annotations.length + stamps.length}</span>
-                )}
+                <FileText size={15} />
               </button>
             )}
-            {projectId && drawTool === 'off' && annotations.length + stamps.length > 0 && (
-              <button
-                type="button"
-                className={`btn btn-secondary btn-xs ${
-                  showLayerPanel || layers.some((l) => !l.visible) ? 'active-chip' : ''
-                }`}
-                onClick={() => setShowLayerPanel((v) => !v)}
-                title="Annotations-Ebenen ein-/ausblenden"
-              >
-                {layers.some((l) => !l.visible) ? <EyeOff size={14} /> : <Eye size={14} />}
-              </button>
-            )}
-
-            {musicXmlUrl && displayMode !== 'scan' && (
-              <button
-                type="button"
-                className={`btn btn-secondary btn-xs ${showKeyboardRoll ? 'active-chip' : ''}`}
-                onClick={() => setShowKeyboardRoll((v) => !v)}
-                title="Einblendbare Klaviatur (Playback & MIDI-In)"
-              >
-                <Piano size={14} />
-              </button>
-            )}
-
-            {/* Fullscreen Button (works for BOTH Notensatz & Original-Vorlage!) */}
-            <button
-              className="btn btn-secondary btn-xs"
-              onClick={() => void toggleFullscreen()}
-              title={isFullscreen ? 'Vollbild beenden' : 'Vollbild maximieren'}
-            >
-              {isFullscreen ? <Minimize2 size={15} /> : <Maximize2 size={15} />}
-              <span className="hide-sm">{isFullscreen ? 'Beenden' : 'Vollbild'}</span>
-            </button>
           </div>
-        </div>
 
-        {/* Row 2 (Score mode): Play + Seekable Scrubber + A-B Practice Loop + Settings Toggle */}
-        {musicXmlUrl && displayMode !== 'scan' && (
-          <div className="audio-bar">
-            <div className="row gap-1">
+          {setlistNav && (
+            <div className="setlist-practice-bar">
               <button
-                className={`btn ${isPlaying || countInBeat !== null ? 'btn-secondary' : 'btn-primary'} btn-xs`}
-                onClick={() => void handlePlayPause()}
-                disabled={audioLoading || loading || stepCount === 0}
-                title={isPlaying || countInBeat !== null ? 'Pause' : 'Abspielen'}
-              >
-                {audioLoading ? (
-                  <Loader2 size={15} className="spin" />
-                ) : isPlaying || countInBeat !== null ? (
-                  <Pause size={15} />
-                ) : (
-                  <Play size={15} />
-                )}
-                <span className="hide-xs">
-                  {countInBeat !== null
-                    ? `Vorz. ${countInBeat}`
-                    : isPlaying
-                      ? 'Pause'
-                      : 'Play'}
-                </span>
-              </button>
-
-              <button
+                type="button"
                 className="btn-icon"
-                onClick={() => stopPlayback(true)}
-                disabled={stepCount === 0}
-                title="Zurück zum Start (bzw. Marker A)"
+                disabled={setlistNav.index <= 0}
+                onClick={setlistNav.onPrev}
+                title="Vorheriges Stück in Setlist"
               >
-                <RotateCcw size={14} />
+                <ChevronLeft size={15} />
               </button>
-            </div>
-
-            {/* Interactive Seekable Progress & A-B Range Scrubber */}
-            <div className="scrubber-wrap">
-              <div className="scrubber-track">
-                {loopStartPct !== null && loopEndPct !== null && (
-                  <div
-                    className={`scrubber-loop-band ${loopEnabled ? 'active' : ''}`}
-                    style={{
-                      left: `${loopStartPct}%`,
-                      width: `${Math.max(1, loopEndPct - loopStartPct)}%`,
-                    }}
-                  />
-                )}
-                <div className="scrubber-fill" style={{ width: `${progressPct}%` }} />
-                {loopStartPct !== null && (
-                  <div className="scrubber-pin pin-a" style={{ left: `${loopStartPct}%` }} />
-                )}
-                {loopEndPct !== null && (
-                  <div className="scrubber-pin pin-b" style={{ left: `${loopEndPct}%` }} />
-                )}
-                <input
-                  type="range"
-                  className="scrubber-input"
-                  min={0}
-                  max={maxStepIdx}
-                  value={currentStepIdx}
-                  disabled={stepCount <= 1}
-                  onChange={(e) => seekToStep(parseInt(e.target.value, 10))}
-                  aria-label="Abspielposition versetzen"
-                />
-              </div>
-              {showMeasureJump ? (
-                <form
-                  className="measure-jump-form"
-                  onSubmit={(e) => {
-                    e.preventDefault();
-                    seekToMeasure(parseInt(measureJumpInput, 10) || 1);
-                  }}
-                >
-                  <input
-                    type="number"
-                    min={1}
-                    max={Math.max(1, totalMeasures)}
-                    value={measureJumpInput}
-                    onChange={(e) => setMeasureJumpInput(e.target.value)}
-                    autoFocus
-                    aria-label="Ziel-Takt"
-                  />
-                  <button type="submit" className="ab-btn set">
-                    Los
-                  </button>
-                  <button
-                    type="button"
-                    className="ab-btn"
-                    onClick={() => setShowMeasureJump(false)}
-                  >
-                    <X size={11} />
-                  </button>
-                </form>
-              ) : (
-                <button
-                  type="button"
-                  className="tiny muted audio-time measure-jump-btn"
-                  onClick={() => {
-                    setMeasureJumpInput(String(currentMeasure));
-                    setShowMeasureJump(true);
-                  }}
-                  disabled={totalMeasures === 0}
-                  title="Direkt zu einem Takt springen"
-                >
-                  T.{currentMeasure}
-                  {totalMeasures > 0 ? `/${totalMeasures}` : ''} · {formatTime(elapsedSec)}
-                  <span className="hide-xs">/{totalSec > 0 ? formatTime(totalSec) : '--:--'}</span>
-                </button>
-              )}
-            </div>
-
-            {/* Compact A-B Practice Loop Controls */}
-            <div className="ab-loop-group" title="Übe-Bereich mit Start- (A) und End-Marker (B)">
-              <button
-                type="button"
-                className={`ab-btn ${loopStartIdx !== null ? 'set' : ''}`}
-                onClick={handleSetLoopStart}
-                disabled={stepCount === 0}
-                title="Start-Marker A auf aktuelle Position setzen"
-              >
-                A{loopStartMeasure ? `:${loopStartMeasure}` : ''}
-              </button>
-              <button
-                type="button"
-                className={`ab-btn ${loopEndIdx !== null ? 'set' : ''}`}
-                onClick={handleSetLoopEnd}
-                disabled={stepCount === 0}
-                title="End-Marker B auf aktuelle Position setzen"
-              >
-                B{loopEndMeasure ? `:${loopEndMeasure}` : ''}
-              </button>
-              {(loopStartIdx !== null || loopEndIdx !== null) && (
-                <>
-                  <button
-                    type="button"
-                    className={`ab-btn ${loopEnabled ? 'loop-on' : ''}`}
-                    onClick={() => setLoopEnabled((v) => !v)}
-                    title={loopEnabled ? 'Schleife deaktivieren' : 'A–B Schleife aktivieren'}
-                  >
-                    <Repeat size={12} />
-                  </button>
-                  <button
-                    type="button"
-                    className={`ab-btn ${tempoRampOn ? 'loop-on' : ''}`}
-                    onClick={() => setTempoRampOn((v) => !v)}
-                    title="Auto-Tempo-Trainer: Steigert Tempo je Loop-Durchgang um +5 BPM"
-                  >
-                    <TrendingUp size={12} />
-                  </button>
-                  <button
-                    type="button"
-                    className="ab-btn"
-                    onClick={handleClearLoop}
-                    title="Marker A/B löschen"
-                  >
-                    <X size={12} />
-                  </button>
-                </>
-              )}
-            </div>
-
-            {/* Voices / Hands Toggle (Choir SATB, Vocal+Piano, Piano RH/LH one-hand practice) */}
-            <button
-              type="button"
-              className={`btn btn-secondary btn-xs ${micActive ? 'active-chip' : ''}`}
-              onClick={() => void toggleMicPitchTracker()}
-              title="Mikrofon Pitch-Tracking: prüft Stimmgenauigkeit live"
-            >
-              {micActive ? <Mic size={13} /> : <MicOff size={13} />}
-              <span className="hide-sm tiny">Pitch</span>
-            </button>
-            {staffTracks.length >= 2 && (
-              <button
-                type="button"
-                className={`btn btn-secondary btn-xs ${
-                  showVoiceMixer || staffTracks.some((t) => !t.visible || t.muted)
-                    ? 'active-chip'
-                    : ''
-                }`}
-                onClick={() => {
-                  setShowVoiceMixer((v) => !v);
-                  setShowAudioSettings(false);
-                }}
-                title="Stimmen & Hände ein-/ausblenden oder stummschalten (Chor & einhändiges Üben)"
-              >
-                <Layers size={13} />
-                <span className="hide-xs tiny">Stimmen</span>
-                {staffTracks.some((t) => !t.visible || t.muted) && (
-                  <span className="tiny">
-                    {staffTracks.filter((t) => t.visible && !t.muted).length}/{staffTracks.length}
-                  </span>
-                )}
-              </button>
-            )}
-
-            {onSaveMusicXml && (
-              <button
-                type="button"
-                className={`btn btn-secondary btn-xs ${showNoteFix || unsavedXmlDirty ? 'active-chip' : ''}`}
-                onClick={() => {
-                  if (showNoteFix && unsavedXmlDirty) {
-                    if (!window.confirm('Ungespeicherte Notenänderungen verwerfen?')) return;
-                    void handleDiscardDraftXml();
-                    setShowNoteFix(false);
-                    return;
-                  }
-                  const next = !showNoteFix;
-                  if (next) {
-                    setFixMeasure(currentMeasure);
-                    setSelectedNoteIdx(0);
-                    seekToMeasure(currentMeasure);
-                    setShowAudioSettings(false);
-                    setShowVoiceMixer(false);
-                  }
-                  setShowNoteFix(next);
-                }}
-                title="Erkannte Noten im Takt korrigieren (Änderungen vor Speichern prüfen)"
-              >
-                <Wrench size={13} />
-                <span className="hide-xs tiny">
-                  Korrektur{unsavedXmlDirty ? ' •' : ''}
-                </span>
-              </button>
-            )}
-
-            {/* Toggle BPM / Instrument / Transposition / Proben / Export drawer */}
-            <button
-              type="button"
-              className={`btn btn-secondary btn-xs ${
-                showAudioSettings || transposeSemitones !== 0 || tunerActive || metronomeOn || countInOn
-                  ? 'active-chip'
-                  : ''
-              }`}
-              onClick={() => {
-                setShowAudioSettings((v) => !v);
-                setShowVoiceMixer(false);
-                setShowNoteFix(false);
-              }}
-              title="Tempo, Transposition, Metronom, Stimmton, Instrument & Export"
-            >
-              <SlidersHorizontal size={13} />
-              <span className="tiny">
-                {bpm}
-                {transposeSemitones !== 0
-                  ? ` · ${transposeSemitones > 0 ? `+${transposeSemitones}` : transposeSemitones}`
-                  : ''}
+              <span className="tiny truncate">
+                Setlist: <strong>{setlistNav.name}</strong> ({setlistNav.index + 1}/{setlistNav.total})
               </span>
-            </button>
-          </div>
-        )}
-
-        {/* Collapsible Voice / Hand Mixer (Overlay Widget: Hide, Mute, Mic-Practice, MIDI Route, Instrument, Volume) */}
-        {musicXmlUrl && displayMode !== 'scan' && showVoiceMixer && staffTracks.length >= 2 && (
-          <div className="voice-mixer-drawer studio-overlay-sheet">
-            <div className="row between gap-1">
-              <strong className="tiny row gap-1">
-                <Layers size={13} className="text-sky" /> Stimmen-Mixer &amp; Routing
-              </strong>
-              <button
-                type="button"
-                className="btn-icon"
-                onClick={() => setShowVoiceMixer(false)}
-                title="Mixer schließen"
-              >
-                <X size={14} />
-              </button>
-            </div>
-            <div className="voice-mixer-list">
-              {staffTracks.map((tr) => {
-                const visibleCount = staffTracks.filter((x) => x.visible).length;
-                const isLastVisible = tr.visible && visibleCount <= 1;
-                const isSolo =
-                  tr.visible &&
-                  !tr.muted &&
-                  staffTracks.every((x) => x.staffKey === tr.staffKey || x.muted || !x.visible);
-                const isEmph = emphasizedStaffKey === tr.staffKey;
-                const isPracticeMic = practiceTargetStaffKey === tr.staffKey;
-                return (
-                  <div
-                    key={tr.staffKey}
-                    className={`voice-pill ${!tr.visible ? 'is-hidden' : tr.muted ? 'is-muted' : ''}`}
-                  >
-                    <span className="voice-pill-name">{tr.label}</span>
-                    <button
-                      type="button"
-                      className={`voice-pill-btn ${tr.visible ? 'on' : ''}`}
-                      disabled={isLastVisible}
-                      onClick={() => handleToggleTrackVisible(tr.staffKey)}
-                      title={
-                        isLastVisible
-                          ? 'Mindestens eine Stimme muss sichtbar bleiben'
-                          : tr.visible
-                            ? `${tr.label} im Notenbild ausblenden`
-                            : `${tr.label} im Notenbild einblenden`
-                      }
-                    >
-                      {tr.visible ? <Eye size={13} /> : <EyeOff size={13} />}
-                    </button>
-                    <button
-                      type="button"
-                      className={`voice-pill-btn ${tr.visible && !tr.muted ? 'on' : ''}`}
-                      disabled={!tr.visible}
-                      onClick={() => handleToggleTrackMute(tr.staffKey)}
-                      title={
-                        tr.muted
-                          ? `${tr.label} beim Abspielen einschalten`
-                          : `${tr.label} beim Abspielen stummschalten`
-                      }
-                    >
-                      {tr.visible && !tr.muted ? <Volume2 size={13} /> : <VolumeX size={13} />}
-                    </button>
-                    <button
-                      type="button"
-                      className={`voice-pill-btn ${isPracticeMic ? 'solo-on' : ''}`}
-                      onClick={() => handleTogglePracticeVoice(tr.staffKey)}
-                      title={`Stimme „${tr.label}“ stummschalten & per Mikrofon üben`}
-                    >
-                      <Mic size={12} />
-                    </button>
-                    <button
-                      type="button"
-                      className={`voice-pill-btn solo ${isSolo ? 'solo-on' : ''}`}
-                      onClick={() => handleSoloTrack(tr.staffKey)}
-                      title={isSolo ? 'Solo aufheben (alle Stimmen an)' : `Nur ${tr.label} anhören (Solo)`}
-                    >
-                      S
-                    </button>
-                    <button
-                      type="button"
-                      className={`voice-pill-btn ${isEmph ? 'emph-on' : ''}`}
-                      onClick={() => handleEmphasizeTrack(tr.staffKey)}
-                      title={`${tr.label} laut hervorheben, übrige Stimmen leise als Begleitung`}
-                    >
-                      <Star size={12} fill={isEmph ? 'currentColor' : 'none'} />
-                    </button>
-                    <button
-                      type="button"
-                      className="voice-pill-btn"
-                      onClick={() => handleDownloadPartXml(tr)}
-                      title={`Stimmen-Auszug (${tr.label}) als MusicXML herunterladen`}
-                    >
-                      <Download size={12} />
-                    </button>
-                    <select
-                      className="voice-inst-select"
-                      value={tr.instrument}
-                      onChange={(e) =>
-                        handleSetTrackInstrument(tr.staffKey, e.target.value as InstrumentId)
-                      }
-                      title={`Klang-Instrument für ${tr.label}`}
-                    >
-                      {INSTRUMENT_GROUPS.map((grp) => (
-                        <optgroup key={grp.group} label={grp.group}>
-                          {grp.items.map((it) => (
-                            <option key={it.id} value={it.id}>
-                              {it.label}
-                            </option>
-                          ))}
-                        </optgroup>
-                      ))}
-                    </select>
-                    <input
-                      type="range"
-                      className="voice-vol-slider"
-                      min={0}
-                      max={100}
-                      value={Math.round(tr.volume * 100)}
-                      disabled={!tr.visible || tr.muted}
-                      onChange={(e) =>
-                        handleSetTrackVolume(tr.staffKey, parseInt(e.target.value, 10) / 100)
-                      }
-                      title={`Lautstärke ${tr.label}: ${Math.round(tr.volume * 100)}%`}
-                    />
-                    {midiSupported && (selectedMidiOutId || midiOutputs.length > 0) && (
-                      <>
-                        {midiOutputs.length > 0 && (
-                          <select
-                            className="voice-midi-out-select"
-                            value={tr.midiOutputId}
-                            onChange={(e) => handleSetTrackMidiOutput(tr.staffKey, e.target.value)}
-                            title={`Eigenes MIDI-Out-Ziel für ${tr.label} (z. B. andere App)`}
-                          >
-                            <option value="">Out: Std</option>
-                            {midiOutputs.map((p) => (
-                              <option key={p.id} value={p.id}>
-                                {p.name}
-                              </option>
-                            ))}
-                          </select>
-                        )}
-                        <select
-                          className="voice-ch-select"
-                          value={tr.midiChannel}
-                          onChange={(e) =>
-                            handleSetTrackMidiChannel(tr.staffKey, parseInt(e.target.value, 10))
-                          }
-                          title={`MIDI-Out Kanal für ${tr.label}`}
-                        >
-                          {Array.from({ length: 16 }, (_, ci) => ci + 1).map((ch) => (
-                            <option key={ch} value={ch}>
-                              Ch{ch}
-                            </option>
-                          ))}
-                        </select>
-                      </>
-                    )}
-                  </div>
-                );
-              })}
-            </div>
-            <div className="row gap-1">
-              <button
-                type="button"
-                className="btn btn-secondary btn-xs"
-                disabled={exportingWav || stepCount === 0}
-                onClick={() => void handleExportPracticeWav()}
-                title="Aktuellen Stimmen-Mix als Übe-Audio (.wav) für Proben zu Hause herunterladen"
-              >
-                <FileAudio size={13} /> {exportingWav ? 'Rendere…' : 'Übe-WAV'}
-              </button>
-              {(staffTracks.some((t) => !t.visible || t.muted) || emphasizedStaffKey !== null) && (
+              <div className="row gap-1">
                 <button
                   type="button"
-                  className="btn btn-secondary btn-xs"
-                  onClick={() => {
-                    setEmphasizedStaffKey(null);
-                    handleResetTracks();
-                  }}
-                  title="Alle Stimmen wieder einblenden & einschalten"
+                  className="btn-icon"
+                  disabled={setlistNav.index >= setlistNav.total - 1}
+                  onClick={setlistNav.onNext}
+                  title="Nächstes Stück in Setlist"
                 >
-                  Alle an
+                  <ChevronRight size={15} />
                 </button>
-              )}
-            </div>
-          </div>
-        )}
-
-        {/* Collapsible Row 3 Overlay: BPM, Tap-Tempo, Profi-Metronom, Stimmpfeife, Transposition, MIDI & Export */}
-        {showAudioSettings && (
-          <div className="audio-settings-drawer studio-overlay-sheet">
-            <div className="row between gap-1" style={{ width: '100%' }}>
-              <strong className="tiny row gap-1">
-                <SlidersHorizontal size={13} className="text-sky" /> Studio, Metronom &amp; MIDI
-              </strong>
-              <button
-                type="button"
-                className="btn-icon"
-                onClick={() => setShowAudioSettings(false)}
-                title="Schließen"
-              >
-                <X size={14} />
-              </button>
-            </div>
-            <div className="row gap-1 wrap">
-              <label className="audio-control" title="Tempo live in BPM steuern">
-                <Gauge size={14} className="muted" />
-                <span className="tiny muted audio-bpm-label">{bpm} BPM</span>
-                <input
-                  type="range"
-                  min={40}
-                  max={220}
-                  step={5}
-                  value={bpm}
-                  onChange={(e) => setBpm(parseInt(e.target.value, 10))}
-                />
-              </label>
-              <button
-                type="button"
-                className="ab-btn set"
-                onClick={handleTapTempo}
-                title="Mehrmals im Takt tippen, um Tempo zu übernehmen (Tap-Tempo)"
-              >
-                Tap
-              </button>
-            </div>
-
-            {musicXmlUrl && displayMode !== 'scan' && (
-              <div className="transpose-group" title="Transposition auf Knopfdruck (Halbtöne)">
-                <span className="tiny muted">Transp.</span>
                 <button
                   type="button"
-                  className="ab-btn"
-                  onClick={() => applyTranspose(transposeSemitones - 1)}
-                  title="1 Halbton tiefer"
+                  className="btn-icon"
+                  onClick={setlistNav.onExit}
+                  title="Setlist-Modus verlassen"
                 >
-                  −
+                  <X size={13} />
                 </button>
-                <span className="tiny" style={{ minWidth: 34, textAlign: 'center', fontWeight: 700 }}>
-                  {transposeSemitones > 0 ? `+${transposeSemitones}` : transposeSemitones}
-                </span>
-                <button
-                  type="button"
-                  className="ab-btn"
-                  onClick={() => applyTranspose(transposeSemitones + 1)}
-                  title="1 Halbton höher"
-                >
-                  +
-                </button>
-                {[
-                  { label: 'C', val: 0 },
-                  { label: 'Bb', val: 2 },
-                  { label: 'Eb', val: -3 },
-                  { label: 'F', val: 7 },
-                ].map((p) => (
-                  <button
-                    key={p.label}
-                    type="button"
-                    className={`ab-btn ${transposeSemitones === p.val ? 'set' : ''}`}
-                    onClick={() => applyTranspose(p.val)}
-                    title={`${p.label}-Stimmung (${p.val >= 0 ? `+${p.val}` : p.val} Halbtöne)`}
-                  >
-                    {p.label}
-                  </button>
-                ))}
               </div>
-            )}
-
-            <div className="row gap-1 wrap">
-              <button
-                type="button"
-                className={`btn btn-secondary btn-xs ${metronomeOn ? 'active-chip' : ''}`}
-                onClick={() => setMetronomeOn((v) => !v)}
-                title="Metronom-Klick beim Abspielen"
-              >
-                <Timer size={13} /> Beim Play
-              </button>
-              <button
-                type="button"
-                className={`btn btn-secondary btn-xs ${metronomeOnlyRunning ? 'active-chip' : ''}`}
-                onClick={toggleMetronomeOnly}
-                title="Metronom eigenständig ohne Musikwiedergabe starten/stoppen"
-              >
-                <Timer size={13} /> {metronomeOnlyRunning ? 'Metronom AN' : 'Metronom-Only'}
-              </button>
-              <button
-                type="button"
-                className={`ab-btn ${metronomeVisualOn ? 'loop-on' : ''}`}
-                onClick={() => setMetronomeVisualOn((v) => !v)}
-                title="Bildschirmrahmen passend zum Schlag blinken lassen"
-              >
-                Blitz
-              </button>
-              {metronomeVisualOn && (
-                <div className="row" style={{ gap: 3 }} title="Blink-Farbe wählen">
-                  {METRONOME_COLORS.map((c) => (
-                    <button
-                      key={c}
-                      type="button"
-                      onClick={() => setMetronomeVisualColor(c)}
-                      style={{
-                        width: 14,
-                        height: 14,
-                        borderRadius: '50%',
-                        backgroundColor: c,
-                        border:
-                          metronomeVisualColor === c
-                            ? '2px solid #fff'
-                            : '1px solid rgba(255,255,255,0.25)',
-                        cursor: 'pointer',
-                      }}
-                      aria-label={`Metronomfarbe ${c}`}
-                    />
-                  ))}
-                </div>
-              )}
-              <button
-                type="button"
-                className={`btn btn-secondary btn-xs ${countInOn ? 'active-chip' : ''}`}
-                onClick={() => setCountInOn((v) => !v)}
-                title="Vorzähler vor dem Abspielen"
-              >
-                Vorzähler
-              </button>
-              {countInOn && (
-                <button
-                  type="button"
-                  className="ab-btn set"
-                  onClick={() => setCountInBars((b) => (b === 1 ? 2 : 1))}
-                  title="Anzahl Einzähltakte umschalten"
-                >
-                  {countInBars}T
-                </button>
-              )}
             </div>
+          )}
 
-            {/* Chor-Stimmpfeife (12-Ton chromatisch + Kammerton A) */}
-            <div className="tuner-group" title="Chor-Stimmpfeife (kleine/eingestrichene Oktave)">
-              <button
-                type="button"
-                className={`btn btn-secondary btn-xs ${tunerActive ? 'active-chip' : ''}`}
-                onClick={() => toggleTuner()}
-              >
-                <Radio size={13} /> {tunerActive ? 'Pfeife AUS' : 'Stimmpfeife'}
-              </button>
-              {([440, 442, 443] as const).map((hz) => (
-                <button
-                  key={hz}
-                  type="button"
-                  className={`ab-btn ${tunerHz === hz ? 'set' : ''}`}
-                  onClick={() => toggleTuner(hz)}
-                  title={`Kammerton A auf ${hz} Hz setzen`}
-                >
-                  {hz}
-                </button>
-              ))}
-              <div className="pitch-pipe-grid">
-                {PITCH_PIPE_NOTES.map((pn) => (
-                  <button
-                    key={pn.midi}
-                    type="button"
-                    className={`pitch-pipe-key ${pn.sharp ? 'is-sharp' : ''} ${
-                      tunerActive && pitchPipeNote === pn.midi ? 'active' : ''
+          {micActive && (
+            <div className="pitch-tracker-bar">
+              <div className="row gap-2">
+                <Mic size={13} className="text-sky" />
+                <strong style={{ minWidth: 36 }}>{micReading?.noteName ?? '—'}</strong>
+                <span className="tiny muted">
+                  {micReading
+                    ? `${Math.round(micReading.freq)} Hz`
+                    : practiceVoiceLabel
+                      ? `Übe ${practiceVoiceLabel}…`
+                      : 'Ton anspielen / singen…'}
+                </span>
+                {practiceVoiceLabel && (
+                  <span className="badge badge-pending">Ziel: {practiceVoiceLabel}</span>
+                )}
+                {micMatchesPlayback && <span className="badge badge-done">Treffer!</span>}
+              </div>
+              <div className="pitch-cent-meter" title="Stimmungs-Abweichung in Cent (-50 bis +50)">
+                <span className="pitch-cent-center" />
+                {micReading && (
+                  <span
+                    className={`pitch-cent-needle ${
+                      Math.abs(micReading.cents) <= 12
+                        ? 'in-tune'
+                        : Math.abs(micReading.cents) <= 25
+                          ? 'near'
+                          : 'off'
                     }`}
-                    onClick={() => toggleTuner(undefined, pn.midi)}
-                    title={`Ton ${pn.label} anblasen`}
-                  >
-                    {pn.label}
-                  </button>
-                ))}
-              </div>
-            </div>
-
-            {/* MIDI-Blättern & MIDI-Out (Android/Desktop Web MIDI; iOS CoreMIDI-ready) */}
-            <div className="midi-settings-block">
-              <div className="row gap-1 wrap">
-                <span className="tiny muted row gap-1">
-                  <Cable size={13} /> MIDI
-                </span>
-                <button
-                  type="button"
-                  className="ab-btn"
-                  onClick={() => void refreshMidiPorts()}
-                  title="Verbundene MIDI-Geräte neu einlesen"
-                >
-                  Suchen
-                </button>
-                {!midiSupported && (
-                  <span className="tiny muted">
-                    In dieser WebView nicht aktiv (iOS-CoreMIDI-Bridge vorbereitet).
-                  </span>
+                    style={{ left: `${50 + Math.max(-46, Math.min(46, micReading.cents))}%` }}
+                  />
                 )}
               </div>
-              {midiSupported && (
-                <>
-                  <div className="row gap-1 wrap">
-                    <select
-                      className="audio-select"
-                      value={selectedMidiInId}
-                      onChange={(e) => setSelectedMidiInId(e.target.value)}
-                      title="MIDI-Eingang (Pedal / E-Piano)"
-                    >
-                      <option value="">MIDI-In: Aus</option>
-                      {midiInputs.map((p) => (
-                        <option key={p.id} value={p.id}>
-                          In: {p.name}
-                        </option>
-                      ))}
-                    </select>
-                    <select
-                      className="audio-select"
-                      value={selectedMidiOutId}
-                      onChange={(e) => setSelectedMidiOutId(e.target.value)}
-                      title="MIDI-Ausgang (Klang-Ausgabe pro Stimme)"
-                    >
-                      <option value="">MIDI-Out: Aus</option>
-                      {midiOutputs.map((p) => (
-                        <option key={p.id} value={p.id}>
-                          Out: {p.name}
-                        </option>
-                      ))}
-                    </select>
-                  </div>
-                  {selectedMidiInId && (
-                    <div className="row gap-1 wrap">
-                      {(
-                        [
-                          { id: 'prev', label: 'Zurück' },
-                          { id: 'next', label: 'Weiter' },
-                          { id: 'playPause', label: 'Play/Pause' },
-                        ] as const
-                      ).map((act) => (
-                        <button
-                          key={act.id}
-                          type="button"
-                          className={`ab-btn ${
-                            learningMidiAction === act.id
-                              ? 'loop-on'
-                              : midiBindings[act.id]
-                                ? 'set'
-                                : ''
-                          }`}
-                          onClick={() =>
-                            setLearningMidiAction((cur) => (cur === act.id ? null : act.id))
-                          }
-                          title="Antippen & danach MIDI-Taste/Pedal drücken zum Anlernen"
-                        >
-                          {learningMidiAction === act.id
-                            ? `${act.label}: Taste drücken…`
-                            : `${act.label}: ${formatMidiBinding(midiBindings[act.id])}`}
-                        </button>
-                      ))}
-                    </div>
-                  )}
-                </>
-              )}
-            </div>
-
-            {musicXmlUrl && displayMode !== 'scan' && (
-              <>
-                <select
-                  className="audio-select"
-                  value={instrument}
-                  onChange={(e) => void handleInstrumentChange(e.target.value as InstrumentId)}
-                  title="Instrument wählen"
-                >
-                  {INSTRUMENT_GROUPS.map((grp) => (
-                    <optgroup key={grp.group} label={grp.group}>
-                      {grp.items.map((inst) => (
-                        <option key={inst.id} value={inst.id}>
-                          {inst.label}
-                        </option>
-                      ))}
-                    </optgroup>
-                  ))}
-                </select>
-
-                <div className="row gap-1">
-                  <button
-                    type="button"
-                    className="btn btn-secondary btn-xs"
-                    disabled={exportingWav || stepCount === 0}
-                    onClick={() => void handleExportPracticeWav()}
-                    title="Aktuellen Mix als Übe-Audio (.wav) herunterladen"
-                  >
-                    <FileAudio size={13} /> {exportingWav ? '…' : 'WAV'}
-                  </button>
-                  <a
-                    className="btn btn-secondary btn-xs"
-                    href={musicXmlUrl}
-                    download={`${title}.musicxml`}
-                    title="MusicXML herunterladen"
-                  >
-                    <Download size={13} /> XML
-                  </a>
-                  {midiUrl && (
-                    <a
-                      className="btn btn-secondary btn-xs"
-                      href={midiUrl}
-                      download={`${title}.mid`}
-                      title="MIDI herunterladen"
-                    >
-                      <Download size={13} /> MIDI
-                    </a>
-                  )}
-                </div>
-              </>
-            )}
-          </div>
-        )}
-
-        {/* 1-Click OMR Measure Note Correction Drawer */}
-        {musicXmlUrl && displayMode !== 'scan' && showNoteFix && onSaveMusicXml && (
-          <div className="note-fix-drawer studio-overlay-sheet">
-            <div className="row between wrap gap-1">
-              <div className="row gap-1">
-                <button
-                  type="button"
-                  className="btn-icon"
-                  disabled={fixMeasure <= 1 || savingFix}
-                  onClick={() => {
-                    const nextM = Math.max(1, fixMeasure - 1);
-                    setFixMeasure(nextM);
-                    setSelectedNoteIdx(0);
-                    seekToMeasure(nextM);
-                  }}
-                >
-                  <ChevronLeft size={14} />
-                </button>
-                <strong className="tiny">
-                  Takt {fixMeasure}/{Math.max(1, totalMeasures)}
-                </strong>
-                <button
-                  type="button"
-                  className="btn-icon"
-                  disabled={fixMeasure >= Math.max(1, totalMeasures) || savingFix}
-                  onClick={() => {
-                    const nextM = Math.min(Math.max(1, totalMeasures), fixMeasure + 1);
-                    setFixMeasure(nextM);
-                    setSelectedNoteIdx(0);
-                    seekToMeasure(nextM);
-                  }}
-                >
-                  <ChevronRight size={14} />
-                </button>
-              </div>
-              <div className="row gap-1 wrap">
-                {unsavedXmlDirty && (
-                  <>
-                    <button
-                      type="button"
-                      className="btn btn-primary btn-xs"
-                      disabled={savingFix}
-                      onClick={() => void handleSaveDraftXml()}
-                      title="Änderungen am MusicXML dauerhaft speichern"
-                    >
-                      <Save size={12} /> Speichern
-                    </button>
-                    <button
-                      type="button"
-                      className="btn btn-secondary btn-xs"
-                      disabled={savingFix}
-                      onClick={() => void handleDiscardDraftXml()}
-                      title="Alle ungespeicherten Notenänderungen verwerfen"
-                    >
-                      Verwerfen
-                    </button>
-                  </>
-                )}
-                <span className="tiny muted">Note antippen → korrigieren</span>
-              </div>
-            </div>
-
-            {fixNotes.length === 0 ? (
-              <span className="tiny muted">Keine bearbeitbaren Noten in Takt {fixMeasure}.</span>
-            ) : (
-              <div className="note-chip-list">
-                {fixNotes.map((n) => (
-                  <button
-                    key={n.index}
-                    type="button"
-                    className={`note-chip ${selectedNoteIdx === n.index ? 'active' : ''}`}
-                    onClick={() => {
-                      setSelectedNoteIdx(n.index);
-                      seekToMeasure(fixMeasure);
-                    }}
-                  >
-                    {n.staff > 1 ? `S${n.staff}:` : ''}
-                    {n.label}
-                  </button>
-                ))}
-              </div>
-            )}
-
-            {selectedNoteIdx !== null && fixNotes[selectedNoteIdx] && (
-              <div className="row gap-1 wrap">
-                <button
-                  type="button"
-                  className="ab-btn set"
-                  disabled={savingFix}
-                  onClick={() => void handleApplyNoteFix({ kind: 'shift', delta: -1 })}
-                >
-                  −1 HT
-                </button>
-                <button
-                  type="button"
-                  className="ab-btn set"
-                  disabled={savingFix}
-                  onClick={() => void handleApplyNoteFix({ kind: 'shift', delta: 1 })}
-                >
-                  +1 HT
-                </button>
-                <button
-                  type="button"
-                  className="ab-btn"
-                  disabled={savingFix}
-                  onClick={() => void handleApplyNoteFix({ kind: 'alter', alter: -1 })}
-                >
-                  ♭
-                </button>
-                <button
-                  type="button"
-                  className="ab-btn"
-                  disabled={savingFix}
-                  onClick={() => void handleApplyNoteFix({ kind: 'alter', alter: 0 })}
-                >
-                  ♮
-                </button>
-                <button
-                  type="button"
-                  className="ab-btn"
-                  disabled={savingFix}
-                  onClick={() => void handleApplyNoteFix({ kind: 'alter', alter: 1 })}
-                >
-                  ♯
-                </button>
-                {(['whole', 'half', 'quarter', 'eighth', '16th'] as const).map((nt, i) => (
-                  <button
-                    key={nt}
-                    type="button"
-                    className={`ab-btn ${fixNotes[selectedNoteIdx]?.type === nt ? 'set' : ''}`}
-                    disabled={savingFix}
-                    onClick={() => void handleApplyNoteFix({ kind: 'type', noteType: nt })}
-                  >
-                    {['1/1', '1/2', '1/4', '1/8', '1/16'][i]}
-                  </button>
-                ))}
-                <button
-                  type="button"
-                  className="ab-btn"
-                  disabled={savingFix}
-                  onClick={() => void handleApplyNoteFix({ kind: 'toggleTie' })}
-                  title="Haltebogen zur nächsten gleichen Note ein-/ausschalten"
-                >
-                  ⌢ Haltebogen
-                </button>
-                <button
-                  type="button"
-                  className="ab-btn"
-                  disabled={savingFix}
-                  onClick={() => void handleApplyNoteFix({ kind: 'toRest' })}
-                  title="Note in Pause umwandeln"
-                >
-                  → Pause
-                </button>
-                <button
-                  type="button"
-                  className="ab-btn"
-                  disabled={savingFix}
-                  onClick={() => void handleApplyNoteFix({ kind: 'delete' })}
-                  title="Ausgewählte Note löschen (bzw. Akkordton entfernen)"
-                >
-                  <Trash2 size={11} /> Löschen
-                </button>
-              </div>
-            )}
-          </div>
-        )}
-
-        {/* Stift-Annotation, Ebenen, Stempel & Sprunglinks Toolbar */}
-        {drawTool !== 'off' && projectId && (
-          <div className="annotation-bar studio-overlay-sheet">
-            <div className="row gap-1 wrap">
-              <button
-                type="button"
-                className={`btn btn-secondary btn-xs ${drawTool === 'red' ? 'active-chip' : ''}`}
-                onClick={() => setDrawTool('red')}
-              >
-                <PenTool size={12} className="text-red" /> Rot
-              </button>
-              <button
-                type="button"
-                className={`btn btn-secondary btn-xs ${drawTool === 'blue' ? 'active-chip' : ''}`}
-                onClick={() => setDrawTool('blue')}
-              >
-                <PenTool size={12} className="text-sky" /> Blau
-              </button>
-              <button
-                type="button"
-                className={`btn btn-secondary btn-xs ${drawTool === 'highlight' ? 'active-chip' : ''}`}
-                onClick={() => setDrawTool('highlight')}
-              >
-                <Highlighter size={12} className="text-amber" /> Marker
-              </button>
-              <button
-                type="button"
-                className={`btn btn-secondary btn-xs ${drawTool === 'stamp' ? 'active-chip' : ''}`}
-                onClick={() => setDrawTool('stamp')}
-              >
-                <Stamp size={12} /> Stempel
-              </button>
-              <button
-                type="button"
-                className={`btn btn-secondary btn-xs ${drawTool === 'text' ? 'active-chip' : ''}`}
-                onClick={() => setDrawTool('text')}
-              >
-                <Type size={12} /> Text
-              </button>
-              {originalPages.length > 1 && displayMode === 'scan' && (
-                <button
-                  type="button"
-                  className={`btn btn-secondary btn-xs ${drawTool === 'link' ? 'active-chip' : ''}`}
-                  onClick={() => setDrawTool('link')}
-                  title="Klickbaren Sprunglink (z. B. Da Capo / Coda) setzen"
-                >
-                  <Link2 size={12} /> Link
-                </button>
-              )}
-              <button
-                type="button"
-                className={`btn btn-secondary btn-xs ${drawTool === 'eraser' ? 'active-chip' : ''}`}
-                onClick={() => setDrawTool('eraser')}
-              >
-                <Eraser size={12} /> Radierer
-              </button>
-              <span className="tiny muted">|</span>
-              <button
-                type="button"
-                className={`btn btn-secondary btn-xs ${showLayerPanel ? 'active-chip' : ''}`}
-                onClick={() => setShowLayerPanel((v) => !v)}
-                title="Ebenen verwalten: aktive Ebene wählen, ein-/ausblenden, umbenennen"
-              >
-                <Layers size={12} />
-                <span className="truncate" style={{ maxWidth: 96 }}>
-                  {activeLayerName}
-                </span>
-              </button>
-            </div>
-
-            {drawTool === 'stamp' && (
-              <div className="stamp-palette">
-                {STAMP_PRESETS.map((sym) => (
-                  <button
-                    key={sym}
-                    type="button"
-                    className={`ab-btn ${activeStampText === sym ? 'set' : ''}`}
-                    onClick={() => setActiveStampText(sym)}
-                  >
-                    {sym}
-                  </button>
-                ))}
-              </div>
-            )}
-
-            {drawTool === 'text' && (
-              <div className="row gap-1 wrap">
-                <input
-                  type="text"
-                  className="stamp-text-input"
-                  value={customTextInput}
-                  onChange={(e) => setCustomTextInput(e.target.value)}
-                  placeholder="Text-Stempel…"
-                  maxLength={32}
-                />
-                <span className="tiny muted">Tippen zum Platzieren</span>
-              </div>
-            )}
-
-            {drawTool === 'link' && originalPages.length > 1 && (
-              <div className="row gap-1 wrap">
-                <span className="tiny muted">Zielseite:</span>
-                <select
-                  className="zoom-select"
-                  value={linkTargetPage}
-                  onChange={(e) => setLinkTargetPage(parseInt(e.target.value, 10))}
-                >
-                  {originalPages.map((p, idx) => (
-                    <option key={p.id} value={idx + 1}>
-                      Seite {idx + 1}
-                    </option>
-                  ))}
-                </select>
-                <span className="tiny muted">Auf Vorlage tippen</span>
-              </div>
-            )}
-
-            <div className="row gap-1">
-              <button
-                type="button"
-                className="btn btn-secondary btn-xs"
-                disabled={annotations.length === 0 && stamps.length === 0 && jumpLinks.length === 0}
-                onClick={() => {
-                  // Undo in creation order (any layer) using the session undo stack
-                  while (undoStackRef.current.length > 0) {
-                    const last = undoStackRef.current.pop()!;
-                    if (last.kind === 'stroke' && annotations.some((a) => a.id === last.id)) {
-                      const next = annotations.filter((a) => a.id !== last.id);
-                      setAnnotations(next);
-                      forscoreStore.saveAnnotations(projectId, next);
-                      return;
-                    }
-                    if (last.kind === 'stamp' && stamps.some((s) => s.id === last.id)) {
-                      const next = stamps.filter((s) => s.id !== last.id);
-                      setStamps(next);
-                      forscoreStore.saveStamps(projectId, next);
-                      return;
-                    }
-                    if (last.kind === 'link' && jumpLinks.some((l) => l.id === last.id)) {
-                      const next = jumpLinks.filter((l) => l.id !== last.id);
-                      setJumpLinks(next);
-                      forscoreStore.saveJumpLinks(projectId, next);
-                      return;
-                    }
-                  }
-                  if (drawTool === 'link' && jumpLinks.length > 0) {
-                    const next = jumpLinks.slice(0, -1);
-                    setJumpLinks(next);
-                    forscoreStore.saveJumpLinks(projectId, next);
-                  } else if (
-                    (drawTool === 'stamp' || drawTool === 'text' || annotations.length === 0) &&
-                    stamps.length > 0
-                  ) {
-                    const next = stamps.slice(0, -1);
-                    setStamps(next);
-                    forscoreStore.saveStamps(projectId, next);
-                  } else if (annotations.length > 0) {
-                    const next = annotations.slice(0, -1);
-                    setAnnotations(next);
-                    forscoreStore.saveAnnotations(projectId, next);
-                  }
-                }}
-                title="Letzte Annotation rückgängig"
-              >
-                <Undo2 size={12} />
-              </button>
-              <button
-                type="button"
-                className="btn btn-secondary btn-xs"
-                disabled={
-                  !annotations.some((a) => (a.layer ?? 1) === activeLayer) &&
-                  !stamps.some((s) => s.layer === activeLayer)
-                }
-                onClick={() => {
-                  const nextStrokes = annotations.filter((a) => (a.layer ?? 1) !== activeLayer);
-                  const nextStamps = stamps.filter((s) => s.layer !== activeLayer);
-                  setAnnotations(nextStrokes);
-                  setStamps(nextStamps);
-                  forscoreStore.saveAnnotations(projectId, nextStrokes);
-                  forscoreStore.saveStamps(projectId, nextStamps);
-                }}
-                title={`Alle Striche & Stempel auf „${activeLayerName}“ löschen`}
-              >
-                <Trash2 size={12} />
-              </button>
-              <button
-                type="button"
-                className="btn btn-primary btn-xs"
-                onClick={() => setDrawTool('off')}
-              >
-                Fertig
-              </button>
-            </div>
-          </div>
-        )}
-
-        {/* Annotations-Ebenen Panel (forScore-style layers) */}
-        {showLayerPanel && projectId && (
-          <div className="layer-panel studio-overlay-sheet">
-            <div className="row between gap-1">
-              <span className="tiny muted row gap-1">
-                <Layers size={12} /> Annotations-Ebenen
+              <span className="tiny" style={{ minWidth: 46, textAlign: 'right' }}>
+                {micReading ? `${micReading.cents > 0 ? '+' : ''}${micReading.cents} ct` : '0 ct'}
               </span>
-              <button
-                type="button"
-                className="btn-icon"
-                onClick={() => {
-                  setShowLayerPanel(false);
-                  setPendingDeleteLayerId(null);
-                }}
-                title="Ebenen-Panel schließen"
-              >
-                <X size={13} />
-              </button>
-            </div>
-            {layers.map((l) => {
-              const count =
-                annotations.filter((a) => (a.layer ?? 1) === l.id).length +
-                stamps.filter((s) => s.layer === l.id).length;
-              const isActive = l.id === activeLayer;
-              return (
-                <div key={l.id} className={`layer-row ${isActive ? 'is-active' : ''}`}>
-                  <button
-                    type="button"
-                    className={`voice-pill-btn ${l.visible ? 'on' : ''}`}
-                    onClick={() => handleToggleLayerVisible(l.id)}
-                    title={l.visible ? `„${l.name}“ ausblenden` : `„${l.name}“ einblenden`}
-                  >
-                    {l.visible ? <Eye size={13} /> : <EyeOff size={13} />}
-                  </button>
-                  {isActive ? (
-                    <input
-                      type="text"
-                      className="layer-name-input"
-                      value={l.name}
-                      maxLength={24}
-                      onChange={(e) => handleRenameLayer(l.id, e.target.value)}
-                      onBlur={() => handleCommitLayerName(l.id)}
-                      title="Aktive Ebene umbenennen"
-                    />
-                  ) : (
-                    <button
-                      type="button"
-                      className="layer-name-btn"
-                      onClick={() => {
-                        setActiveLayer(l.id);
-                        setPendingDeleteLayerId(null);
-                      }}
-                      title={`Auf „${l.name}“ zeichnen`}
-                    >
-                      {l.name}
-                    </button>
-                  )}
-                  <span className="tiny muted layer-count">{count}</span>
-                  {layers.length > 1 && (
-                    <button
-                      type="button"
-                      className="btn-icon danger-hover"
-                      onClick={() => handleDeleteLayer(l.id)}
-                      title={`„${l.name}“ inkl. ${count} Annotation(en) löschen`}
-                    >
-                      {pendingDeleteLayerId === l.id ? (
-                        <span className="tiny text-red">Löschen?</span>
-                      ) : (
-                        <Trash2 size={12} />
-                      )}
-                    </button>
-                  )}
-                </div>
-              );
-            })}
-            <div className="row gap-1 wrap">
-              <button
-                type="button"
-                className="btn btn-secondary btn-xs"
-                disabled={layers.length >= MAX_ANNOTATION_LAYERS}
-                onClick={handleAddLayer}
-                title={`Neue Ebene anlegen (max. ${MAX_ANNOTATION_LAYERS})`}
-              >
-                <Plus size={12} /> Ebene
-              </button>
-              {layers.some((l) => !l.visible) && (
-                <button
-                  type="button"
-                  className="btn btn-secondary btn-xs"
-                  onClick={handleShowAllLayers}
-                >
-                  <Eye size={12} /> Alle zeigen
-                </button>
-              )}
-              <span className="tiny muted">
-                Neue Striche landen auf der aktiven Ebene. Der Radierer wirkt nur dort.
-              </span>
-            </div>
-          </div>
-        )}
-
-        {/* Row 2 (Original Scan / PDF mode): Multi-page Pager, Half-Page Turn & Image Enhancement */}
-        {displayMode === 'scan' &&
-          (originalPages.length > 1 || (onEditOriginalPage && currentOriginalPage)) && (
-            <div className="audio-bar" style={{ justifyContent: 'space-between' }}>
-              <div className="row gap-1 wrap">
-                {originalPages.length > 1 && (
-                  <>
-                    <button
-                      className="btn btn-secondary btn-xs"
-                      disabled={scanPageIdx === 0 && !halfPageSplit}
-                      onClick={goPrevScanPage}
-                    >
-                      <ChevronLeft size={14} /> Zurück
-                    </button>
-                    <span className="tiny muted">
-                      {halfPageSplit && originalPages[scanPageIdx + 1]
-                        ? `S. ${scanPageIdx + 1}↓ / ${scanPageIdx + 2}↑`
-                        : `S. ${scanPageIdx + 1}/${originalPages.length}`}
-                    </span>
-                    <button
-                      className="btn btn-secondary btn-xs"
-                      disabled={scanPageIdx >= originalPages.length - 1}
-                      onClick={goNextScanPage}
-                    >
-                      Weiter <ChevronRight size={14} />
-                    </button>
-                    <button
-                      type="button"
-                      className={`btn btn-secondary btn-xs ${halfPageMode ? 'active-chip' : ''}`}
-                      onClick={() => {
-                        setHalfPageMode((m) => {
-                          if (m) setHalfPageSplit(false);
-                          return !m;
-                        });
-                      }}
-                      title="Halbseitiges Umblättern: zeigt beim Weiterblättern oben die nächste Seite und unten das Ende der aktuellen Seite"
-                    >
-                      ½-Seite
-                    </button>
-                  </>
-                )}
-                {originalPages.length <= 1 && currentOriginalPage && (
-                  <span className="tiny muted truncate">{currentOriginalPage.filename}</span>
-                )}
-              </div>
-              <div className="row gap-1">
-                {musicXmlUrl && (
-                  <button
-                    type="button"
-                    className={`btn btn-xs ${isPlaying ? 'btn-primary' : 'btn-secondary'}`}
-                    onClick={() => void handlePlayPause()}
-                    disabled={audioLoading || loading || stepCount === 0}
-                    title="Noten direkt über dem Originalblatt abspielen (mit Takt-Markierung)"
-                  >
-                    {isPlaying ? <Pause size={13} /> : <Play size={13} />}
-                    <span className="hide-xs">{isPlaying ? 'Pause' : `T.${currentMeasure}`}</span>
-                  </button>
-                )}
-                <button
-                  type="button"
-                  className={`btn btn-secondary btn-xs ${micActive ? 'active-chip' : ''}`}
-                  onClick={() => void toggleMicPitchTracker()}
-                  title="Mikrofon Pitch-Tracking: Stimmgenauigkeit prüfen"
-                >
-                  {micActive ? <Mic size={13} /> : <MicOff size={13} />}
-                </button>
-                <button
-                  type="button"
-                  className={`btn btn-secondary btn-xs ${
-                    showAudioSettings || metronomeOnlyRunning || tunerActive ? 'active-chip' : ''
-                  }`}
-                  onClick={() => setShowAudioSettings((v) => !v)}
-                  title="Metronom, Tap-Tempo, Stimmpfeife & MIDI einblenden"
-                >
-                  <Timer size={13} /> <span className="hide-xs">{bpm}</span>
-                </button>
-                {onEditOriginalPage && currentOriginalPage && (
-                  <button
-                    type="button"
-                    className="btn btn-secondary btn-xs"
-                    onClick={() => onEditOriginalPage(currentOriginalPage.id)}
-                    title="Vorlage nachträglich zuschneiden, entzerren, Schatten entfernen & Kontrast erhöhen"
-                  >
-                    <SlidersHorizontal size={13} /> Bild optimieren
-                  </button>
-                )}
-              </div>
             </div>
           )}
+        </div>
+      )}
 
-        {displayMode === 'scan' &&
-          originalPages.length <= 1 &&
-          !(onEditOriginalPage && currentOriginalPage) && (
-            <div className="audio-bar" style={{ justifyContent: 'flex-end' }}>
-              {musicXmlUrl && (
-                <button
-                  type="button"
-                  className={`btn btn-xs ${isPlaying ? 'btn-primary' : 'btn-secondary'}`}
-                  onClick={() => void handlePlayPause()}
-                  disabled={audioLoading || loading || stepCount === 0}
-                  title="Noten direkt über dem Originalblatt abspielen (mit Takt-Markierung)"
-                >
-                  {isPlaying ? <Pause size={13} /> : <Play size={13} />}
-                  <span className="hide-xs">{isPlaying ? 'Pause' : `T.${currentMeasure}`}</span>
-                </button>
-              )}
-              <button
-                type="button"
-                className={`btn btn-secondary btn-xs ${micActive ? 'active-chip' : ''}`}
-                onClick={() => void toggleMicPitchTracker()}
-                title="Mikrofon Pitch-Tracking: Stimmgenauigkeit prüfen"
-              >
-                {micActive ? <Mic size={13} /> : <MicOff size={13} />}
-              </button>
-              <button
-                type="button"
-                className={`btn btn-secondary btn-xs ${
-                  showAudioSettings || metronomeOnlyRunning || tunerActive ? 'active-chip' : ''
-                }`}
-                onClick={() => setShowAudioSettings((v) => !v)}
-                title="Metronom, Tap-Tempo, Stimmpfeife & MIDI einblenden"
-              >
-                <Timer size={13} /> <span className="hide-xs">{bpm}</span>
-              </button>
-            </div>
-          )}
-
-        {micActive && (
-          <div className="pitch-tracker-bar">
-            <div className="row gap-2">
-              <Mic size={13} className="text-sky" />
-              <strong style={{ minWidth: 36 }}>{micReading?.noteName ?? '—'}</strong>
-              <span className="tiny muted">
-                {micReading
-                  ? `${Math.round(micReading.freq)} Hz`
-                  : practiceVoiceLabel
-                    ? `Übe ${practiceVoiceLabel}…`
-                    : 'Ton anspielen / singen…'}
-              </span>
-              {practiceVoiceLabel && (
-                <span className="badge badge-pending">Ziel: {practiceVoiceLabel}</span>
-              )}
-              {micMatchesPlayback && <span className="badge badge-done">Treffer!</span>}
-            </div>
-            <div className="pitch-cent-meter" title="Stimmungs-Abweichung in Cent (-50 bis +50)">
-              <span className="pitch-cent-center" />
-              {micReading && (
-                <span
-                  className={`pitch-cent-needle ${
-                    Math.abs(micReading.cents) <= 12
-                      ? 'in-tune'
-                      : Math.abs(micReading.cents) <= 25
-                        ? 'near'
-                        : 'off'
-                  }`}
-                  style={{ left: `${50 + Math.max(-46, Math.min(46, micReading.cents))}%` }}
-                />
-              )}
-            </div>
-            <span className="tiny" style={{ minWidth: 46, textAlign: 'right' }}>
-              {micReading ? `${micReading.cents > 0 ? '+' : ''}${micReading.cents} ct` : '0 ct'}
-            </span>
-          </div>
-        )}
-      </div>
-
-      {/* Main Sheet / Original Canvas (internally scrollable, chrome stays locked!) */}
+      {/* Main Sheet / Original Canvas (Full-Bleed, Pinch-Zoomable, Tap closes popup or toggles focus) */}
       <div
         className={`stage-body ${displayMode === 'split' ? 'is-split' : ''}`}
         onClick={(e) => {
-          if (!isFullscreen || drawTool !== 'off') return;
+          if (drawTool !== 'off') return;
           const el = e.target as HTMLElement | null;
           if (!el) return;
           if (el.closest('button, input, select, a, .jump-link-pill')) return;
+          if (activePopup !== null) {
+            if (activePopup === 'editor' && unsavedXmlDirty) return;
+            setActivePopup(null);
+            return;
+          }
           if (displayMode === 'scan' || !el.closest('.clickable-score')) {
-            setFsChromeVisible((v) => !v);
+            setChromeHidden((v) => !v);
           }
         }}
       >
@@ -4435,6 +3078,1254 @@ export const ScorePreview: React.FC<ScorePreviewProps> = ({
         )}
       </div>
 
+      {!chromeHidden && activePopup !== null && (
+        <div className="studio-popup-card" role="dialog" aria-label="Studio Werkzeug">
+          {activePopup === 'player' && (
+            <>
+              <div className="row between gap-1">
+                <div className="segmented">
+                  <button
+                    type="button"
+                    className={playerSubTab === 'playback' ? 'active' : ''}
+                    onClick={() => setPlayerSubTab('playback')}
+                  >
+                    Playback
+                  </button>
+                  {staffTracks.length >= 2 && (
+                    <button
+                      type="button"
+                      className={playerSubTab === 'mixer' ? 'active' : ''}
+                      onClick={() => setPlayerSubTab('mixer')}
+                    >
+                      Stimmen ({staffTracks.filter((t) => t.visible && !t.muted).length}/{staffTracks.length})
+                    </button>
+                  )}
+                </div>
+                <div className="row gap-1">
+                  <div className="zoom-group">
+                    <button
+                      type="button"
+                      className="btn-icon"
+                      onClick={() => nudgeZoom(-0.1)}
+                      title="Verkleinern"
+                    >
+                      <ZoomOut size={14} />
+                    </button>
+                    <select
+                      className="zoom-select"
+                      value={
+                        displayMode === 'scan'
+                          ? scanZoom <= 1.01
+                            ? 'auto'
+                            : String(scanZoom)
+                          : zoomMode === 'auto'
+                            ? 'auto'
+                            : String(zoom)
+                      }
+                      onChange={(e) => handleZoomSelect(e.target.value)}
+                      title="Zoomstufe wählen"
+                    >
+                      <option value="auto">
+                        Auto ({Math.round((displayMode === 'scan' ? scanZoom : zoom) * 100)}%)
+                      </option>
+                      {ZOOM_PRESETS.map((p) => (
+                        <option key={p} value={String(p)}>
+                          {Math.round(p * 100)}%
+                        </option>
+                      ))}
+                    </select>
+                    <button
+                      type="button"
+                      className="btn-icon"
+                      onClick={() => nudgeZoom(0.1)}
+                      title="Vergrößern"
+                    >
+                      <ZoomIn size={14} />
+                    </button>
+                  </div>
+                  <button
+                    type="button"
+                    className="btn-icon"
+                    onClick={() => setActivePopup(null)}
+                    title="Schließen"
+                  >
+                    <X size={14} />
+                  </button>
+                </div>
+              </div>
+
+              {playerSubTab === 'playback' && (
+                <div className="studio-popup-section">
+                  {musicXmlUrl && (
+                    <>
+                      <div className="row gap-2">
+                        <button
+                          type="button"
+                          className={`btn ${isPlaying || countInBeat !== null ? 'btn-secondary' : 'btn-primary'} btn-xs`}
+                          onClick={() => void handlePlayPause()}
+                          disabled={audioLoading || loading || stepCount === 0}
+                        >
+                          {audioLoading ? (
+                            <Loader2 size={14} className="spin" />
+                          ) : isPlaying || countInBeat !== null ? (
+                            <Pause size={14} />
+                          ) : (
+                            <Play size={14} />
+                          )}
+                          <span>
+                            {countInBeat !== null
+                              ? `Vorz. ${countInBeat}`
+                              : isPlaying
+                                ? 'Pause'
+                                : 'Play'}
+                          </span>
+                        </button>
+                        <button
+                          type="button"
+                          className="btn-icon"
+                          onClick={() => stopPlayback(true)}
+                          disabled={stepCount === 0}
+                          title="Zurück zum Start (bzw. Marker A)"
+                        >
+                          <RotateCcw size={14} />
+                        </button>
+                        <div className="scrubber-wrap" style={{ flex: 1 }}>
+                          <div className="scrubber-track">
+                            {loopStartPct !== null && loopEndPct !== null && (
+                              <div
+                                className={`scrubber-loop-band ${loopEnabled ? 'active' : ''}`}
+                                style={{
+                                  left: `${loopStartPct}%`,
+                                  width: `${Math.max(1, loopEndPct - loopStartPct)}%`,
+                                }}
+                              />
+                            )}
+                            <div className="scrubber-fill" style={{ width: `${progressPct}%` }} />
+                            {loopStartPct !== null && (
+                              <div className="scrubber-pin pin-a" style={{ left: `${loopStartPct}%` }} />
+                            )}
+                            {loopEndPct !== null && (
+                              <div className="scrubber-pin pin-b" style={{ left: `${loopEndPct}%` }} />
+                            )}
+                            <input
+                              type="range"
+                              className="scrubber-input"
+                              min={0}
+                              max={maxStepIdx}
+                              value={currentStepIdx}
+                              disabled={stepCount <= 1}
+                              onChange={(e) => seekToStep(parseInt(e.target.value, 10))}
+                              aria-label="Abspielposition versetzen"
+                            />
+                          </div>
+                          {showMeasureJump ? (
+                            <form
+                              className="measure-jump-form"
+                              onSubmit={(e) => {
+                                e.preventDefault();
+                                seekToMeasure(parseInt(measureJumpInput, 10) || 1);
+                              }}
+                            >
+                              <input
+                                type="number"
+                                min={1}
+                                max={Math.max(1, totalMeasures)}
+                                value={measureJumpInput}
+                                onChange={(e) => setMeasureJumpInput(e.target.value)}
+                                autoFocus
+                                aria-label="Ziel-Takt"
+                              />
+                              <button type="submit" className="ab-btn set">
+                                Los
+                              </button>
+                              <button
+                                type="button"
+                                className="ab-btn"
+                                onClick={() => setShowMeasureJump(false)}
+                              >
+                                <X size={11} />
+                              </button>
+                            </form>
+                          ) : (
+                            <button
+                              type="button"
+                              className="tiny muted audio-time measure-jump-btn"
+                              onClick={() => {
+                                setMeasureJumpInput(String(currentMeasure));
+                                setShowMeasureJump(true);
+                              }}
+                              disabled={totalMeasures === 0}
+                              title="Direkt zu einem Takt springen"
+                            >
+                              T.{currentMeasure}
+                              {totalMeasures > 0 ? `/${totalMeasures}` : ''} · {formatTime(elapsedSec)}/
+                              {totalSec > 0 ? formatTime(totalSec) : '--:--'}
+                            </button>
+                          )}
+                        </div>
+                      </div>
+
+                      <div className="row gap-1 wrap">
+                        <label className="audio-control" title="Tempo live in BPM steuern">
+                          <Gauge size={14} className="muted" />
+                          <span className="tiny muted audio-bpm-label">{bpm} BPM</span>
+                          <input
+                            type="range"
+                            min={40}
+                            max={220}
+                            step={5}
+                            value={bpm}
+                            onChange={(e) => setBpm(parseInt(e.target.value, 10))}
+                          />
+                        </label>
+                        <button type="button" className="ab-btn set" onClick={handleTapTempo}>
+                          Tap
+                        </button>
+                        <div className="ab-loop-group" title="Übe-Bereich mit A/B-Markern">
+                          <button
+                            type="button"
+                            className={`ab-btn ${loopStartIdx !== null ? 'set' : ''}`}
+                            onClick={handleSetLoopStart}
+                            disabled={stepCount === 0}
+                          >
+                            A{loopStartMeasure ? `:${loopStartMeasure}` : ''}
+                          </button>
+                          <button
+                            type="button"
+                            className={`ab-btn ${loopEndIdx !== null ? 'set' : ''}`}
+                            onClick={handleSetLoopEnd}
+                            disabled={stepCount === 0}
+                          >
+                            B{loopEndMeasure ? `:${loopEndMeasure}` : ''}
+                          </button>
+                          {(loopStartIdx !== null || loopEndIdx !== null) && (
+                            <>
+                              <button
+                                type="button"
+                                className={`ab-btn ${loopEnabled ? 'loop-on' : ''}`}
+                                onClick={() => setLoopEnabled((v) => !v)}
+                                title="A–B Schleife aktivieren/deaktivieren"
+                              >
+                                <Repeat size={12} />
+                              </button>
+                              <button
+                                type="button"
+                                className={`ab-btn ${tempoRampOn ? 'loop-on' : ''}`}
+                                onClick={() => setTempoRampOn((v) => !v)}
+                                title="Auto-Tempo-Trainer (+5 BPM je Durchgang)"
+                              >
+                                <TrendingUp size={12} />
+                              </button>
+                              <button
+                                type="button"
+                                className="ab-btn"
+                                onClick={handleClearLoop}
+                                title="Marker A/B löschen"
+                              >
+                                <X size={12} />
+                              </button>
+                            </>
+                          )}
+                        </div>
+                      </div>
+
+                      <div className="row gap-1 wrap">
+                        <select
+                          className="audio-select"
+                          value={instrument}
+                          onChange={(e) =>
+                            void handleInstrumentChange(e.target.value as InstrumentId)
+                          }
+                          title="Hauptinstrument wählen"
+                        >
+                          {INSTRUMENT_GROUPS.map((grp) => (
+                            <optgroup key={grp.group} label={grp.group}>
+                              {grp.items.map((inst) => (
+                                <option key={inst.id} value={inst.id}>
+                                  {inst.label}
+                                </option>
+                              ))}
+                            </optgroup>
+                          ))}
+                        </select>
+                        <button
+                          type="button"
+                          className={`btn btn-secondary btn-xs ${showKeyboardRoll ? 'active-chip' : ''}`}
+                          onClick={() => setShowKeyboardRoll((v) => !v)}
+                        >
+                          <Piano size={13} /> Klaviatur
+                        </button>
+                        <button
+                          type="button"
+                          className={`btn btn-secondary btn-xs ${micActive ? 'active-chip' : ''}`}
+                          onClick={() => void toggleMicPitchTracker()}
+                        >
+                          {micActive ? <Mic size={13} /> : <MicOff size={13} />} Mikro Pitch
+                        </button>
+                        <button
+                          type="button"
+                          className={`btn btn-secondary btn-xs ${isFullscreen ? 'active-chip' : ''}`}
+                          onClick={() => void toggleFullscreen()}
+                        >
+                          {isFullscreen ? <Minimize2 size={13} /> : <Maximize2 size={13} />} Vollbild
+                        </button>
+                      </div>
+                    </>
+                  )}
+
+                  {!musicXmlUrl && (
+                    <div className="row gap-1 wrap">
+                      <span className="tiny muted">Nur Vorlage geladen – Vollbild, Zoom &amp; Mikro-Pitch verfügbar.</span>
+                      <button
+                        type="button"
+                        className={`btn btn-secondary btn-xs ${micActive ? 'active-chip' : ''}`}
+                        onClick={() => void toggleMicPitchTracker()}
+                      >
+                        {micActive ? <Mic size={13} /> : <MicOff size={13} />} Mikro Pitch
+                      </button>
+                      <button
+                        type="button"
+                        className={`btn btn-secondary btn-xs ${isFullscreen ? 'active-chip' : ''}`}
+                        onClick={() => void toggleFullscreen()}
+                      >
+                        {isFullscreen ? <Minimize2 size={13} /> : <Maximize2 size={13} />} Vollbild
+                      </button>
+                    </div>
+                  )}
+                </div>
+              )}
+
+              {playerSubTab === 'mixer' && staffTracks.length >= 2 && (
+                <div className="studio-popup-section">
+                  <div className="voice-mixer-list">
+                    {staffTracks.map((tr) => {
+                      const visibleCount = staffTracks.filter((x) => x.visible).length;
+                      const isLastVisible = tr.visible && visibleCount <= 1;
+                      const isSolo =
+                        tr.visible &&
+                        !tr.muted &&
+                        staffTracks.every((x) => x.staffKey === tr.staffKey || x.muted || !x.visible);
+                      const isEmph = emphasizedStaffKey === tr.staffKey;
+                      const isPracticeMic = practiceTargetStaffKey === tr.staffKey;
+                      return (
+                        <div
+                          key={tr.staffKey}
+                          className={`voice-pill ${!tr.visible ? 'is-hidden' : tr.muted ? 'is-muted' : ''}`}
+                        >
+                          <span className="voice-pill-name">{tr.label}</span>
+                          <button
+                            type="button"
+                            className={`voice-pill-btn ${tr.visible ? 'on' : ''}`}
+                            disabled={isLastVisible}
+                            onClick={() => handleToggleTrackVisible(tr.staffKey)}
+                            title={
+                              isLastVisible
+                                ? 'Mindestens eine Stimme muss sichtbar bleiben'
+                                : tr.visible
+                                  ? `${tr.label} im Notenbild ausblenden`
+                                  : `${tr.label} im Notenbild einblenden`
+                            }
+                          >
+                            {tr.visible ? <Eye size={13} /> : <EyeOff size={13} />}
+                          </button>
+                          <button
+                            type="button"
+                            className={`voice-pill-btn ${tr.visible && !tr.muted ? 'on' : ''}`}
+                            disabled={!tr.visible}
+                            onClick={() => handleToggleTrackMute(tr.staffKey)}
+                            title={
+                              tr.muted
+                                ? `${tr.label} beim Abspielen einschalten`
+                                : `${tr.label} beim Abspielen stummschalten`
+                            }
+                          >
+                            {tr.visible && !tr.muted ? <Volume2 size={13} /> : <VolumeX size={13} />}
+                          </button>
+                          <button
+                            type="button"
+                            className={`voice-pill-btn ${isPracticeMic ? 'solo-on' : ''}`}
+                            onClick={() => handleTogglePracticeVoice(tr.staffKey)}
+                            title={`Stimme „${tr.label}“ stummschalten & per Mikrofon üben`}
+                          >
+                            <Mic size={12} />
+                          </button>
+                          <button
+                            type="button"
+                            className={`voice-pill-btn solo ${isSolo ? 'solo-on' : ''}`}
+                            onClick={() => handleSoloTrack(tr.staffKey)}
+                            title={isSolo ? 'Solo aufheben' : `Nur ${tr.label} anhören (Solo)`}
+                          >
+                            S
+                          </button>
+                          <button
+                            type="button"
+                            className={`voice-pill-btn ${isEmph ? 'emph-on' : ''}`}
+                            onClick={() => handleEmphasizeTrack(tr.staffKey)}
+                            title={`${tr.label} hervorheben`}
+                          >
+                            <Star size={12} fill={isEmph ? 'currentColor' : 'none'} />
+                          </button>
+                          <button
+                            type="button"
+                            className="voice-pill-btn"
+                            onClick={() => handleDownloadPartXml(tr)}
+                            title={`Stimmen-Auszug (${tr.label}) herunterladen`}
+                          >
+                            <Download size={12} />
+                          </button>
+                          <select
+                            className="voice-inst-select"
+                            value={tr.instrument}
+                            onChange={(e) =>
+                              handleSetTrackInstrument(tr.staffKey, e.target.value as InstrumentId)
+                            }
+                            title={`Instrument für ${tr.label}`}
+                          >
+                            {INSTRUMENT_GROUPS.map((grp) => (
+                              <optgroup key={grp.group} label={grp.group}>
+                                {grp.items.map((it) => (
+                                  <option key={it.id} value={it.id}>
+                                    {it.label}
+                                  </option>
+                                ))}
+                              </optgroup>
+                            ))}
+                          </select>
+                          <input
+                            type="range"
+                            className="voice-vol-slider"
+                            min={0}
+                            max={100}
+                            value={Math.round(tr.volume * 100)}
+                            disabled={!tr.visible || tr.muted}
+                            onChange={(e) =>
+                              handleSetTrackVolume(tr.staffKey, parseInt(e.target.value, 10) / 100)
+                            }
+                            title={`Lautstärke ${tr.label}: ${Math.round(tr.volume * 100)}%`}
+                          />
+                          {midiSupported && (selectedMidiOutId || midiOutputs.length > 0) && (
+                            <>
+                              {midiOutputs.length > 0 && (
+                                <select
+                                  className="voice-midi-out-select"
+                                  value={tr.midiOutputId}
+                                  onChange={(e) =>
+                                    handleSetTrackMidiOutput(tr.staffKey, e.target.value)
+                                  }
+                                  title={`MIDI-Out für ${tr.label}`}
+                                >
+                                  <option value="">Out: Std</option>
+                                  {midiOutputs.map((p) => (
+                                    <option key={p.id} value={p.id}>
+                                      {p.name}
+                                    </option>
+                                  ))}
+                                </select>
+                              )}
+                              <select
+                                className="voice-ch-select"
+                                value={tr.midiChannel}
+                                onChange={(e) =>
+                                  handleSetTrackMidiChannel(
+                                    tr.staffKey,
+                                    parseInt(e.target.value, 10)
+                                  )
+                                }
+                                title={`MIDI-Kanal für ${tr.label}`}
+                              >
+                                {Array.from({ length: 16 }, (_, ci) => ci + 1).map((ch) => (
+                                  <option key={ch} value={ch}>
+                                    Ch{ch}
+                                  </option>
+                                ))}
+                              </select>
+                            </>
+                          )}
+                        </div>
+                      );
+                    })}
+                  </div>
+                  <div className="row gap-1">
+                    <button
+                      type="button"
+                      className="btn btn-secondary btn-xs"
+                      disabled={exportingWav || stepCount === 0}
+                      onClick={() => void handleExportPracticeWav()}
+                    >
+                      <FileAudio size={13} /> {exportingWav ? 'Rendere…' : 'Übe-WAV'}
+                    </button>
+                    {(staffTracks.some((t) => !t.visible || t.muted) || emphasizedStaffKey !== null) && (
+                      <button
+                        type="button"
+                        className="btn btn-secondary btn-xs"
+                        onClick={() => {
+                          setEmphasizedStaffKey(null);
+                          handleResetTracks();
+                        }}
+                      >
+                        Alle an
+                      </button>
+                    )}
+                  </div>
+                </div>
+              )}
+            </>
+          )}
+
+          {activePopup === 'tools' && (
+            <div className="studio-popup-section">
+              <div className="row between gap-1">
+                <strong className="tiny row gap-1">
+                  <Timer size={13} className="text-sky" /> Metronom, Stimmpfeife, Transp. &amp; MIDI
+                </strong>
+                <button
+                  type="button"
+                  className="btn-icon"
+                  onClick={() => setActivePopup(null)}
+                  title="Schließen"
+                >
+                  <X size={14} />
+                </button>
+              </div>
+
+              <div className="row gap-1 wrap">
+                <label className="audio-control">
+                  <Gauge size={14} className="muted" />
+                  <span className="tiny muted audio-bpm-label">{bpm} BPM</span>
+                  <input
+                    type="range"
+                    min={40}
+                    max={220}
+                    step={5}
+                    value={bpm}
+                    onChange={(e) => setBpm(parseInt(e.target.value, 10))}
+                  />
+                </label>
+                <button type="button" className="ab-btn set" onClick={handleTapTempo}>
+                  Tap
+                </button>
+                <button
+                  type="button"
+                  className={`btn btn-secondary btn-xs ${metronomeOn ? 'active-chip' : ''}`}
+                  onClick={() => setMetronomeOn((v) => !v)}
+                >
+                  <Timer size={13} /> Beim Play
+                </button>
+                <button
+                  type="button"
+                  className={`btn btn-secondary btn-xs ${metronomeOnlyRunning ? 'active-chip' : ''}`}
+                  onClick={toggleMetronomeOnly}
+                >
+                  <Timer size={13} /> {metronomeOnlyRunning ? 'Metronom AN' : 'Solo-Klick'}
+                </button>
+                <button
+                  type="button"
+                  className={`ab-btn ${metronomeVisualOn ? 'loop-on' : ''}`}
+                  onClick={() => setMetronomeVisualOn((v) => !v)}
+                >
+                  Blitz
+                </button>
+                {metronomeVisualOn && (
+                  <div className="row" style={{ gap: 3 }}>
+                    {METRONOME_COLORS.map((c) => (
+                      <button
+                        key={c}
+                        type="button"
+                        onClick={() => setMetronomeVisualColor(c)}
+                        style={{
+                          width: 14,
+                          height: 14,
+                          borderRadius: '50%',
+                          backgroundColor: c,
+                          border:
+                            metronomeVisualColor === c
+                              ? '2px solid #fff'
+                              : '1px solid rgba(255,255,255,0.25)',
+                          cursor: 'pointer',
+                        }}
+                        aria-label={`Metronomfarbe ${c}`}
+                      />
+                    ))}
+                  </div>
+                )}
+                <button
+                  type="button"
+                  className={`btn btn-secondary btn-xs ${countInOn ? 'active-chip' : ''}`}
+                  onClick={() => setCountInOn((v) => !v)}
+                >
+                  Vorzähler
+                </button>
+                {countInOn && (
+                  <button
+                    type="button"
+                    className="ab-btn set"
+                    onClick={() => setCountInBars((b) => (b === 1 ? 2 : 1))}
+                  >
+                    {countInBars}T
+                  </button>
+                )}
+              </div>
+
+              {musicXmlUrl && displayMode !== 'scan' && (
+                <div className="transpose-group">
+                  <span className="tiny muted">Transp.</span>
+                  <button
+                    type="button"
+                    className="ab-btn"
+                    onClick={() => applyTranspose(transposeSemitones - 1)}
+                  >
+                    −
+                  </button>
+                  <span className="tiny" style={{ minWidth: 34, textAlign: 'center', fontWeight: 700 }}>
+                    {transposeSemitones > 0 ? `+${transposeSemitones}` : transposeSemitones}
+                  </span>
+                  <button
+                    type="button"
+                    className="ab-btn"
+                    onClick={() => applyTranspose(transposeSemitones + 1)}
+                  >
+                    +
+                  </button>
+                  {[
+                    { label: 'C', val: 0 },
+                    { label: 'Bb', val: 2 },
+                    { label: 'Eb', val: -3 },
+                    { label: 'F', val: 7 },
+                  ].map((p) => (
+                    <button
+                      key={p.label}
+                      type="button"
+                      className={`ab-btn ${transposeSemitones === p.val ? 'set' : ''}`}
+                      onClick={() => applyTranspose(p.val)}
+                    >
+                      {p.label}
+                    </button>
+                  ))}
+                </div>
+              )}
+
+              <div className="tuner-group">
+                <button
+                  type="button"
+                  className={`btn btn-secondary btn-xs ${tunerActive ? 'active-chip' : ''}`}
+                  onClick={() => toggleTuner()}
+                >
+                  <Radio size={13} /> {tunerActive ? 'Pfeife AUS' : 'Stimmpfeife'}
+                </button>
+                {([440, 442, 443] as const).map((hz) => (
+                  <button
+                    key={hz}
+                    type="button"
+                    className={`ab-btn ${tunerHz === hz ? 'set' : ''}`}
+                    onClick={() => toggleTuner(hz)}
+                  >
+                    {hz}
+                  </button>
+                ))}
+                <div className="pitch-pipe-grid">
+                  {PITCH_PIPE_NOTES.map((pn) => (
+                    <button
+                      key={pn.midi}
+                      type="button"
+                      className={`pitch-pipe-key ${pn.sharp ? 'is-sharp' : ''} ${
+                        tunerActive && pitchPipeNote === pn.midi ? 'active' : ''
+                      }`}
+                      onClick={() => toggleTuner(undefined, pn.midi)}
+                    >
+                      {pn.label}
+                    </button>
+                  ))}
+                </div>
+              </div>
+
+              <div className="midi-settings-block">
+                <div className="row gap-1 wrap">
+                  <span className="tiny muted row gap-1">
+                    <Cable size={13} /> MIDI
+                  </span>
+                  <button
+                    type="button"
+                    className="ab-btn"
+                    onClick={() => void refreshMidiPorts()}
+                  >
+                    Suchen
+                  </button>
+                  {!midiSupported && (
+                    <span className="tiny muted">Web MIDI in dieser WebView nicht aktiv (CoreMIDI vorbereitet).</span>
+                  )}
+                </div>
+                {midiSupported && (
+                  <>
+                    <div className="row gap-1 wrap">
+                      <select
+                        className="audio-select"
+                        value={selectedMidiInId}
+                        onChange={(e) => setSelectedMidiInId(e.target.value)}
+                      >
+                        <option value="">MIDI-In: Aus</option>
+                        {midiInputs.map((p) => (
+                          <option key={p.id} value={p.id}>
+                            In: {p.name}
+                          </option>
+                        ))}
+                      </select>
+                      <select
+                        className="audio-select"
+                        value={selectedMidiOutId}
+                        onChange={(e) => setSelectedMidiOutId(e.target.value)}
+                      >
+                        <option value="">MIDI-Out: Aus</option>
+                        {midiOutputs.map((p) => (
+                          <option key={p.id} value={p.id}>
+                            Out: {p.name}
+                          </option>
+                        ))}
+                      </select>
+                    </div>
+                    {selectedMidiInId && (
+                      <div className="row gap-1 wrap">
+                        {(
+                          [
+                            { id: 'prev', label: 'Zurück' },
+                            { id: 'next', label: 'Weiter' },
+                            { id: 'playPause', label: 'Play/Pause' },
+                          ] as const
+                        ).map((act) => (
+                          <button
+                            key={act.id}
+                            type="button"
+                            className={`ab-btn ${
+                              learningMidiAction === act.id
+                                ? 'loop-on'
+                                : midiBindings[act.id]
+                                  ? 'set'
+                                  : ''
+                            }`}
+                            onClick={() =>
+                              setLearningMidiAction((cur) => (cur === act.id ? null : act.id))
+                            }
+                          >
+                            {learningMidiAction === act.id
+                              ? `${act.label}: Taste drücken…`
+                              : `${act.label}: ${formatMidiBinding(midiBindings[act.id])}`}
+                          </button>
+                        ))}
+                      </div>
+                    )}
+                  </>
+                )}
+              </div>
+
+              {musicXmlUrl && (
+                <div className="row gap-1 wrap">
+                  <button
+                    type="button"
+                    className="btn btn-secondary btn-xs"
+                    disabled={exportingWav || stepCount === 0}
+                    onClick={() => void handleExportPracticeWav()}
+                  >
+                    <FileAudio size={13} /> {exportingWav ? '…' : 'WAV'}
+                  </button>
+                  <a
+                    className="btn btn-secondary btn-xs"
+                    href={musicXmlUrl}
+                    download={`${title}.musicxml`}
+                  >
+                    <Download size={13} /> XML
+                  </a>
+                  {midiUrl && (
+                    <a className="btn btn-secondary btn-xs" href={midiUrl} download={`${title}.mid`}>
+                      <Download size={13} /> MIDI
+                    </a>
+                  )}
+                </div>
+              )}
+            </div>
+          )}
+
+          {activePopup === 'pen' && projectId && (
+            <div className="studio-popup-section">
+              <div className="row between gap-1">
+                <strong className="tiny row gap-1">
+                  <PenTool size={13} className="text-sky" /> Stift, Stempel &amp; Ebenen ({activeLayerName})
+                </strong>
+                <button
+                  type="button"
+                  className="btn-icon"
+                  onClick={() => {
+                    setDrawTool('off');
+                    setActivePopup(null);
+                  }}
+                  title="Stift beenden"
+                >
+                  <X size={14} />
+                </button>
+              </div>
+
+              <div className="row gap-1 wrap">
+                <button
+                  type="button"
+                  className={`btn btn-secondary btn-xs ${drawTool === 'red' ? 'active-chip' : ''}`}
+                  onClick={() => setDrawTool('red')}
+                >
+                  <PenTool size={12} className="text-red" /> Rot
+                </button>
+                <button
+                  type="button"
+                  className={`btn btn-secondary btn-xs ${drawTool === 'blue' ? 'active-chip' : ''}`}
+                  onClick={() => setDrawTool('blue')}
+                >
+                  <PenTool size={12} className="text-sky" /> Blau
+                </button>
+                <button
+                  type="button"
+                  className={`btn btn-secondary btn-xs ${drawTool === 'highlight' ? 'active-chip' : ''}`}
+                  onClick={() => setDrawTool('highlight')}
+                >
+                  <Highlighter size={12} className="text-amber" /> Marker
+                </button>
+                <button
+                  type="button"
+                  className={`btn btn-secondary btn-xs ${drawTool === 'stamp' ? 'active-chip' : ''}`}
+                  onClick={() => setDrawTool('stamp')}
+                >
+                  <Stamp size={12} /> Stempel
+                </button>
+                <button
+                  type="button"
+                  className={`btn btn-secondary btn-xs ${drawTool === 'text' ? 'active-chip' : ''}`}
+                  onClick={() => setDrawTool('text')}
+                >
+                  <Type size={12} /> Text
+                </button>
+                {originalPages.length > 1 && displayMode === 'scan' && (
+                  <button
+                    type="button"
+                    className={`btn btn-secondary btn-xs ${drawTool === 'link' ? 'active-chip' : ''}`}
+                    onClick={() => setDrawTool('link')}
+                  >
+                    <Link2 size={12} /> Link
+                  </button>
+                )}
+                <button
+                  type="button"
+                  className={`btn btn-secondary btn-xs ${drawTool === 'eraser' ? 'active-chip' : ''}`}
+                  onClick={() => setDrawTool('eraser')}
+                >
+                  <Eraser size={12} /> Radierer
+                </button>
+              </div>
+
+              {drawTool === 'stamp' && (
+                <div className="stamp-palette">
+                  {STAMP_PRESETS.map((sym) => (
+                    <button
+                      key={sym}
+                      type="button"
+                      className={`ab-btn ${activeStampText === sym ? 'set' : ''}`}
+                      onClick={() => setActiveStampText(sym)}
+                    >
+                      {sym}
+                    </button>
+                  ))}
+                </div>
+              )}
+
+              {drawTool === 'text' && (
+                <div className="row gap-1 wrap">
+                  <input
+                    type="text"
+                    className="stamp-text-input"
+                    value={customTextInput}
+                    onChange={(e) => setCustomTextInput(e.target.value)}
+                    placeholder="Text-Stempel…"
+                    maxLength={32}
+                  />
+                  <span className="tiny muted">Auf Blatt tippen zum Platzieren</span>
+                </div>
+              )}
+
+              {drawTool === 'link' && originalPages.length > 1 && (
+                <div className="row gap-1 wrap">
+                  <span className="tiny muted">Zielseite:</span>
+                  <select
+                    className="zoom-select"
+                    value={linkTargetPage}
+                    onChange={(e) => setLinkTargetPage(parseInt(e.target.value, 10))}
+                  >
+                    {originalPages.map((p, idx) => (
+                      <option key={p.id} value={idx + 1}>
+                        Seite {idx + 1}
+                      </option>
+                    ))}
+                  </select>
+                </div>
+              )}
+
+              <div className="layer-panel">
+                {layers.map((l) => {
+                  const count =
+                    annotations.filter((a) => (a.layer ?? 1) === l.id).length +
+                    stamps.filter((s) => s.layer === l.id).length;
+                  const isActive = l.id === activeLayer;
+                  return (
+                    <div key={l.id} className={`layer-row ${isActive ? 'is-active' : ''}`}>
+                      <button
+                        type="button"
+                        className={`voice-pill-btn ${l.visible ? 'on' : ''}`}
+                        onClick={() => handleToggleLayerVisible(l.id)}
+                      >
+                        {l.visible ? <Eye size={13} /> : <EyeOff size={13} />}
+                      </button>
+                      {isActive ? (
+                        <input
+                          type="text"
+                          className="layer-name-input"
+                          value={l.name}
+                          maxLength={24}
+                          onChange={(e) => handleRenameLayer(l.id, e.target.value)}
+                          onBlur={() => handleCommitLayerName(l.id)}
+                        />
+                      ) : (
+                        <button
+                          type="button"
+                          className="layer-name-btn"
+                          onClick={() => {
+                            setActiveLayer(l.id);
+                            setPendingDeleteLayerId(null);
+                          }}
+                        >
+                          {l.name}
+                        </button>
+                      )}
+                      <span className="tiny muted layer-count">{count}</span>
+                      {layers.length > 1 && (
+                        <button
+                          type="button"
+                          className="btn-icon danger-hover"
+                          onClick={() => handleDeleteLayer(l.id)}
+                        >
+                          {pendingDeleteLayerId === l.id ? (
+                            <span className="tiny text-red">Löschen?</span>
+                          ) : (
+                            <Trash2 size={12} />
+                          )}
+                        </button>
+                      )}
+                    </div>
+                  );
+                })}
+                <div className="row between gap-1 wrap">
+                  <div className="row gap-1">
+                    <button
+                      type="button"
+                      className="btn btn-secondary btn-xs"
+                      disabled={layers.length >= MAX_ANNOTATION_LAYERS}
+                      onClick={handleAddLayer}
+                    >
+                      <Plus size={12} /> Ebene
+                    </button>
+                    <button
+                      type="button"
+                      className="btn btn-secondary btn-xs"
+                      disabled={
+                        annotations.length === 0 && stamps.length === 0 && jumpLinks.length === 0
+                      }
+                      onClick={() => {
+                        while (undoStackRef.current.length > 0) {
+                          const last = undoStackRef.current.pop()!;
+                          if (last.kind === 'stroke' && annotations.some((a) => a.id === last.id)) {
+                            const next = annotations.filter((a) => a.id !== last.id);
+                            setAnnotations(next);
+                            forscoreStore.saveAnnotations(projectId, next);
+                            return;
+                          }
+                          if (last.kind === 'stamp' && stamps.some((s) => s.id === last.id)) {
+                            const next = stamps.filter((s) => s.id !== last.id);
+                            setStamps(next);
+                            forscoreStore.saveStamps(projectId, next);
+                            return;
+                          }
+                          if (last.kind === 'link' && jumpLinks.some((l) => l.id === last.id)) {
+                            const next = jumpLinks.filter((l) => l.id !== last.id);
+                            setJumpLinks(next);
+                            forscoreStore.saveJumpLinks(projectId, next);
+                            return;
+                          }
+                        }
+                      }}
+                      title="Rückgängig"
+                    >
+                      <Undo2 size={12} />
+                    </button>
+                    <button
+                      type="button"
+                      className="btn btn-secondary btn-xs"
+                      disabled={
+                        !annotations.some((a) => (a.layer ?? 1) === activeLayer) &&
+                        !stamps.some((s) => s.layer === activeLayer)
+                      }
+                      onClick={() => {
+                        const nextStrokes = annotations.filter(
+                          (a) => (a.layer ?? 1) !== activeLayer
+                        );
+                        const nextStamps = stamps.filter((s) => s.layer !== activeLayer);
+                        setAnnotations(nextStrokes);
+                        setStamps(nextStamps);
+                        forscoreStore.saveAnnotations(projectId, nextStrokes);
+                        forscoreStore.saveStamps(projectId, nextStamps);
+                      }}
+                      title="Ebene leeren"
+                    >
+                      <Trash2 size={12} />
+                    </button>
+                  </div>
+                  <button
+                    type="button"
+                    className="btn btn-primary btn-xs"
+                    onClick={() => {
+                      setDrawTool('off');
+                      setActivePopup(null);
+                    }}
+                  >
+                    <Check size={12} /> Fertig
+                  </button>
+                </div>
+              </div>
+            </div>
+          )}
+
+          {activePopup === 'editor' && musicXmlUrl && onSaveMusicXml && (
+            <div className="studio-popup-section">
+              <div className="row between wrap gap-1">
+                <div className="row gap-1">
+                  <button
+                    type="button"
+                    className="btn-icon"
+                    disabled={fixMeasure <= 1 || savingFix}
+                    onClick={() => {
+                      const nextM = Math.max(1, fixMeasure - 1);
+                      setFixMeasure(nextM);
+                      setSelectedNoteIdx(0);
+                      seekToMeasure(nextM);
+                    }}
+                  >
+                    <ChevronLeft size={14} />
+                  </button>
+                  <strong className="tiny">
+                    Takt {fixMeasure}/{Math.max(1, totalMeasures)}
+                  </strong>
+                  <button
+                    type="button"
+                    className="btn-icon"
+                    disabled={fixMeasure >= Math.max(1, totalMeasures) || savingFix}
+                    onClick={() => {
+                      const nextM = Math.min(Math.max(1, totalMeasures), fixMeasure + 1);
+                      setFixMeasure(nextM);
+                      setSelectedNoteIdx(0);
+                      seekToMeasure(nextM);
+                    }}
+                  >
+                    <ChevronRight size={14} />
+                  </button>
+                </div>
+                <div className="row gap-1 wrap">
+                  {unsavedXmlDirty && (
+                    <>
+                      <button
+                        type="button"
+                        className="btn btn-primary btn-xs"
+                        disabled={savingFix}
+                        onClick={() => void handleSaveDraftXml()}
+                      >
+                        <Save size={12} /> Speichern
+                      </button>
+                      <button
+                        type="button"
+                        className="btn btn-secondary btn-xs"
+                        disabled={savingFix}
+                        onClick={() => void handleDiscardDraftXml()}
+                      >
+                        Verwerfen
+                      </button>
+                    </>
+                  )}
+                  <button
+                    type="button"
+                    className="btn-icon"
+                    onClick={() => {
+                      if (guardDiscardUnsavedEditor()) setActivePopup(null);
+                    }}
+                    title="Editor schließen"
+                  >
+                    <X size={14} />
+                  </button>
+                </div>
+              </div>
+
+              {fixNotes.length === 0 ? (
+                <span className="tiny muted">Keine bearbeitbaren Noten in Takt {fixMeasure}.</span>
+              ) : (
+                <div className="note-chip-list">
+                  {fixNotes.map((n) => (
+                    <button
+                      key={n.index}
+                      type="button"
+                      className={`note-chip ${selectedNoteIdx === n.index ? 'active' : ''}`}
+                      onClick={() => {
+                        setSelectedNoteIdx(n.index);
+                        seekToMeasure(fixMeasure);
+                      }}
+                    >
+                      {n.staff > 1 ? `S${n.staff}:` : ''}
+                      {n.label}
+                    </button>
+                  ))}
+                </div>
+              )}
+
+              {selectedNoteIdx !== null && fixNotes[selectedNoteIdx] && (
+                <div className="row gap-1 wrap">
+                  <button
+                    type="button"
+                    className="ab-btn set"
+                    disabled={savingFix}
+                    onClick={() => void handleApplyNoteFix({ kind: 'shift', delta: -1 })}
+                  >
+                    −1 HT
+                  </button>
+                  <button
+                    type="button"
+                    className="ab-btn set"
+                    disabled={savingFix}
+                    onClick={() => void handleApplyNoteFix({ kind: 'shift', delta: 1 })}
+                  >
+                    +1 HT
+                  </button>
+                  <button
+                    type="button"
+                    className="ab-btn"
+                    disabled={savingFix}
+                    onClick={() => void handleApplyNoteFix({ kind: 'alter', alter: -1 })}
+                  >
+                    ♭
+                  </button>
+                  <button
+                    type="button"
+                    className="ab-btn"
+                    disabled={savingFix}
+                    onClick={() => void handleApplyNoteFix({ kind: 'alter', alter: 0 })}
+                  >
+                    ♮
+                  </button>
+                  <button
+                    type="button"
+                    className="ab-btn"
+                    disabled={savingFix}
+                    onClick={() => void handleApplyNoteFix({ kind: 'alter', alter: 1 })}
+                  >
+                    ♯
+                  </button>
+                  {(['whole', 'half', 'quarter', 'eighth', '16th'] as const).map((nt, i) => (
+                    <button
+                      key={nt}
+                      type="button"
+                      className={`ab-btn ${fixNotes[selectedNoteIdx]?.type === nt ? 'set' : ''}`}
+                      disabled={savingFix}
+                      onClick={() => void handleApplyNoteFix({ kind: 'type', noteType: nt })}
+                    >
+                      {['1/1', '1/2', '1/4', '1/8', '1/16'][i]}
+                    </button>
+                  ))}
+                  <button
+                    type="button"
+                    className="ab-btn"
+                    disabled={savingFix}
+                    onClick={() => void handleApplyNoteFix({ kind: 'toggleTie' })}
+                  >
+                    ⌢ Bogen
+                  </button>
+                  <button
+                    type="button"
+                    className="ab-btn"
+                    disabled={savingFix}
+                    onClick={() => void handleApplyNoteFix({ kind: 'toRest' })}
+                  >
+                    → Pause
+                  </button>
+                  <button
+                    type="button"
+                    className="ab-btn"
+                    disabled={savingFix}
+                    onClick={() => void handleApplyNoteFix({ kind: 'delete' })}
+                  >
+                    <Trash2 size={11} /> Löschen
+                  </button>
+                </div>
+              )}
+            </div>
+          )}
+        </div>
+      )}
+
+      {!chromeHidden &&
+        displayMode === 'scan' &&
+        activePopup === null &&
+        (originalPages.length > 1 || (onEditOriginalPage && currentOriginalPage)) && (
+          <div className="scan-pager-pill">
+            {originalPages.length > 1 && (
+              <>
+                <button
+                  type="button"
+                  className="btn-icon"
+                  disabled={scanPageIdx === 0 && !halfPageSplit}
+                  onClick={goPrevScanPage}
+                  title="Vorherige Seite"
+                >
+                  <ChevronLeft size={16} />
+                </button>
+                <span className="tiny">
+                  {halfPageSplit && originalPages[scanPageIdx + 1]
+                    ? `S. ${scanPageIdx + 1}↓/${scanPageIdx + 2}↑`
+                    : `S. ${scanPageIdx + 1}/${originalPages.length}`}
+                </span>
+                <button
+                  type="button"
+                  className="btn-icon"
+                  disabled={scanPageIdx >= originalPages.length - 1}
+                  onClick={goNextScanPage}
+                  title="Nächste Seite"
+                >
+                  <ChevronRight size={16} />
+                </button>
+                <button
+                  type="button"
+                  className={`ab-btn ${halfPageMode ? 'set' : ''}`}
+                  onClick={() =>
+                    setHalfPageMode((m) => {
+                      if (m) setHalfPageSplit(false);
+                      return !m;
+                    })
+                  }
+                  title="Halbseitiges Umblättern"
+                >
+                  ½
+                </button>
+              </>
+            )}
+            {onEditOriginalPage && currentOriginalPage && (
+              <button
+                type="button"
+                className="ab-btn"
+                onClick={() => onEditOriginalPage(currentOriginalPage.id)}
+                title="Vorlage zuschneiden, entzerren & Kontrast erhöhen"
+              >
+                <SlidersHorizontal size={12} /> Optimieren
+              </button>
+            )}
+          </div>
+        )}
+
       {showKeyboardRoll && musicXmlUrl && (
         <KeyboardRoll
           playbackNotes={activePlaybackNotes}
@@ -4444,16 +4335,26 @@ export const ScorePreview: React.FC<ScorePreviewProps> = ({
         />
       )}
 
-      {(!isFullscreen || fsChromeVisible) && (
-        <div className="studio-floating-dock" role="toolbar" aria-label="Studio Schnellzugriff">
-          {canSwitchProject && onOpenProjectPicker && (
+      {!chromeHidden && (
+        <div className="studio-floating-dock" role="toolbar" aria-label="Studio Navigation">
+          {openLibraryAction && (
             <button
               type="button"
               className="dock-btn"
-              onClick={onOpenProjectPicker}
-              title="Bibliothek, Suche & Lesezeichen einblenden"
+              onClick={openLibraryAction}
+              title="Bibliothek & Lesezeichen"
             >
               <Library size={17} />
+            </button>
+          )}
+          {onOpenScanMenu && (
+            <button
+              type="button"
+              className="dock-btn"
+              onClick={onOpenScanMenu}
+              title="Neuer Scan / Import"
+            >
+              <Camera size={17} />
             </button>
           )}
           {musicXmlUrl && (
@@ -4467,60 +4368,53 @@ export const ScorePreview: React.FC<ScorePreviewProps> = ({
               {isPlaying || countInBeat !== null ? <Pause size={17} /> : <Play size={17} />}
             </button>
           )}
-          {musicXmlUrl && displayMode !== 'scan' && staffTracks.length >= 2 && (
-            <button
-              type="button"
-              className={`dock-btn ${showVoiceMixer ? 'active' : ''}`}
-              onClick={() => {
-                setShowVoiceMixer((v) => !v);
-                setShowAudioSettings(false);
-                setShowNoteFix(false);
-              }}
-              title="Stimmen-Mixer, Mikro-Übe-Stimme & MIDI-Routing"
-            >
-              <Layers size={17} />
-            </button>
-          )}
           <button
             type="button"
-            className={`dock-btn ${showAudioSettings ? 'active' : ''}`}
-            onClick={() => {
-              setShowAudioSettings((v) => !v);
-              setShowVoiceMixer(false);
-              setShowNoteFix(false);
-            }}
-            title="Studio-Tools: Metronom, Stimmpfeife & MIDI"
+            className={`dock-btn ${activePopup === 'player' ? 'active' : ''}`}
+            onClick={() => toggleStudioPopup('player')}
+            title="Player, A-B Loop, Zoom & Stimmen-Mixer"
           >
             <SlidersHorizontal size={17} />
+          </button>
+          <button
+            type="button"
+            className={`dock-btn ${activePopup === 'tools' || metronomeOnlyRunning || tunerActive ? 'active' : ''}`}
+            onClick={() => toggleStudioPopup('tools')}
+            title="Metronom, Stimmpfeife, Transposition & MIDI"
+          >
+            <Timer size={17} />
           </button>
           {projectId && (
             <button
               type="button"
-              className={`dock-btn ${drawTool !== 'off' ? 'active' : ''}`}
-              onClick={() => setDrawTool((t) => (t === 'off' ? 'red' : 'off'))}
+              className={`dock-btn ${activePopup === 'pen' || drawTool !== 'off' ? 'active' : ''}`}
+              onClick={() => toggleStudioPopup('pen')}
               title="Stift, Stempel & Ebenen"
             >
               <PenTool size={17} />
             </button>
           )}
-          {onToggleInvertSheet && (
+          {onOpenThemeMenu ? (
             <button
               type="button"
-              className={`dock-btn ${invertSheet ? 'active' : ''}`}
-              onClick={onToggleInvertSheet}
-              title="Notenblatt invertieren (Nacht- / Bühnenmodus)"
+              className="dock-btn"
+              onClick={onOpenThemeMenu}
+              title="Design, Nachtmodus & System"
             >
-              {invertSheet ? <Sun size={17} /> : <Moon size={17} />}
+              <Palette size={17} />
             </button>
+          ) : (
+            onToggleInvertSheet && (
+              <button
+                type="button"
+                className={`dock-btn ${invertSheet ? 'active' : ''}`}
+                onClick={onToggleInvertSheet}
+                title="Notenblatt invertieren"
+              >
+                {invertSheet ? <Sun size={17} /> : <Moon size={17} />}
+              </button>
+            )
           )}
-          <button
-            type="button"
-            className={`dock-btn ${isFullscreen ? 'active' : ''}`}
-            onClick={() => void toggleFullscreen()}
-            title={isFullscreen ? 'Vollbild beenden' : 'Vollbild'}
-          >
-            {isFullscreen ? <Minimize2 size={17} /> : <Maximize2 size={17} />}
-          </button>
         </div>
       )}
     </div>
