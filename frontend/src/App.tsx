@@ -2,7 +2,9 @@ import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import {
   Camera,
   Cpu,
+  FileAudio,
   FileMusic,
+  Folder,
   FolderPlus,
   ImagePlus,
   Loader2,
@@ -12,10 +14,9 @@ import {
   Trash2,
   ArrowUp,
   ArrowDown,
-  ArrowLeft,
   CheckCircle2,
-  AlertCircle,
   Clock,
+  AlertCircle,
   Smartphone,
   Upload,
   Search,
@@ -47,6 +48,7 @@ import {
   Palette,
   Moon,
   Sun,
+  Cable,
 } from 'lucide-react';
 import { api, getBackendOrigin, setBackendOrigin } from './api';
 import { localStore } from './browser/localStore';
@@ -58,6 +60,7 @@ import {
   parseBookmarksCsv,
   parseProjectArchive,
   parseSetlistBundle,
+  renderPracticeWavBlob,
   serializeProjectArchive,
   serializeSetlistBundle,
 } from './browser/scoreTools';
@@ -68,7 +71,11 @@ import {
   type ImageCropEnhanceState,
 } from './components/ImageCropEnhanceEditor';
 import { ProjectMetadataEditor } from './components/ProjectMetadataEditor';
-import { ScorePreview, type OriginalPageAsset } from './components/ScorePreview';
+import {
+  parseMusicXmlForPlayback,
+  ScorePreview,
+  type OriginalPageAsset,
+} from './components/ScorePreview';
 import { ScanProgressOverlay, type LiveCvState } from './components/ScanProgressOverlay';
 import {
   cropRectBlob,
@@ -78,12 +85,27 @@ import {
   detectSheetBoundsRect,
   processPageImageBlob,
 } from './utils/imageEnhance';
+import { t } from './utils/i18n';
+import {
+  formatMidiBinding,
+  loadMidiBindings,
+  loadMidiPortSelection,
+  requestMidiPorts,
+  saveMidiBindings,
+  saveMidiPortSelection,
+  subscribeMidiInput,
+  type MidiAction,
+  type MidiBindingsMap,
+  type MidiEvent,
+  type MidiPortInfo,
+} from './utils/midiBridge';
 import { usePinchZoom } from './utils/usePinchZoom';
 import {
   applyUiPreferences,
   loadUiPreferences,
   saveUiPreferences,
   type UiAccentId,
+  type UiLanguage,
   type UiPreferences,
   type UiThemeMode,
 } from './utils/uiTheme';
@@ -181,9 +203,41 @@ export const App: React.FC = () => {
   // Modals & Overlays
   const [cameraMode, setCameraMode] = useState<'new' | 'append' | null>(null);
   const [uiPrefs, setUiPrefs] = useState<UiPreferences>(() => loadUiPreferences());
+  const [themeSubTab, setThemeSubTab] = useState<'design' | 'midi'>('design');
   const [lightboxPageIdx, setLightboxPageIdx] = useState<number | null>(null);
   const [lightboxZoom, setLightboxZoom] = useState(1.0);
   const [showNewProjectForm, setShowNewProjectForm] = useState(false);
+
+  // Library Folders (Verzeichnisse)
+  const [libraryFolders, setLibraryFolders] = useState<string[]>(() => {
+    try {
+      const raw = localStorage.getItem('musiscan_folders_v1');
+      return raw ? (JSON.parse(raw) as string[]) : [];
+    } catch {
+      return [];
+    }
+  });
+  const [projectFolders, setProjectFolders] = useState<Record<string, string>>(() => {
+    try {
+      const raw = localStorage.getItem('musiscan_project_folders_v1');
+      return raw ? (JSON.parse(raw) as Record<string, string>) : {};
+    } catch {
+      return {};
+    }
+  });
+  const [activeFolderFilter, setActiveFolderFilter] = useState<string>('__all__');
+  const [showNewFolderForm, setShowNewFolderForm] = useState(false);
+  const [newFolderName, setNewFolderName] = useState('');
+
+  // MIDI Settings & Learn in Design & System
+  const [midiSupported, setMidiSupported] = useState(false);
+  const [midiInputs, setMidiInputs] = useState<MidiPortInfo[]>([]);
+  const [midiOutputs, setMidiOutputs] = useState<MidiPortInfo[]>([]);
+  const [midiInId, setMidiInId] = useState(() => loadMidiPortSelection().inId);
+  const [midiOutId, setMidiOutId] = useState(() => loadMidiPortSelection().outId);
+  const [midiBindings, setMidiBindings] = useState<MidiBindingsMap>(() => loadMidiBindings());
+  const [learningMidiAction, setLearningMidiAction] = useState<MidiAction | null>(null);
+  const [exportingWav, setExportingWav] = useState(false);
   const [editingPage, setEditingPage] = useState<{
     projectId: string;
     page: PageInfo;
@@ -689,6 +743,22 @@ export const App: React.FC = () => {
     setErrorBanner(null);
     try {
       const nextBlob = await processPageImageBlob(editingPage.blob, pageEditorState);
+      if (editingPage.projectId === '__staged__') {
+        const stagedId = editingPage.page.id;
+        const editedFile = new File([nextBlob], editingPage.page.filename, {
+          type: nextBlob.type || 'image/jpeg',
+        });
+        const newPreview = URL.createObjectURL(nextBlob);
+        setStagedPages((prev) =>
+          prev.map((sp) => {
+            if (sp.id !== stagedId) return sp;
+            if (sp.previewUrl) URL.revokeObjectURL(sp.previewUrl);
+            return { ...sp, file: editedFile, previewUrl: newPreview };
+          })
+        );
+        setEditingPage(null);
+        return;
+      }
       const updated = await localStore.replacePageImage(
         editingPage.projectId,
         editingPage.page.id,
@@ -712,6 +782,153 @@ export const App: React.FC = () => {
       );
     } finally {
       setSavingPageEdit(false);
+    }
+  };
+
+  const openStagedImageEditor = (sp: { id: string; file: File; previewUrl: string | null }) => {
+    setErrorBanner(null);
+    setEditingPageHasBackup(false);
+    setPageEditorState({
+      cropMode: 'none',
+      rect: DEFAULT_RECT_CROP,
+      quad: DEFAULT_QUAD_CORNERS,
+      enhance: DEFAULT_ENHANCE,
+    });
+    setEditingPage({
+      projectId: '__staged__',
+      page: {
+        id: sp.id,
+        filename: sp.file.name,
+        order: 0,
+        status: 'pending',
+        engine_used: null,
+        error_message: null,
+        duration_sec: null,
+        note_count: 0,
+        measure_count: 0,
+        has_musicxml: false,
+        has_midi: false,
+        width: 0,
+        height: 0,
+        created_at: new Date().toISOString(),
+      },
+      blob: sp.file,
+    });
+  };
+
+  const refreshSystemMidiPorts = useCallback(async () => {
+    const res = await requestMidiPorts();
+    setMidiSupported(res.supported);
+    setMidiInputs(res.inputs);
+    setMidiOutputs(res.outputs);
+  }, []);
+
+  useEffect(() => {
+    if (activeOverlay === 'theme' && themeSubTab === 'midi') {
+      void refreshSystemMidiPorts();
+    }
+  }, [activeOverlay, themeSubTab, refreshSystemMidiPorts]);
+
+  useEffect(() => {
+    if (activeOverlay !== 'theme' || themeSubTab !== 'midi' || !midiInId || !learningMidiAction) {
+      return;
+    }
+    return subscribeMidiInput(midiInId, (ev: MidiEvent) => {
+      if ((ev.type === 'cc' && ev.data2 >= 64) || ev.type === 'pc' || ev.type === 'noteon') {
+        const nextMap: MidiBindingsMap = {
+          ...midiBindings,
+          [learningMidiAction]: { type: ev.type, data1: ev.data1, channel: ev.channel },
+        };
+        setMidiBindings(nextMap);
+        saveMidiBindings(nextMap);
+        setLearningMidiAction(null);
+      }
+    });
+  }, [activeOverlay, themeSubTab, midiInId, learningMidiAction, midiBindings]);
+
+  const handleCreateFolder = (e?: React.FormEvent) => {
+    e?.preventDefault();
+    const clean = newFolderName.trim();
+    if (!clean) return;
+    if (!libraryFolders.includes(clean)) {
+      const next = [...libraryFolders, clean];
+      setLibraryFolders(next);
+      try {
+        localStorage.setItem('musiscan_folders_v1', JSON.stringify(next));
+      } catch {
+        // ignore
+      }
+    }
+    setActiveFolderFilter(clean);
+    setNewFolderName('');
+    setShowNewFolderForm(false);
+  };
+
+  const handleAssignProjectFolder = (projId: string, folder: string) => {
+    setProjectFolders((prev) => {
+      const next = { ...prev };
+      if (!folder) delete next[projId];
+      else next[projId] = folder;
+      try {
+        localStorage.setItem('musiscan_project_folders_v1', JSON.stringify(next));
+      } catch {
+        // ignore
+      }
+      return next;
+    });
+  };
+
+  const handleDeleteFolder = (folder: string) => {
+    const nextFolders = libraryFolders.filter((f) => f !== folder);
+    setLibraryFolders(nextFolders);
+    setProjectFolders((prev) => {
+      const next = { ...prev };
+      for (const pid of Object.keys(next)) {
+        if (next[pid] === folder) delete next[pid];
+      }
+      try {
+        localStorage.setItem('musiscan_project_folders_v1', JSON.stringify(next));
+      } catch {
+        // ignore
+      }
+      return next;
+    });
+    try {
+      localStorage.setItem('musiscan_folders_v1', JSON.stringify(nextFolders));
+    } catch {
+      // ignore
+    }
+    if (activeFolderFilter === folder) setActiveFolderFilter('__all__');
+  };
+
+  const handleExportProjectWav = async (proj: ProjectInfo) => {
+    if (!activeUrls.mergedXml || exportingWav) return;
+    setExportingWav(true);
+    setErrorBanner(null);
+    try {
+      const rawXml = await api.fetchText(activeUrls.mergedXml);
+      const parsed = parseMusicXmlForPlayback(rawXml);
+      if (parsed.steps.length === 0) {
+        throw new Error('Keine abspielbaren Noten für WAV-Export gefunden.');
+      }
+      const gains = new Map<number, number>();
+      parsed.tracks.forEach((tr) => gains.set(tr.staffKey, 1.0));
+      const wavBlob = await renderPracticeWavBlob(parsed.steps, parsed.detectedBpm || 100, gains, {
+        metronome: false,
+        beatsPerMeasure: 4,
+      });
+      const url = URL.createObjectURL(wavBlob);
+      const a = document.createElement('a');
+      a.href = url;
+      a.download = `${proj.name.replace(/[^\w\däöüÄÖÜß-]+/g, '_')}_Audio.wav`;
+      document.body.appendChild(a);
+      a.click();
+      a.remove();
+      window.setTimeout(() => URL.revokeObjectURL(url), 1000);
+    } catch (err) {
+      setErrorBanner(err instanceof Error ? err.message : 'WAV-Export fehlgeschlagen.');
+    } finally {
+      setExportingWav(false);
     }
   };
 
@@ -1521,6 +1738,14 @@ export const App: React.FC = () => {
     const q = searchQuery.trim().toLowerCase();
     const filtered = projects.filter((p) => {
       if (groupBy === 'favorites' && !p.favorite) return false;
+      if (activeFolderFilter === '__unfiled__' && projectFolders[p.id]) return false;
+      if (
+        activeFolderFilter !== '__all__' &&
+        activeFolderFilter !== '__unfiled__' &&
+        projectFolders[p.id] !== activeFolderFilter
+      ) {
+        return false;
+      }
       if (!q) return true;
       return (
         p.name.toLowerCase().includes(q) ||
@@ -1558,7 +1783,7 @@ export const App: React.FC = () => {
     return Array.from(map.entries())
       .sort(([a], [b]) => a.localeCompare(b, 'de'))
       .map(([label, items]) => ({ label, items }));
-  }, [projects, searchQuery, groupBy]);
+  }, [projects, searchQuery, groupBy, activeFolderFilter, projectFolders]);
 
   const activeSetlist = useMemo(
     () => (activeSetlistId ? setlists.find((s) => s.id === activeSetlistId) ?? null : null),
@@ -1688,11 +1913,16 @@ export const App: React.FC = () => {
             originalPages={originalPages}
             initialScanPageIdx={practiceStartPageIdx}
             cacheKey={`${activeProject.updated_at}-practice`}
+            lang={uiPrefs.lang}
             canSwitchProject={projects.length > 0}
             onOpenLibrary={() => setActiveOverlay('library')}
             onOpenScanMenu={() => setActiveOverlay('scan')}
             onOpenThemeMenu={() => setActiveOverlay('theme')}
             onOpenDetails={() => {
+              setDetailSubTab('pages');
+              setActiveOverlay('detail');
+            }}
+            onStartRecognizeCurrent={() => {
               setDetailSubTab('pages');
               setActiveOverlay('detail');
             }}
@@ -1837,34 +2067,72 @@ export const App: React.FC = () => {
             onClick={(e) => e.stopPropagation()}
             aria-label="Bibliothek"
           >
-            <div className="studio-sheet-header">
-              <div className="row gap-2">
-                <Library size={18} className="text-sky" />
-                <h2>Bibliothek</h2>
+            <div className="studio-lib-header">
+              <div className="studio-lib-title-row">
+                <Library size={18} className="text-sky" style={{ flexShrink: 0 }} />
+                <h2 className="truncate" style={{ margin: 0, fontSize: '1.02rem' }}>
+                  {t(uiPrefs.lang, 'lib.title')}
+                </h2>
                 <span className="badge badge-pending">{projects.length}</span>
               </div>
-              <div className="row gap-1 wrap">
+              <div className="studio-lib-actions">
                 <button
                   type="button"
                   className="btn btn-primary btn-xs"
                   onClick={() => setActiveOverlay('scan')}
+                  title={t(uiPrefs.lang, 'lib.newScan')}
                 >
-                  <ScanLine size={14} /> Neuer Scan
+                  <ScanLine size={14} /> <span className="hide-xs">{t(uiPrefs.lang, 'lib.newScan')}</span>
                 </button>
                 <button
                   type="button"
                   className="btn btn-secondary btn-xs"
                   onClick={() => importInputRef.current?.click()}
+                  title={t(uiPrefs.lang, 'lib.import')}
                 >
-                  <Upload size={14} /> Import
+                  <Upload size={14} /> <span className="hide-xs">{t(uiPrefs.lang, 'lib.import')}</span>
                 </button>
                 <button
                   type="button"
                   className={`btn btn-secondary btn-xs ${showNewProjectForm ? 'active-chip' : ''}`}
-                  onClick={() => setShowNewProjectForm((v) => !v)}
-                  title="Leeres Projekt anlegen"
+                  onClick={() => {
+                    setShowNewFolderForm(false);
+                    setShowNewProjectForm((v) => !v);
+                  }}
+                  title={t(uiPrefs.lang, 'lib.newProject')}
+                  aria-label={t(uiPrefs.lang, 'lib.newProject')}
                 >
-                  <FolderPlus size={14} /> <span className="hide-xs">Leer</span>
+                  {/* Custom Sheet-with-Note + Plus SVG */}
+                  <svg
+                    width="15"
+                    height="15"
+                    viewBox="0 0 24 24"
+                    fill="none"
+                    stroke="currentColor"
+                    strokeWidth="2"
+                    strokeLinecap="round"
+                    strokeLinejoin="round"
+                    aria-hidden="true"
+                  >
+                    <path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h7" />
+                    <path d="M14 2v6h6" />
+                    <circle cx="9.5" cy="14.5" r="1.6" />
+                    <path d="M11.1 14.5V9.5l3-.8" />
+                    <path d="M18.5 14v6" />
+                    <path d="M15.5 17h6" />
+                  </svg>
+                </button>
+                <button
+                  type="button"
+                  className={`btn btn-secondary btn-xs ${showNewFolderForm ? 'active-chip' : ''}`}
+                  onClick={() => {
+                    setShowNewProjectForm(false);
+                    setShowNewFolderForm((v) => !v);
+                  }}
+                  title={t(uiPrefs.lang, 'lib.newFolder')}
+                  aria-label={t(uiPrefs.lang, 'lib.newFolder')}
+                >
+                  <FolderPlus size={14} />
                 </button>
                 {!backendConnected && (
                   <button
@@ -1963,9 +2231,63 @@ export const App: React.FC = () => {
                     autoFocus
                   />
                   <button type="submit" className="btn btn-primary btn-xs">
-                    <FolderPlus size={14} /> Anlegen
+                    <Plus size={14} /> Anlegen
                   </button>
                 </form>
+              )}
+
+              {showNewFolderForm && (
+                <form onSubmit={handleCreateFolder} className="new-project-form">
+                  <input
+                    type="text"
+                    placeholder={t(uiPrefs.lang, 'lib.folderPrompt')}
+                    value={newFolderName}
+                    onChange={(e) => setNewFolderName(e.target.value)}
+                    autoFocus
+                  />
+                  <button type="submit" className="btn btn-primary btn-xs">
+                    <FolderPlus size={14} /> Ordner
+                  </button>
+                </form>
+              )}
+
+              {libraryFolders.length > 0 && (
+                <div className="folder-chips-bar">
+                  <button
+                    type="button"
+                    className={`ab-btn ${activeFolderFilter === '__all__' ? 'set' : ''}`}
+                    onClick={() => setActiveFolderFilter('__all__')}
+                  >
+                    {t(uiPrefs.lang, 'lib.allFolders')}
+                  </button>
+                  {libraryFolders.map((folder) => (
+                    <span key={folder} className="row" style={{ gap: 2, flexShrink: 0 }}>
+                      <button
+                        type="button"
+                        className={`ab-btn ${activeFolderFilter === folder ? 'set' : ''}`}
+                        onClick={() => setActiveFolderFilter(folder)}
+                      >
+                        <Folder size={11} /> {folder}
+                      </button>
+                      <button
+                        type="button"
+                        className="btn-icon"
+                        style={{ width: 20, height: 20 }}
+                        onClick={() => handleDeleteFolder(folder)}
+                        title={`Verzeichnis „${folder}“ entfernen`}
+                      >
+                        <X size={10} />
+                      </button>
+                    </span>
+                  ))}
+                  <button
+                    type="button"
+                    className={`ab-btn ${activeFolderFilter === '__unfiled__' ? 'set' : ''}`}
+                    onClick={() => setActiveFolderFilter('__unfiled__')}
+                  >
+                    {t(uiPrefs.lang, 'lib.unfiled')}
+                  </button>
+                </div>
               )}
 
               {activeProject && bookmarks.length > 0 && (
@@ -2499,44 +2821,41 @@ export const App: React.FC = () => {
                     </div>
                   </div>
 
-                  <div className={`pages-grid ${stagedPages.length === 1 ? 'single-page' : ''}`}>
+                  <div
+                    className={`staged-thumbs-grid ${
+                      stagedPages.length === 1
+                        ? 'cols-1'
+                        : stagedPages.length === 2
+                          ? 'cols-2'
+                          : 'cols-many'
+                    }`}
+                  >
                     {stagedPages.map((sp, idx) => (
-                      <div key={sp.id} className="page-card">
-                        <div className="page-thumb-wrap">
-                          <span className="page-num">Seite {idx + 1}</span>
-                          {sp.previewUrl ? (
-                            <img src={sp.previewUrl} alt={sp.file.name} className="page-thumb" />
-                          ) : (
-                            <FileMusic size={34} className="muted" />
-                          )}
-                        </div>
-                        <div className="page-meta">
-                          <strong className="truncate">{sp.file.name}</strong>
-                          <div className="page-actions">
-                            <div className="row gap-1">
-                              <button
-                                className="btn-icon"
-                                disabled={idx === 0}
-                                onClick={() => moveStagedPage(idx, -1)}
-                              >
-                                <ArrowUp size={14} />
-                              </button>
-                              <button
-                                className="btn-icon"
-                                disabled={idx === stagedPages.length - 1}
-                                onClick={() => moveStagedPage(idx, 1)}
-                              >
-                                <ArrowDown size={14} />
-                              </button>
-                            </div>
-                            <button
-                              className="btn-icon danger-hover"
-                              onClick={() => removeStagedPage(sp.id)}
-                            >
-                              <Trash2 size={14} />
-                            </button>
-                          </div>
-                        </div>
+                      <div key={sp.id} className="staged-thumb-card" title={sp.file.name}>
+                        {sp.previewUrl ? (
+                          <img src={sp.previewUrl} alt={sp.file.name} />
+                        ) : (
+                          <FileMusic size={28} className="muted" />
+                        )}
+                        <span className="staged-thumb-badge">{idx + 1}</span>
+                        {sp.previewUrl && (
+                          <button
+                            type="button"
+                            className="staged-gear-btn"
+                            onClick={() => openStagedImageEditor(sp)}
+                            title={t(uiPrefs.lang, 'scan.pageGear')}
+                          >
+                            <Settings size={13} />
+                          </button>
+                        )}
+                        <button
+                          type="button"
+                          className="staged-rm-btn"
+                          onClick={() => removeStagedPage(sp.id)}
+                          title="Seite entfernen"
+                        >
+                          <X size={13} />
+                        </button>
                       </div>
                     ))}
                   </div>
@@ -2893,6 +3212,27 @@ export const App: React.FC = () => {
 
               {detailSubTab === 'info' && (
                 <>
+                  {libraryFolders.length > 0 && (
+                    <div className="row gap-2 wrap" style={{ marginBottom: '0.35rem' }}>
+                      <span className="tiny muted row gap-1">
+                        <Folder size={13} /> {t(uiPrefs.lang, 'det.folderAssign')}:
+                      </span>
+                      <select
+                        className="audio-select"
+                        value={projectFolders[activeProject.id] || ''}
+                        onChange={(e) =>
+                          handleAssignProjectFolder(activeProject.id, e.target.value)
+                        }
+                      >
+                        <option value="">{t(uiPrefs.lang, 'lib.unfiled')}</option>
+                        {libraryFolders.map((f) => (
+                          <option key={f} value={f}>
+                            {f}
+                          </option>
+                        ))}
+                      </select>
+                    </div>
+                  )}
                   <ProjectMetadataEditor
                     project={activeProject}
                     taxonomy={taxonomy}
@@ -3013,36 +3353,69 @@ export const App: React.FC = () => {
               )}
 
               {detailSubTab === 'export' && (
-                <div className="row gap-2 wrap">
-                  <button
-                    className="btn btn-secondary btn-sm"
-                    onClick={() => void handleExportProjectArchive(activeProject)}
-                    disabled={!!busyMessage}
-                  >
-                    <Download size={14} /> Projekt-Archiv (.musiscan.json)
-                  </button>
-                  {activeProject.pages.length > 0 && (
+                <div className="studio-popup-section">
+                  <div className="row gap-2 wrap">
+                    {activeUrls.mergedXml && (
+                      <>
+                        <button
+                          type="button"
+                          className="btn btn-secondary btn-sm"
+                          onClick={() => void handleExportProjectWav(activeProject)}
+                          disabled={!!busyMessage || exportingWav}
+                        >
+                          <FileAudio size={14} />{' '}
+                          {exportingWav ? 'Rendere…' : t(uiPrefs.lang, 'det.exportWav')}
+                        </button>
+                        <a
+                          className="btn btn-secondary btn-sm"
+                          href={activeUrls.mergedXml}
+                          download={`${activeProject.name.replace(/[^\w\däöüÄÖÜß-]+/g, '_')}.musicxml`}
+                        >
+                          <Download size={14} /> MusicXML
+                        </a>
+                      </>
+                    )}
+                    {activeUrls.mergedMidi && (
+                      <a
+                        className="btn btn-secondary btn-sm"
+                        href={activeUrls.mergedMidi}
+                        download={`${activeProject.name.replace(/[^\w\däöüÄÖÜß-]+/g, '_')}.mid`}
+                      >
+                        <Download size={14} /> MIDI
+                      </a>
+                    )}
                     <button
                       className="btn btn-secondary btn-sm"
-                      onClick={() => void handlePrintAnnotatedProject(activeProject)}
+                      onClick={() => void handleExportProjectArchive(activeProject)}
                       disabled={!!busyMessage}
                     >
-                      <Printer size={14} /> Drucken / PDF mit Annotationen
+                      <Download size={14} /> .musiscan.json
                     </button>
-                  )}
-                  <button
-                    className="btn btn-secondary btn-sm"
-                    onClick={() => setSetlistModalProjectId(activeProject.id)}
-                  >
-                    <ListMusic size={14} /> Setlists verwalten
-                  </button>
-                  <button
-                    className="btn btn-danger btn-sm"
-                    onClick={() => requestDeleteProject(activeProject)}
-                    disabled={!!busyMessage}
-                  >
-                    <Trash2 size={14} /> Projekt dauerhaft löschen
-                  </button>
+                    {activeProject.pages.length > 0 && (
+                      <button
+                        className="btn btn-secondary btn-sm"
+                        onClick={() => void handlePrintAnnotatedProject(activeProject)}
+                        disabled={!!busyMessage}
+                      >
+                        <Printer size={14} /> {t(uiPrefs.lang, 'det.exportPrint')}
+                      </button>
+                    )}
+                  </div>
+                  <div className="row gap-2 wrap" style={{ marginTop: '0.35rem' }}>
+                    <button
+                      className="btn btn-secondary btn-sm"
+                      onClick={() => setSetlistModalProjectId(activeProject.id)}
+                    >
+                      <ListMusic size={14} /> Setlists verwalten
+                    </button>
+                    <button
+                      className="btn btn-danger btn-sm"
+                      onClick={() => requestDeleteProject(activeProject)}
+                      disabled={!!busyMessage}
+                    >
+                      <Trash2 size={14} /> Projekt dauerhaft löschen
+                    </button>
+                  </div>
                 </div>
               )}
             </div>
@@ -3050,18 +3423,18 @@ export const App: React.FC = () => {
         </div>
       )}
 
-      {/* 4. DESIGN, NACHTMODUS & SYSTEM POP-UP */}
+      {/* 4. DESIGN, SPRACHE, MIDI & SYSTEM POP-UP (Inverted Bottom Tabs) */}
       {activeOverlay === 'theme' && (
         <div className="studio-sheet-backdrop" onClick={() => setActiveOverlay(null)}>
           <section
             className="studio-sheet-modal studio-scan-popup"
             onClick={(e) => e.stopPropagation()}
-            aria-label="Design und System"
+            aria-label={t(uiPrefs.lang, 'sys.title')}
           >
             <div className="studio-sheet-header">
               <div className="row gap-2">
                 <Palette size={18} className="text-sky" />
-                <h2>Studio-Design &amp; System</h2>
+                <h2>{t(uiPrefs.lang, 'sys.title')}</h2>
               </div>
               <button
                 type="button"
@@ -3074,107 +3447,256 @@ export const App: React.FC = () => {
             </div>
 
             <div className="studio-sheet-body">
-              <div>
-                <span className="tiny muted">Farbschema</span>
-                <div className="row gap-1 wrap" style={{ marginTop: '0.35rem' }}>
-                  {(
-                    [
-                      { id: 'obsidian', label: 'Obsidian' },
-                      { id: 'concert', label: 'Konzertsaal' },
-                      { id: 'daylight', label: 'Daylight' },
-                    ] as Array<{ id: UiThemeMode; label: string }>
-                  ).map((t) => (
-                    <button
-                      key={t.id}
-                      type="button"
-                      className={`btn btn-secondary btn-xs ${uiPrefs.theme === t.id ? 'active-chip' : ''}`}
-                      onClick={() => setUiPrefs((p) => ({ ...p, theme: t.id }))}
-                    >
-                      {t.label}
-                    </button>
-                  ))}
-                </div>
-              </div>
+              {themeSubTab === 'design' && (
+                <>
+                  <div className="row between wrap gap-2">
+                    <span className="tiny muted">{t(uiPrefs.lang, 'sys.langLabel')}</span>
+                    <div className="segmented">
+                      {(
+                        [
+                          { id: 'de', label: 'Deutsch' },
+                          { id: 'en', label: 'English' },
+                        ] as Array<{ id: UiLanguage; label: string }>
+                      ).map((ln) => (
+                        <button
+                          key={ln.id}
+                          type="button"
+                          className={uiPrefs.lang === ln.id ? 'active' : ''}
+                          onClick={() => setUiPrefs((p) => ({ ...p, lang: ln.id }))}
+                        >
+                          {ln.label}
+                        </button>
+                      ))}
+                    </div>
+                  </div>
 
-              <div>
-                <span className="tiny muted">Akzentfarbe</span>
-                <div className="row gap-2 wrap" style={{ marginTop: '0.35rem' }}>
-                  {(
-                    [
-                      { id: 'emerald', hex: '#34d399', label: 'Smaragd' },
-                      { id: 'gold', hex: '#d4a259', label: 'Messing' },
-                      { id: 'sky', hex: '#38bdf8', label: 'Blau' },
-                      { id: 'violet', hex: '#a78bfa', label: 'Violett' },
-                      { id: 'coral', hex: '#fb7185', label: 'Koralle' },
-                    ] as Array<{ id: UiAccentId; hex: string; label: string }>
-                  ).map((ac) => (
-                    <button
-                      key={ac.id}
-                      type="button"
-                      title={ac.label}
-                      onClick={() => setUiPrefs((p) => ({ ...p, accent: ac.id }))}
-                      style={{
-                        width: 24,
-                        height: 24,
-                        borderRadius: '50%',
-                        backgroundColor: ac.hex,
-                        border:
-                          uiPrefs.accent === ac.id
-                            ? '2.5px solid #fff'
-                            : '1px solid rgba(148,163,184,0.45)',
-                        cursor: 'pointer',
-                      }}
-                      aria-label={ac.label}
-                    />
-                  ))}
-                </div>
-              </div>
+                  <div>
+                    <span className="tiny muted">{t(uiPrefs.lang, 'sys.darkGroup')}</span>
+                    <div className="row gap-1 wrap" style={{ marginTop: '0.35rem' }}>
+                      {(
+                        [
+                          { id: 'obsidian', label: 'Obsidian' },
+                          { id: 'concert', label: 'Konzertsaal' },
+                          { id: 'royal', label: 'Royal Metallic' },
+                        ] as Array<{ id: UiThemeMode; label: string }>
+                      ).map((tm) => (
+                        <button
+                          key={tm.id}
+                          type="button"
+                          className={`btn btn-secondary btn-xs ${uiPrefs.theme === tm.id ? 'active-chip' : ''}`}
+                          onClick={() => setUiPrefs((p) => ({ ...p, theme: tm.id }))}
+                        >
+                          {tm.label}
+                        </button>
+                      ))}
+                    </div>
+                  </div>
 
-              <button
-                type="button"
-                className={`btn btn-secondary btn-sm ${uiPrefs.invertSheet ? 'active-chip' : ''}`}
-                onClick={() => setUiPrefs((p) => ({ ...p, invertSheet: !p.invertSheet }))}
-                style={{ justifyContent: 'center' }}
-              >
-                {uiPrefs.invertSheet ? <Sun size={15} /> : <Moon size={15} />}
-                Notenblatt invertieren (OLED Nachtmodus)
-              </button>
+                  <div>
+                    <span className="tiny muted">{t(uiPrefs.lang, 'sys.lightGroup')}</span>
+                    <div className="row gap-1 wrap" style={{ marginTop: '0.35rem' }}>
+                      {(
+                        [
+                          { id: 'daylight', label: 'Daylight' },
+                          { id: 'mint', label: 'Pastell Mint' },
+                          { id: 'lavender', label: 'Lavendel' },
+                          { id: 'sand', label: 'Warm Sand' },
+                          { id: 'rose', label: 'Zartrosé' },
+                        ] as Array<{ id: UiThemeMode; label: string }>
+                      ).map((tm) => (
+                        <button
+                          key={tm.id}
+                          type="button"
+                          className={`btn btn-secondary btn-xs ${uiPrefs.theme === tm.id ? 'active-chip' : ''}`}
+                          onClick={() => setUiPrefs((p) => ({ ...p, theme: tm.id }))}
+                        >
+                          {tm.label}
+                        </button>
+                      ))}
+                    </div>
+                  </div>
 
-              {installPrompt && (
-                <button
-                  type="button"
-                  className="btn btn-primary btn-sm"
-                  onClick={handleInstallPwa}
-                >
-                  <Smartphone size={15} /> App installieren
-                </button>
+                  <div>
+                    <span className="tiny muted">{t(uiPrefs.lang, 'sys.accentLabel')}</span>
+                    <div className="row gap-2 wrap" style={{ marginTop: '0.35rem' }}>
+                      {(
+                        [
+                          { id: 'emerald', hex: '#34d399', label: 'Smaragd' },
+                          { id: 'gold', hex: '#d4a259', label: 'Messing' },
+                          { id: 'sky', hex: '#38bdf8', label: 'Blau' },
+                          { id: 'violet', hex: '#a78bfa', label: 'Violett' },
+                          { id: 'coral', hex: '#fb7185', label: 'Koralle' },
+                        ] as Array<{ id: UiAccentId; hex: string; label: string }>
+                      ).map((ac) => (
+                        <button
+                          key={ac.id}
+                          type="button"
+                          title={ac.label}
+                          onClick={() => setUiPrefs((p) => ({ ...p, accent: ac.id }))}
+                          style={{
+                            width: 24,
+                            height: 24,
+                            borderRadius: '50%',
+                            backgroundColor: ac.hex,
+                            border:
+                              uiPrefs.accent === ac.id
+                                ? '2.5px solid #fff'
+                                : '1px solid rgba(148,163,184,0.45)',
+                            cursor: 'pointer',
+                          }}
+                          aria-label={ac.label}
+                        />
+                      ))}
+                    </div>
+                  </div>
+
+                  <button
+                    type="button"
+                    className={`btn btn-secondary btn-sm ${uiPrefs.invertSheet ? 'active-chip' : ''}`}
+                    onClick={() => setUiPrefs((p) => ({ ...p, invertSheet: !p.invertSheet }))}
+                    style={{ justifyContent: 'center' }}
+                  >
+                    {uiPrefs.invertSheet ? <Sun size={15} /> : <Moon size={15} />}
+                    {t(uiPrefs.lang, 'sys.invertSheet')}
+                  </button>
+                </>
               )}
 
-              <div className="card" style={{ marginTop: '0.35rem' }}>
-                <div className="row gap-2 small" style={{ marginBottom: '0.45rem' }}>
-                  <Globe size={15} className="text-sky" />
-                  <span>
-                    {backendConnected
-                      ? 'Verbunden mit lokalem Backend.'
-                      : isTauriNative()
-                        ? 'Native Erkennungs-Engine (Rust + ONNX) aktiv.'
-                        : 'Browser-Modus aktiv. Optional Backend verbinden:'}
-                  </span>
-                </div>
-                <form onSubmit={handleSaveBackendUrl} className="row gap-2 wrap">
-                  <input
-                    type="url"
-                    placeholder="Leer = Lokal/Nativ, oder http://localhost:8000"
-                    value={backendUrlInput}
-                    onChange={(e) => setBackendUrlInput(e.target.value)}
-                    className="url-input"
-                    style={{ flex: 1, padding: '0.35rem 0.6rem', fontSize: '0.82rem' }}
-                  />
-                  <button type="submit" className="btn btn-primary btn-xs">
-                    Speichern
-                  </button>
-                </form>
-              </div>
+              {themeSubTab === 'midi' && (
+                <>
+                  <div className="midi-settings-block">
+                    <div className="row between wrap gap-1">
+                      <span className="tiny row gap-1" style={{ fontWeight: 600 }}>
+                        <Cable size={14} className="text-sky" /> {t(uiPrefs.lang, 'sys.midiTitle')}
+                      </span>
+                      <button
+                        type="button"
+                        className="ab-btn"
+                        onClick={() => void refreshSystemMidiPorts()}
+                      >
+                        {t(uiPrefs.lang, 'sys.midiScan')}
+                      </button>
+                    </div>
+                    {!midiSupported ? (
+                      <span className="tiny muted">
+                        Web MIDI in dieser WebView nicht aktiv (CoreMIDI vorbereitet).
+                      </span>
+                    ) : (
+                      <>
+                        <div className="row gap-1 wrap">
+                          <select
+                            className="audio-select"
+                            value={midiInId}
+                            onChange={(e) => {
+                              setMidiInId(e.target.value);
+                              saveMidiPortSelection(e.target.value, midiOutId);
+                            }}
+                          >
+                            <option value="">{t(uiPrefs.lang, 'sys.midiIn')}: Aus</option>
+                            {midiInputs.map((p) => (
+                              <option key={p.id} value={p.id}>
+                                In: {p.name}
+                              </option>
+                            ))}
+                          </select>
+                          <select
+                            className="audio-select"
+                            value={midiOutId}
+                            onChange={(e) => {
+                              setMidiOutId(e.target.value);
+                              saveMidiPortSelection(midiInId, e.target.value);
+                            }}
+                          >
+                            <option value="">{t(uiPrefs.lang, 'sys.midiOut')}: Aus</option>
+                            {midiOutputs.map((p) => (
+                              <option key={p.id} value={p.id}>
+                                Out: {p.name}
+                              </option>
+                            ))}
+                          </select>
+                        </div>
+                        {midiInId && (
+                          <div className="row gap-1 wrap">
+                            {(
+                              [
+                                { id: 'prev', label: t(uiPrefs.lang, 'sys.midiPrev') },
+                                { id: 'next', label: t(uiPrefs.lang, 'sys.midiNext') },
+                                { id: 'playPause', label: t(uiPrefs.lang, 'sys.midiPlay') },
+                              ] as const
+                            ).map((act) => (
+                              <button
+                                key={act.id}
+                                type="button"
+                                className={`ab-btn ${
+                                  learningMidiAction === act.id
+                                    ? 'loop-on'
+                                    : midiBindings[act.id]
+                                      ? 'set'
+                                      : ''
+                                }`}
+                                onClick={() =>
+                                  setLearningMidiAction((cur) => (cur === act.id ? null : act.id))
+                                }
+                              >
+                                {learningMidiAction === act.id
+                                  ? `${act.label}: Taste drücken…`
+                                  : `${act.label}: ${formatMidiBinding(midiBindings[act.id])}`}
+                              </button>
+                            ))}
+                          </div>
+                        )}
+                      </>
+                    )}
+                  </div>
+
+                  <div className="card" style={{ marginTop: '0.25rem' }}>
+                    <div className="row gap-2 small" style={{ marginBottom: '0.45rem' }}>
+                      <Globe size={15} className="text-sky" />
+                      <span>{t(uiPrefs.lang, 'sys.serverLabel')}</span>
+                    </div>
+                    <form onSubmit={handleSaveBackendUrl} className="row gap-2 wrap">
+                      <input
+                        type="url"
+                        placeholder="http://localhost:8000"
+                        value={backendUrlInput}
+                        onChange={(e) => setBackendUrlInput(e.target.value)}
+                        className="url-input"
+                        style={{ flex: 1, padding: '0.35rem 0.6rem', fontSize: '0.82rem' }}
+                      />
+                      <button type="submit" className="btn btn-primary btn-xs">
+                        {t(uiPrefs.lang, 'sys.save')}
+                      </button>
+                    </form>
+                  </div>
+
+                  {installPrompt && (
+                    <button
+                      type="button"
+                      className="btn btn-primary btn-sm"
+                      onClick={handleInstallPwa}
+                    >
+                      <Smartphone size={15} /> {t(uiPrefs.lang, 'sys.appInstall')}
+                    </button>
+                  )}
+                </>
+              )}
+            </div>
+
+            <div className="inverted-popup-tabs" style={{ padding: '0.5rem 0.9rem', margin: 0 }}>
+              <button
+                type="button"
+                className={`inverted-tab-btn ${themeSubTab === 'design' ? 'active' : ''}`}
+                onClick={() => setThemeSubTab('design')}
+              >
+                <Palette size={13} /> {t(uiPrefs.lang, 'sys.tabDesign')}
+              </button>
+              <button
+                type="button"
+                className={`inverted-tab-btn ${themeSubTab === 'midi' ? 'active' : ''}`}
+                onClick={() => setThemeSubTab('midi')}
+              >
+                <Cable size={13} /> {t(uiPrefs.lang, 'sys.tabMidi')}
+              </button>
             </div>
           </section>
         </div>
@@ -3310,16 +3832,23 @@ export const App: React.FC = () => {
                 disabled={savingPageEdit}
                 onClick={() => void savePageImageEdit(false)}
               >
-                <Check size={15} /> {savingPageEdit ? 'Speichere…' : 'Nur speichern'}
+                <Check size={15} />{' '}
+                {savingPageEdit
+                  ? 'Speichere…'
+                  : editingPage.projectId === '__staged__'
+                    ? 'Übernehmen'
+                    : 'Nur speichern'}
               </button>
-              <button
-                type="button"
-                className="btn btn-primary btn-sm"
-                disabled={savingPageEdit}
-                onClick={() => void savePageImageEdit(true)}
-              >
-                <RefreshCw size={15} /> Speichern &amp; neu scannen
-              </button>
+              {editingPage.projectId !== '__staged__' && (
+                <button
+                  type="button"
+                  className="btn btn-primary btn-sm"
+                  disabled={savingPageEdit}
+                  onClick={() => void savePageImageEdit(true)}
+                >
+                  <RefreshCw size={15} /> Speichern &amp; neu scannen
+                </button>
+              )}
             </div>
           </div>
         </div>

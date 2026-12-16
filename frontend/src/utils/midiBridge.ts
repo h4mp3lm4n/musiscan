@@ -249,9 +249,35 @@ export function loadMidiBindings(): MidiBindingsMap {
   }
 }
 
+const MIDI_PORTS_KEY = 'musiscan_midi_ports_v1';
+
+export function loadMidiPortSelection(): { inId: string; outId: string } {
+  try {
+    const raw = localStorage.getItem(MIDI_PORTS_KEY);
+    if (!raw) return { inId: '', outId: '' };
+    const parsed = JSON.parse(raw) as { inId?: string; outId?: string };
+    return {
+      inId: typeof parsed.inId === 'string' ? parsed.inId : '',
+      outId: typeof parsed.outId === 'string' ? parsed.outId : '',
+    };
+  } catch {
+    return { inId: '', outId: '' };
+  }
+}
+
+export function saveMidiPortSelection(inId: string, outId: string): void {
+  try {
+    localStorage.setItem(MIDI_PORTS_KEY, JSON.stringify({ inId, outId }));
+    window.dispatchEvent(new CustomEvent('musiscan-midi-config'));
+  } catch {
+    // ignore
+  }
+}
+
 export function saveMidiBindings(map: MidiBindingsMap): void {
   try {
     localStorage.setItem(MIDI_BINDINGS_KEY, JSON.stringify(map));
+    window.dispatchEvent(new CustomEvent('musiscan-midi-config'));
   } catch {
     // ignore
   }
