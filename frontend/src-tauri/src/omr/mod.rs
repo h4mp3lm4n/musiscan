@@ -1,7 +1,9 @@
+pub mod drums;
 pub mod models;
 pub mod musicxml;
 pub mod preprocess;
 pub mod segnet;
+pub mod tablature;
 pub mod tempo;
 pub mod tempo_templates;
 pub mod transformer;
@@ -378,10 +380,90 @@ where
             segnet::extract_systems_from_segnet_with_mode(&scaled_gray, &masks, true)
                 .map_err(|_| first_err)?
         }
-        Err(err) => return Err(err),
+        Err(err) => {
+            // TAB-only fallback when Segnet found zero 5-line systems (6-line Guitar / 4-line Bass TAB)
+            let tab_staves = tablature::detect_tab_staves(&scaled_gray, &[]);
+            if !tab_staves.is_empty() {
+                let tab_events: Vec<Vec<tablature::TabEvent>> = tab_staves
+                    .iter()
+                    .map(|s| tablature::extract_tab_events(&scaled_gray, s))
+                    .collect();
+                let xml = tablature::generate_tab_only_musicxml(
+                    &tab_staves,
+                    &tab_events,
+                    "MusiScan TAB",
+                );
+                let tab_bboxes: Vec<[f32; 4]> = tab_staves.iter().map(|s| s.bbox).collect();
+                let tab_bars: Vec<usize> = tab_events
+                    .iter()
+                    .map(|evs| evs.iter().map(|e| e.measure_idx + 1).max().unwrap_or(1))
+                    .collect();
+                let measure_boxes = compute_measure_boxes(&xml, &tab_bboxes, &tab_bars);
+                return Ok((xml, tele.shadow_normalized, measure_boxes));
+            }
+            return Err(err);
+        }
     };
-    let systems = extracted.systems;
+    let mut systems = extracted.systems;
     let detected_tempo = extracted.detected_tempo;
+
+    // Detect 6-line Guitar & 4-line Bass TAB staves (works in both Printed and Handwriting modes)
+    let tab_staves = tablature::detect_tab_staves(&scaled_gray, &systems);
+    let tab_events: Vec<Vec<tablature::TabEvent>> = tab_staves
+        .iter()
+        .map(|s| tablature::extract_tab_events(&scaled_gray, s))
+        .collect();
+
+    // Remove false-positive 5-line detections overlapping genuine 6-line TAB staves
+    if tab_staves.iter().any(|ts| ts.num_strings == 6) {
+        systems.retain(|sys| {
+            let mid_y = (sys.bbox[1] + sys.bbox[3]) * 0.5;
+            !tab_staves
+                .iter()
+                .any(|ts| ts.num_strings == 6 && mid_y >= ts.bbox[1] && mid_y <= ts.bbox[3])
+        });
+        if systems.is_empty() && !tab_staves.is_empty() {
+            let xml =
+                tablature::generate_tab_only_musicxml(&tab_staves, &tab_events, "MusiScan TAB");
+            let tab_bboxes: Vec<[f32; 4]> = tab_staves.iter().map(|s| s.bbox).collect();
+            let tab_bars: Vec<usize> = tab_events
+                .iter()
+                .map(|evs| evs.iter().map(|e| e.measure_idx + 1).max().unwrap_or(1))
+                .collect();
+            let measure_boxes = compute_measure_boxes(&xml, &tab_bboxes, &tab_bars);
+            return Ok((xml, tele.shadow_normalized, measure_boxes));
+        }
+    }
+
+    // Re-compact part_slot indices cleanly in case a TAB row occupied the bottom slot
+    let mut unique_slots: Vec<usize> = systems.iter().map(|s| s.part_slot).collect();
+    unique_slots.sort_unstable();
+    unique_slots.dedup();
+    for s in &mut systems {
+        if let Some(pos) = unique_slots.iter().position(|&x| x == s.part_slot) {
+            s.part_slot = pos;
+        }
+    }
+
+    // Detect Drum/Percussion parts (parallel percussion clef `||`) per part_slot
+    let mut drum_votes: std::collections::HashMap<usize, (usize, usize)> =
+        std::collections::HashMap::new();
+    for s in &systems {
+        if !s.is_grandstaff && s.chunk_idx == 0 {
+            let analysis = drums::analyze_drum_system(&scaled_gray, s.bbox);
+            let entry = drum_votes.entry(s.part_slot).or_insert((0, 0));
+            entry.1 += 1;
+            if analysis.is_drum {
+                entry.0 += 1;
+            }
+        }
+    }
+    let drum_part_ids: Vec<String> = drum_votes
+        .iter()
+        .filter(|&(_, &(hits, total))| hits > 0 && hits * 2 >= total)
+        .map(|(&slot, _)| format!("P{}", slot + 1))
+        .collect();
+
     let cv_boxes: Vec<CvSystemBox> = systems
         .iter()
         .map(|s| CvSystemBox {
@@ -635,7 +717,7 @@ where
         symbols_found: Some(note_sym_count),
     });
 
-    let xml = if num_parts >= 2 {
+    let mut xml = if num_parts >= 2 {
         let mp_inputs: Vec<musicxml::MultiPartInput> = part_grid
             .into_iter()
             .zip(part_grand_flags.into_iter())
@@ -659,6 +741,12 @@ where
             handwriting,
         )
     };
+    if !drum_part_ids.is_empty() {
+        xml = drums::convert_part_to_drum_musicxml(&xml, &drum_part_ids);
+    }
+    if !tab_staves.is_empty() {
+        xml = tablature::append_tab_part_to_musicxml(&xml, &tab_staves, &tab_events);
+    }
     let measure_boxes = compute_measure_boxes(&xml, &group_bboxes, &group_decoded_bars);
     Ok((xml, tele.shadow_normalized, measure_boxes))
 }
