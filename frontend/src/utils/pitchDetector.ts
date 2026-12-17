@@ -85,10 +85,11 @@ export function detectPitchYin(
 export async function startMicPitchTracker(
   a4HzRef: { current: number },
   onReading: (reading: PitchReading | null) => void,
-  onError: (msg: string) => void
+  onError: (msg: string) => void,
+  onLevel?: (level: number) => void
 ): Promise<() => void> {
   if (!navigator.mediaDevices?.getUserMedia) {
-    onError('Mikrofon-Zugriff wird in dieser Umgebung nicht unterstützt.');
+    onError('Mikrofon-Zugriff wird in dieser Umgebung/WebView nicht unterstützt.');
     return () => {};
   }
 
@@ -98,14 +99,21 @@ export async function startMicPitchTracker(
   let rafId = 0;
 
   try {
-    stream = await navigator.mediaDevices.getUserMedia({
-      audio: {
-        echoCancellation: false,
-        noiseSuppression: false,
-        autoGainControl: false,
-      },
-      video: false,
-    });
+    try {
+      stream = await navigator.mediaDevices.getUserMedia({
+        audio: {
+          echoCancellation: false,
+          noiseSuppression: false,
+          autoGainControl: false,
+        },
+        video: false,
+      });
+    } catch {
+      stream = await navigator.mediaDevices.getUserMedia({
+        audio: true,
+        video: false,
+      });
+    }
     if (stopped) {
       stream.getTracks().forEach((t) => t.stop());
       return () => {};
@@ -127,14 +135,25 @@ export async function startMicPitchTracker(
       if (now - lastEmit >= 55) {
         lastEmit = now;
         analyser.getFloatTimeDomainData(buf);
+        if (onLevel) {
+          let sumSq = 0;
+          for (let i = 0; i < buf.length; i++) sumSq += buf[i] * buf[i];
+          const rms = Math.sqrt(sumSq / buf.length);
+          onLevel(Math.min(1, rms * 10));
+        }
         const reading = detectPitchYin(buf, ctx?.sampleRate || 44100, a4HzRef.current);
         onReading(reading);
       }
       rafId = window.requestAnimationFrame(loop);
     };
     rafId = window.requestAnimationFrame(loop);
-  } catch {
-    onError('Mikrofon konnte nicht gestartet werden (Berechtigung prüfen).');
+  } catch (err) {
+    const msg = err instanceof Error ? err.message : '';
+    onError(
+      msg
+        ? `Mikrofon konnte nicht gestartet werden (${msg}). Bitte Android-App-Berechtigung prüfen.`
+        : 'Mikrofon konnte nicht gestartet werden (Berechtigung prüfen).'
+    );
   }
 
   return () => {

@@ -83,6 +83,8 @@ export interface AnnotationLayer {
 export interface AnnotationStroke {
   id: string;
   layer?: number;
+  viewScope?: 'scan' | 'score';
+  pageIdx?: number;
   color: string;
   width: number;
   opacity: number;
@@ -92,11 +94,15 @@ export interface AnnotationStroke {
 export interface AnnotationStamp {
   id: string;
   layer: number;
+  viewScope?: 'scan' | 'score';
+  pageIdx?: number;
   x: number; // normalized 0..1000
   y: number; // normalized 0..1000
   text: string;
   color: string;
   size?: number;
+  bold?: boolean;
+  italic?: boolean;
   measure?: number; // optional anchored measure for cross-view display
 }
 

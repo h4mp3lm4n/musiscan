@@ -14,6 +14,8 @@ import {
   Trash2,
   ArrowUp,
   ArrowDown,
+  MoreVertical,
+  GripVertical,
   CheckCircle2,
   Clock,
   AlertCircle,
@@ -102,8 +104,11 @@ import {
 import { usePinchZoom } from './utils/usePinchZoom';
 import {
   applyUiPreferences,
+  getThemeMeta,
   loadUiPreferences,
   saveUiPreferences,
+  THEME_CATALOG,
+  ACCENT_PRESETS,
   type UiAccentId,
   type UiLanguage,
   type UiPreferences,
@@ -131,6 +136,50 @@ function blobToDataUrl(blob: Blob): Promise<string> {
 
 type StudioOverlay = null | 'library' | 'detail' | 'scan' | 'theme';
 type DetailSubTab = 'pages' | 'info' | 'export';
+
+const PageWithNotePlusSvg: React.FC<{ size?: number }> = ({ size = 16 }) => (
+  <svg
+    width={size}
+    height={size}
+    viewBox="0 0 24 24"
+    fill="none"
+    stroke="currentColor"
+    strokeWidth="1.9"
+    strokeLinecap="round"
+    strokeLinejoin="round"
+    aria-hidden="true"
+  >
+    <path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h7" />
+    <path d="M14 2v6h6" />
+    <path d="M20 8v4" />
+    <circle cx="10.2" cy="15.2" r="1.9" />
+    <path d="M12.1 15.2V10l2.8-.7" />
+    <path d="M18.5 15v6" />
+    <path d="M15.5 18h6" />
+  </svg>
+);
+
+const ScanBracketCameraSvg: React.FC<{ size?: number }> = ({ size = 16 }) => (
+  <svg
+    width={size}
+    height={size}
+    viewBox="0 0 24 24"
+    fill="none"
+    stroke="currentColor"
+    strokeWidth="1.9"
+    strokeLinecap="round"
+    strokeLinejoin="round"
+    aria-hidden="true"
+  >
+    <path d="M7 3H4a1 1 0 0 0-1 1v3" />
+    <path d="M17 3h3a1 1 0 0 1 1 1v3" />
+    <path d="M7 21H4a1 1 0 0 1-1-1v-3" />
+    <rect x="6" y="8" width="10" height="8" rx="2" />
+    <circle cx="11" cy="12" r="1.8" />
+    <path d="M19 15v6" />
+    <path d="M16 18h6" />
+  </svg>
+);
 
 interface BeforeInstallPromptEvent extends Event {
   prompt: () => Promise<void>;
@@ -191,6 +240,10 @@ export const App: React.FC = () => {
   const [newSetlistName, setNewSetlistName] = useState('');
   const [activeSetlistId, setActiveSetlistId] = useState<string | null>(null);
   const [setlistModalProjectId, setSetlistModalProjectId] = useState<string | null>(null);
+  const [showSetlistQuickCreate, setShowSetlistQuickCreate] = useState(false);
+  const [setlistQuickName, setSetlistQuickName] = useState('');
+  const [openProjMenuId, setOpenProjMenuId] = useState<string | null>(null);
+  const [dragSetlistItem, setDragSetlistItem] = useState<{ setlistId: string; index: number } | null>(null);
   const [deleteConfirmProject, setDeleteConfirmProject] = useState<ProjectInfo | null>(null);
   const [isDeletingProject, setIsDeletingProject] = useState(false);
 
@@ -203,7 +256,6 @@ export const App: React.FC = () => {
   // Modals & Overlays
   const [cameraMode, setCameraMode] = useState<'new' | 'append' | null>(null);
   const [uiPrefs, setUiPrefs] = useState<UiPreferences>(() => loadUiPreferences());
-  const [themeSubTab, setThemeSubTab] = useState<'design' | 'midi'>('design');
   const [lightboxPageIdx, setLightboxPageIdx] = useState<number | null>(null);
   const [lightboxZoom, setLightboxZoom] = useState(1.0);
   const [showNewProjectForm, setShowNewProjectForm] = useState(false);
@@ -824,13 +876,13 @@ export const App: React.FC = () => {
   }, []);
 
   useEffect(() => {
-    if (activeOverlay === 'theme' && themeSubTab === 'midi') {
+    if (activeOverlay === 'theme') {
       void refreshSystemMidiPorts();
     }
-  }, [activeOverlay, themeSubTab, refreshSystemMidiPorts]);
+  }, [activeOverlay, refreshSystemMidiPorts]);
 
   useEffect(() => {
-    if (activeOverlay !== 'theme' || themeSubTab !== 'midi' || !midiInId || !learningMidiAction) {
+    if (activeOverlay !== 'theme' || !midiInId || !learningMidiAction) {
       return;
     }
     return subscribeMidiInput(midiInId, (ev: MidiEvent) => {
@@ -841,10 +893,11 @@ export const App: React.FC = () => {
         };
         setMidiBindings(nextMap);
         saveMidiBindings(nextMap);
+        window.dispatchEvent(new CustomEvent('musiscan:midi-changed'));
         setLearningMidiAction(null);
       }
     });
-  }, [activeOverlay, themeSubTab, midiInId, learningMidiAction, midiBindings]);
+  }, [activeOverlay, midiInId, learningMidiAction, midiBindings]);
 
   const handleCreateFolder = (e?: React.FormEvent) => {
     e?.preventDefault();
@@ -1499,7 +1552,75 @@ export const App: React.FC = () => {
     e.target.value = '';
     if (!file) return;
 
-    if (file.name.toLowerCase().endsWith('.json')) {
+    const lowerName = file.name.toLowerCase();
+    if (lowerName.endsWith('.4ss') || lowerName.endsWith('.4sc')) {
+      setErrorBanner(null);
+      setBusyMessage(`Importiere forScore-Datei „${file.name}“…`);
+      try {
+        const buf = await file.arrayBuffer();
+        const bytes = new Uint8Array(buf);
+        const rawText = new TextDecoder('utf-8', { fatal: false }).decode(bytes);
+        if (lowerName.endsWith('.4ss')) {
+          let slName = file.name.replace(/\.4ss$/i, '').trim() || 'forScore Setlist';
+          const itemTitles: string[] = [];
+          try {
+            const parsedJson = JSON.parse(rawText) as {
+              name?: string;
+              title?: string;
+              items?: Array<{ title?: string; name?: string }>;
+            };
+            if (parsedJson.name || parsedJson.title) slName = parsedJson.name || parsedJson.title || slName;
+            for (const it of parsedJson.items ?? []) {
+              const titleStr = (it.title || it.name || '').trim();
+              if (titleStr) itemTitles.push(titleStr);
+            }
+          } catch {
+            const doc = new DOMParser().parseFromString(rawText, 'application/xml');
+            const titleAttr = doc.querySelector('setlist')?.getAttribute('title');
+            if (titleAttr) slName = titleAttr;
+            doc.querySelectorAll('item, string').forEach((el) => {
+              const val = (el.getAttribute('title') || el.getAttribute('path') || el.textContent || '').trim();
+              if (val) itemTitles.push(val.replace(/\.[^.]+$/, ''));
+            });
+          }
+          const matchedIds = itemTitles
+            .map((tName) =>
+              projects.find((p) => p.name.toLowerCase().includes(tName.toLowerCase()))?.id
+            )
+            .filter((id): id is string => !!id);
+          setSetlists(forscoreStore.upsertSetlist(slName, matchedIds));
+          setGroupBy('setlist');
+          setActiveOverlay('library');
+          if (matchedIds.length === 0) {
+            setErrorBanner(
+              `forScore Setlist „${slName}“ angelegt. Passende PDFs/Noten bitte ggf. einzeln importieren.`
+            );
+          }
+          return;
+        }
+        // .4sc: check for embedded uncompressed PDF bytes (%PDF- ... %%EOF)
+        const pdfStart = rawText.indexOf('%PDF-');
+        if (pdfStart >= 0) {
+          const pdfBlob = new Blob([bytes.slice(pdfStart)], { type: 'application/pdf' });
+          const pdfFile = new File([pdfBlob], file.name.replace(/\.4sc$/i, '.pdf'), {
+            type: 'application/pdf',
+          });
+          setBusyMessage(null);
+          stageNewScanFiles([pdfFile]);
+          return;
+        }
+        throw new Error(
+          'Komprimiertes oder geschütztes .4sc-Paket: Bitte direkt als PDF oder MusicXML aus forScore exportieren.'
+        );
+      } catch (err) {
+        setErrorBanner(err instanceof Error ? err.message : 'forScore-Import fehlgeschlagen.');
+      } finally {
+        setBusyMessage(null);
+      }
+      return;
+    }
+
+    if (lowerName.endsWith('.json')) {
       setErrorBanner(null);
       setBusyMessage(`Importiere Archiv „${file.name}“…`);
       try {
@@ -1877,7 +1998,7 @@ export const App: React.FC = () => {
       <input
         ref={importInputRef}
         type="file"
-        accept=".musicxml,.mxl,.xml,.mid,.midi,.json,.musiscan.json"
+        accept=".musicxml,.mxl,.xml,.mid,.midi,.json,.musiscan.json,.4ss,.4sc"
         style={{ display: 'none' }}
         onChange={handleImportScoreFile}
       />
@@ -2048,9 +2169,9 @@ export const App: React.FC = () => {
                 type="button"
                 className="dock-btn"
                 onClick={() => setActiveOverlay('theme')}
-                title="Design & System"
+                title="System & Einstellungen"
               >
-                <Palette size={17} />
+                <Settings size={17} />
               </button>
             </div>
           </div>
@@ -2064,7 +2185,10 @@ export const App: React.FC = () => {
         <div className="studio-sheet-backdrop" onClick={() => setActiveOverlay(null)}>
           <section
             className="studio-sheet-modal"
-            onClick={(e) => e.stopPropagation()}
+            onClick={(e) => {
+              e.stopPropagation();
+              if (openProjMenuId) setOpenProjMenuId(null);
+            }}
             aria-label="Bibliothek"
           >
             <div className="studio-lib-header">
@@ -2082,7 +2206,8 @@ export const App: React.FC = () => {
                   onClick={() => setActiveOverlay('scan')}
                   title={t(uiPrefs.lang, 'lib.newScan')}
                 >
-                  <ScanLine size={14} /> <span className="hide-xs">{t(uiPrefs.lang, 'lib.newScan')}</span>
+                  <ScanBracketCameraSvg size={15} />{' '}
+                  <span className="hide-xs">{t(uiPrefs.lang, 'lib.newScan')}</span>
                 </button>
                 <button
                   type="button"
@@ -2090,7 +2215,7 @@ export const App: React.FC = () => {
                   onClick={() => importInputRef.current?.click()}
                   title={t(uiPrefs.lang, 'lib.import')}
                 >
-                  <Upload size={14} /> <span className="hide-xs">{t(uiPrefs.lang, 'lib.import')}</span>
+                  <Download size={14} /> <span className="hide-xs">{t(uiPrefs.lang, 'lib.import')}</span>
                 </button>
                 <button
                   type="button"
@@ -2102,25 +2227,7 @@ export const App: React.FC = () => {
                   title={t(uiPrefs.lang, 'lib.newProject')}
                   aria-label={t(uiPrefs.lang, 'lib.newProject')}
                 >
-                  {/* Custom Sheet-with-Note + Plus SVG */}
-                  <svg
-                    width="15"
-                    height="15"
-                    viewBox="0 0 24 24"
-                    fill="none"
-                    stroke="currentColor"
-                    strokeWidth="2"
-                    strokeLinecap="round"
-                    strokeLinejoin="round"
-                    aria-hidden="true"
-                  >
-                    <path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h7" />
-                    <path d="M14 2v6h6" />
-                    <circle cx="9.5" cy="14.5" r="1.6" />
-                    <path d="M11.1 14.5V9.5l3-.8" />
-                    <path d="M18.5 14v6" />
-                    <path d="M15.5 17h6" />
-                  </svg>
+                  <PageWithNotePlusSvg size={15} />
                 </button>
                 <button
                   type="button"
@@ -2404,8 +2511,45 @@ export const App: React.FC = () => {
                         ) : (
                           <div className="forscore-list">
                             {slProjs.map((sp, sIdx) => (
-                              <div key={sp.id} className="forscore-row">
-                                <span className="tiny muted" style={{ width: 20 }}>
+                              <div
+                                key={sp.id}
+                                className="forscore-row"
+                                draggable
+                                onDragStart={() =>
+                                  setDragSetlistItem({ setlistId: sl.id, index: sIdx })
+                                }
+                                onDragOver={(e) => {
+                                  if (dragSetlistItem?.setlistId === sl.id) {
+                                    e.preventDefault();
+                                  }
+                                }}
+                                onDrop={(e) => {
+                                  e.preventDefault();
+                                  if (
+                                    dragSetlistItem &&
+                                    dragSetlistItem.setlistId === sl.id &&
+                                    dragSetlistItem.index !== sIdx
+                                  ) {
+                                    setSetlists(
+                                      forscoreStore.reorderProjectInSetlist(
+                                        sl.id,
+                                        dragSetlistItem.index,
+                                        sIdx
+                                      )
+                                    );
+                                  }
+                                  setDragSetlistItem(null);
+                                }}
+                                onDragEnd={() => setDragSetlistItem(null)}
+                              >
+                                <span
+                                  className="drag-handle"
+                                  title="Ziehen zum Verschieben"
+                                  aria-label="Reihenfolge verschieben"
+                                >
+                                  <GripVertical size={15} />
+                                </span>
+                                <span className="tiny muted" style={{ width: 18 }}>
                                   {sIdx + 1}.
                                 </span>
                                 <div
@@ -2420,24 +2564,29 @@ export const App: React.FC = () => {
                                 </div>
                                 <div className="row gap-1">
                                   <button
+                                    type="button"
                                     className="btn-icon"
                                     disabled={sIdx === 0}
                                     onClick={() =>
                                       setSetlists(forscoreStore.moveProjectInSetlist(sl.id, sIdx, -1))
                                     }
+                                    title="Nach oben"
                                   >
-                                    <ArrowUp size={13} />
+                                    <ArrowUp size={12} />
                                   </button>
                                   <button
+                                    type="button"
                                     className="btn-icon"
                                     disabled={sIdx === slProjs.length - 1}
                                     onClick={() =>
                                       setSetlists(forscoreStore.moveProjectInSetlist(sl.id, sIdx, 1))
                                     }
+                                    title="Nach unten"
                                   >
-                                    <ArrowDown size={13} />
+                                    <ArrowDown size={12} />
                                   </button>
                                   <button
+                                    type="button"
                                     className="btn-icon danger-hover"
                                     onClick={() =>
                                       setSetlists(forscoreStore.toggleProjectInSetlist(sl.id, sp.id))
@@ -2552,9 +2701,7 @@ export const App: React.FC = () => {
                                     {proj.artist || 'Unbekannt'}
                                     {proj.genre ? ` · ${proj.genre}` : ''}
                                   </span>
-                                  {proj.has_merged_musicxml ? (
-                                    <span className="text-green">· {proj.total_measures} T.</span>
-                                  ) : (
+                                  {!proj.has_merged_musicxml && (
                                     <span className="text-amber">· Vorlage</span>
                                   )}
                                   {proj.difficulty && proj.difficulty > 0 ? (
@@ -2565,28 +2712,63 @@ export const App: React.FC = () => {
                                 </div>
                               </div>
 
-                              <div className="row gap-1">
+                              <div style={{ position: 'relative' }}>
                                 <button
+                                  type="button"
                                   className="btn-icon"
-                                  onClick={() => setSetlistModalProjectId(proj.id)}
-                                  title="Zu Setlist hinzufügen"
+                                  onClick={(e) => {
+                                    e.stopPropagation();
+                                    setOpenProjMenuId((cur) => (cur === proj.id ? null : proj.id));
+                                  }}
+                                  title="Optionen"
+                                  aria-label="Projekt-Optionen"
                                 >
-                                  <ListMusic size={15} />
+                                  <MoreVertical size={16} />
                                 </button>
-                                <button
-                                  className="btn-icon"
-                                  onClick={() => openProjectOverlay(proj, 'detail')}
-                                  title="Details, Seiten & Metadaten"
-                                >
-                                  <Edit3 size={15} />
-                                </button>
-                                <button
-                                  className="btn-icon danger-hover"
-                                  onClick={() => requestDeleteProject(proj)}
-                                  title="Projekt löschen"
-                                >
-                                  <Trash2 size={15} />
-                                </button>
+                                {openProjMenuId === proj.id && (
+                                  <div
+                                    className="proj-more-menu"
+                                    onClick={(e) => e.stopPropagation()}
+                                  >
+                                    <button
+                                      type="button"
+                                      onClick={() => {
+                                        setOpenProjMenuId(null);
+                                        openProjectOverlay(proj, 'detail');
+                                      }}
+                                    >
+                                      <Edit3 size={14} /> Details / Bearbeiten
+                                    </button>
+                                    <button
+                                      type="button"
+                                      onClick={() => {
+                                        setOpenProjMenuId(null);
+                                        setSetlistModalProjectId(proj.id);
+                                      }}
+                                    >
+                                      <ListMusic size={14} /> Zu Setlist
+                                    </button>
+                                    <button
+                                      type="button"
+                                      onClick={() => {
+                                        setOpenProjMenuId(null);
+                                        void handleExportProjectArchive(proj);
+                                      }}
+                                    >
+                                      <Download size={14} /> Exportieren
+                                    </button>
+                                    <button
+                                      type="button"
+                                      className="danger"
+                                      onClick={() => {
+                                        setOpenProjMenuId(null);
+                                        requestDeleteProject(proj);
+                                      }}
+                                    >
+                                      <Trash2 size={14} /> Löschen
+                                    </button>
+                                  </div>
+                                )}
                               </div>
                             </div>
                           );
@@ -2781,7 +2963,7 @@ export const App: React.FC = () => {
                     className="btn btn-secondary btn-xs"
                     onClick={() => importInputRef.current?.click()}
                   >
-                    <Upload size={13} /> MusicXML / Archiv (.musiscan.json) importieren
+                    <Download size={13} /> MusicXML / Archiv / .4ss importieren
                   </button>
                 </div>
               </div>
@@ -3039,21 +3221,47 @@ export const App: React.FC = () => {
                             ))}
                           </div>
                         )}
-                        <button
-                          className="btn btn-primary btn-xs"
-                          onClick={() => void handleRecognizeAll(false)}
-                          disabled={!!busyMessage || !activeEngineInfo?.available}
-                        >
-                          <Play size={13} /> Erkennen
-                        </button>
-                        {activeProject.pages.some((p) => p.status === 'done') && (
-                          <button
-                            className="btn btn-secondary btn-xs"
-                            onClick={() => void handleRecognizeAll(true)}
-                            disabled={!!busyMessage || !activeEngineInfo?.available}
-                          >
-                            <RefreshCw size={13} /> Neu
-                          </button>
+                        {activeProject.has_merged_musicxml &&
+                        activeProject.pages.every((p) => p.status === 'done') ? (
+                          <>
+                            <button
+                              type="button"
+                              className="btn btn-primary btn-xs"
+                              onClick={() => {
+                                setPracticeStartPageIdx(0);
+                                setActiveOverlay(null);
+                              }}
+                            >
+                              <Headphones size={13} /> Ansehen / Abspielen
+                            </button>
+                            <button
+                              type="button"
+                              className="btn btn-secondary btn-xs"
+                              onClick={() => void handleRecognizeAll(true)}
+                              disabled={!!busyMessage || !activeEngineInfo?.available}
+                            >
+                              <RefreshCw size={13} /> Neu scannen
+                            </button>
+                          </>
+                        ) : (
+                          <>
+                            <button
+                              className="btn btn-primary btn-xs"
+                              onClick={() => void handleRecognizeAll(false)}
+                              disabled={!!busyMessage || !activeEngineInfo?.available}
+                            >
+                              <Play size={13} /> Erkennen
+                            </button>
+                            {activeProject.pages.some((p) => p.status === 'done') && (
+                              <button
+                                className="btn btn-secondary btn-xs"
+                                onClick={() => void handleRecognizeAll(true)}
+                                disabled={!!busyMessage || !activeEngineInfo?.available}
+                              >
+                                <RefreshCw size={13} /> Neu
+                              </button>
+                            )}
+                          </>
                         )}
                       </div>
                     )}
@@ -3423,284 +3631,289 @@ export const App: React.FC = () => {
         </div>
       )}
 
-      {/* 4. DESIGN, SPRACHE, MIDI & SYSTEM POP-UP (Inverted Bottom Tabs) */}
-      {activeOverlay === 'theme' && (
-        <div className="studio-sheet-backdrop" onClick={() => setActiveOverlay(null)}>
-          <section
-            className="studio-sheet-modal studio-scan-popup"
-            onClick={(e) => e.stopPropagation()}
-            aria-label={t(uiPrefs.lang, 'sys.title')}
-          >
-            <div className="studio-sheet-header">
-              <div className="row gap-2">
-                <Palette size={18} className="text-sky" />
-                <h2>{t(uiPrefs.lang, 'sys.title')}</h2>
+      {/* 4. SYSTEM, DESIGN, SPRACHE & MIDI POP-UP (Unified Single View) */}
+      {activeOverlay === 'theme' && (() => {
+        const themeIdx = Math.max(0, THEME_CATALOG.findIndex((tm) => tm.id === uiPrefs.theme));
+        const selectThemeWithDefaultAccent = (nextThemeId: UiThemeMode) => {
+          const meta = getThemeMeta(nextThemeId);
+          setUiPrefs((p) => ({
+            ...p,
+            theme: nextThemeId,
+            accentHex: meta.defaultAccentHex,
+          }));
+        };
+        const cycleTheme = (dir: -1 | 1) => {
+          const nextIdx = (themeIdx + dir + THEME_CATALOG.length) % THEME_CATALOG.length;
+          selectThemeWithDefaultAccent(THEME_CATALOG[nextIdx].id);
+        };
+        return (
+          <div className="studio-sheet-backdrop" onClick={() => setActiveOverlay(null)}>
+            <section
+              className="studio-sheet-modal studio-scan-popup"
+              onClick={(e) => e.stopPropagation()}
+              aria-label={t(uiPrefs.lang, 'sys.title')}
+            >
+              <div className="studio-sheet-header">
+                <div className="row gap-2">
+                  <Settings size={18} className="text-sky" />
+                  <h2>{t(uiPrefs.lang, 'sys.title')}</h2>
+                </div>
+                <button
+                  type="button"
+                  className="btn-icon"
+                  onClick={() => setActiveOverlay(null)}
+                  title="Schließen"
+                >
+                  <X size={18} />
+                </button>
               </div>
-              <button
-                type="button"
-                className="btn-icon"
-                onClick={() => setActiveOverlay(null)}
-                title="Schließen"
-              >
-                <X size={18} />
-              </button>
-            </div>
 
-            <div className="studio-sheet-body">
-              {themeSubTab === 'design' && (
-                <>
-                  <div className="row between wrap gap-2">
-                    <span className="tiny muted">{t(uiPrefs.lang, 'sys.langLabel')}</span>
-                    <div className="segmented">
-                      {(
-                        [
-                          { id: 'de', label: 'Deutsch' },
-                          { id: 'en', label: 'English' },
-                        ] as Array<{ id: UiLanguage; label: string }>
-                      ).map((ln) => (
-                        <button
-                          key={ln.id}
-                          type="button"
-                          className={uiPrefs.lang === ln.id ? 'active' : ''}
-                          onClick={() => setUiPrefs((p) => ({ ...p, lang: ln.id }))}
-                        >
-                          {ln.label}
-                        </button>
-                      ))}
-                    </div>
+              <div className="studio-sheet-body">
+                {/* Sprache */}
+                <div className="row between wrap gap-2">
+                  <span className="tiny muted">{t(uiPrefs.lang, 'sys.langLabel')}</span>
+                  <div className="segmented">
+                    {(
+                      [
+                        { id: 'de', label: 'Deutsch' },
+                        { id: 'en', label: 'English' },
+                      ] as Array<{ id: UiLanguage; label: string }>
+                    ).map((ln) => (
+                      <button
+                        key={ln.id}
+                        type="button"
+                        className={uiPrefs.lang === ln.id ? 'active' : ''}
+                        onClick={() => setUiPrefs((p) => ({ ...p, lang: ln.id }))}
+                      >
+                        {ln.label}
+                      </button>
+                    ))}
                   </div>
+                </div>
 
-                  <div>
-                    <span className="tiny muted">{t(uiPrefs.lang, 'sys.darkGroup')}</span>
-                    <div className="row gap-1 wrap" style={{ marginTop: '0.35rem' }}>
-                      {(
-                        [
-                          { id: 'obsidian', label: 'Obsidian' },
-                          { id: 'concert', label: 'Konzertsaal' },
-                          { id: 'royal', label: 'Royal Metallic' },
-                        ] as Array<{ id: UiThemeMode; label: string }>
-                      ).map((tm) => (
-                        <button
-                          key={tm.id}
-                          type="button"
-                          className={`btn btn-secondary btn-xs ${uiPrefs.theme === tm.id ? 'active-chip' : ''}`}
-                          onClick={() => setUiPrefs((p) => ({ ...p, theme: tm.id }))}
-                        >
-                          {tm.label}
-                        </button>
-                      ))}
-                    </div>
+                {/* Design Dropdown + Rechts/Links */}
+                <div style={{ display: 'flex', flexDirection: 'column', gap: '0.4rem' }}>
+                  <span className="tiny muted">Design-Thema (13 Designs):</span>
+                  <div className="row gap-1">
+                    <button
+                      type="button"
+                      className="btn-icon"
+                      onClick={() => cycleTheme(-1)}
+                      title="Vorheriges Design"
+                    >
+                      <ChevronLeft size={16} />
+                    </button>
+                    <select
+                      className="audio-select"
+                      style={{ flex: 1 }}
+                      value={uiPrefs.theme}
+                      onChange={(e) => selectThemeWithDefaultAccent(e.target.value as UiThemeMode)}
+                    >
+                      <optgroup label="Dunkel & Studio / Akzent">
+                        {THEME_CATALOG.filter((tm) => tm.tone === 'dark').map((tm) => (
+                          <option key={tm.id} value={tm.id}>
+                            {uiPrefs.lang === 'en' ? tm.labelEn : tm.labelDe}
+                          </option>
+                        ))}
+                      </optgroup>
+                      <optgroup label="Pastell & Hell">
+                        {THEME_CATALOG.filter((tm) => tm.tone === 'light').map((tm) => (
+                          <option key={tm.id} value={tm.id}>
+                            {uiPrefs.lang === 'en' ? tm.labelEn : tm.labelDe}
+                          </option>
+                        ))}
+                      </optgroup>
+                    </select>
+                    <button
+                      type="button"
+                      className="btn-icon"
+                      onClick={() => cycleTheme(1)}
+                      title="Nächstes Design"
+                    >
+                      <ChevronRight size={16} />
+                    </button>
                   </div>
+                </div>
 
-                  <div>
-                    <span className="tiny muted">{t(uiPrefs.lang, 'sys.lightGroup')}</span>
-                    <div className="row gap-1 wrap" style={{ marginTop: '0.35rem' }}>
-                      {(
-                        [
-                          { id: 'daylight', label: 'Daylight' },
-                          { id: 'mint', label: 'Pastell Mint' },
-                          { id: 'lavender', label: 'Lavendel' },
-                          { id: 'sand', label: 'Warm Sand' },
-                          { id: 'rose', label: 'Zartrosé' },
-                        ] as Array<{ id: UiThemeMode; label: string }>
-                      ).map((tm) => (
-                        <button
-                          key={tm.id}
-                          type="button"
-                          className={`btn btn-secondary btn-xs ${uiPrefs.theme === tm.id ? 'active-chip' : ''}`}
-                          onClick={() => setUiPrefs((p) => ({ ...p, theme: tm.id }))}
-                        >
-                          {tm.label}
-                        </button>
-                      ))}
+                {/* Akzentfarbe per Farbkreis in Echtzeit + Presets */}
+                <div style={{ display: 'flex', flexDirection: 'column', gap: '0.4rem' }}>
+                  <span className="tiny muted">{t(uiPrefs.lang, 'sys.accentLabel')} (Echtzeit-Farbrad):</span>
+                  <div className="row gap-2 wrap">
+                    <div className="color-wheel-wrap" title="Akzentfarbe frei per Farbrad wählen">
+                      <input
+                        type="color"
+                        className="color-wheel-input"
+                        value={uiPrefs.accentHex || getThemeMeta(uiPrefs.theme).defaultAccentHex}
+                        onChange={(e) =>
+                          setUiPrefs((p) => ({ ...p, accentHex: e.target.value }))
+                        }
+                        aria-label="Akzentfarbe wählen"
+                      />
                     </div>
-                  </div>
-
-                  <div>
-                    <span className="tiny muted">{t(uiPrefs.lang, 'sys.accentLabel')}</span>
-                    <div className="row gap-2 wrap" style={{ marginTop: '0.35rem' }}>
-                      {(
-                        [
-                          { id: 'emerald', hex: '#34d399', label: 'Smaragd' },
-                          { id: 'gold', hex: '#d4a259', label: 'Messing' },
-                          { id: 'sky', hex: '#38bdf8', label: 'Blau' },
-                          { id: 'violet', hex: '#a78bfa', label: 'Violett' },
-                          { id: 'coral', hex: '#fb7185', label: 'Koralle' },
-                        ] as Array<{ id: UiAccentId; hex: string; label: string }>
-                      ).map((ac) => (
+                    {ACCENT_PRESETS.map((ac) => {
+                      const acLabel = uiPrefs.lang === 'en' ? ac.labelEn : ac.labelDe;
+                      return (
                         <button
                           key={ac.id}
                           type="button"
-                          title={ac.label}
-                          onClick={() => setUiPrefs((p) => ({ ...p, accent: ac.id }))}
+                          title={acLabel}
+                          onClick={() =>
+                            setUiPrefs((p) => ({ ...p, accent: ac.id as UiAccentId, accentHex: ac.hex }))
+                          }
                           style={{
                             width: 24,
                             height: 24,
                             borderRadius: '50%',
                             backgroundColor: ac.hex,
                             border:
-                              uiPrefs.accent === ac.id
+                              (uiPrefs.accentHex || '').toLowerCase() === ac.hex.toLowerCase()
                                 ? '2.5px solid #fff'
                                 : '1px solid rgba(148,163,184,0.45)',
                             cursor: 'pointer',
                           }}
-                          aria-label={ac.label}
+                          aria-label={acLabel}
                         />
-                      ))}
-                    </div>
-                  </div>
-
-                  <button
-                    type="button"
-                    className={`btn btn-secondary btn-sm ${uiPrefs.invertSheet ? 'active-chip' : ''}`}
-                    onClick={() => setUiPrefs((p) => ({ ...p, invertSheet: !p.invertSheet }))}
-                    style={{ justifyContent: 'center' }}
-                  >
-                    {uiPrefs.invertSheet ? <Sun size={15} /> : <Moon size={15} />}
-                    {t(uiPrefs.lang, 'sys.invertSheet')}
-                  </button>
-                </>
-              )}
-
-              {themeSubTab === 'midi' && (
-                <>
-                  <div className="midi-settings-block">
-                    <div className="row between wrap gap-1">
-                      <span className="tiny row gap-1" style={{ fontWeight: 600 }}>
-                        <Cable size={14} className="text-sky" /> {t(uiPrefs.lang, 'sys.midiTitle')}
-                      </span>
-                      <button
-                        type="button"
-                        className="ab-btn"
-                        onClick={() => void refreshSystemMidiPorts()}
-                      >
-                        {t(uiPrefs.lang, 'sys.midiScan')}
-                      </button>
-                    </div>
-                    {!midiSupported ? (
-                      <span className="tiny muted">
-                        Web MIDI in dieser WebView nicht aktiv (CoreMIDI vorbereitet).
-                      </span>
-                    ) : (
-                      <>
-                        <div className="row gap-1 wrap">
-                          <select
-                            className="audio-select"
-                            value={midiInId}
-                            onChange={(e) => {
-                              setMidiInId(e.target.value);
-                              saveMidiPortSelection(e.target.value, midiOutId);
-                            }}
-                          >
-                            <option value="">{t(uiPrefs.lang, 'sys.midiIn')}: Aus</option>
-                            {midiInputs.map((p) => (
-                              <option key={p.id} value={p.id}>
-                                In: {p.name}
-                              </option>
-                            ))}
-                          </select>
-                          <select
-                            className="audio-select"
-                            value={midiOutId}
-                            onChange={(e) => {
-                              setMidiOutId(e.target.value);
-                              saveMidiPortSelection(midiInId, e.target.value);
-                            }}
-                          >
-                            <option value="">{t(uiPrefs.lang, 'sys.midiOut')}: Aus</option>
-                            {midiOutputs.map((p) => (
-                              <option key={p.id} value={p.id}>
-                                Out: {p.name}
-                              </option>
-                            ))}
-                          </select>
-                        </div>
-                        {midiInId && (
-                          <div className="row gap-1 wrap">
-                            {(
-                              [
-                                { id: 'prev', label: t(uiPrefs.lang, 'sys.midiPrev') },
-                                { id: 'next', label: t(uiPrefs.lang, 'sys.midiNext') },
-                                { id: 'playPause', label: t(uiPrefs.lang, 'sys.midiPlay') },
-                              ] as const
-                            ).map((act) => (
-                              <button
-                                key={act.id}
-                                type="button"
-                                className={`ab-btn ${
-                                  learningMidiAction === act.id
-                                    ? 'loop-on'
-                                    : midiBindings[act.id]
-                                      ? 'set'
-                                      : ''
-                                }`}
-                                onClick={() =>
-                                  setLearningMidiAction((cur) => (cur === act.id ? null : act.id))
-                                }
-                              >
-                                {learningMidiAction === act.id
-                                  ? `${act.label}: Taste drücken…`
-                                  : `${act.label}: ${formatMidiBinding(midiBindings[act.id])}`}
-                              </button>
-                            ))}
-                          </div>
-                        )}
-                      </>
-                    )}
-                  </div>
-
-                  <div className="card" style={{ marginTop: '0.25rem' }}>
-                    <div className="row gap-2 small" style={{ marginBottom: '0.45rem' }}>
-                      <Globe size={15} className="text-sky" />
-                      <span>{t(uiPrefs.lang, 'sys.serverLabel')}</span>
-                    </div>
-                    <form onSubmit={handleSaveBackendUrl} className="row gap-2 wrap">
-                      <input
-                        type="url"
-                        placeholder="http://localhost:8000"
-                        value={backendUrlInput}
-                        onChange={(e) => setBackendUrlInput(e.target.value)}
-                        className="url-input"
-                        style={{ flex: 1, padding: '0.35rem 0.6rem', fontSize: '0.82rem' }}
-                      />
-                      <button type="submit" className="btn btn-primary btn-xs">
-                        {t(uiPrefs.lang, 'sys.save')}
-                      </button>
-                    </form>
-                  </div>
-
-                  {installPrompt && (
+                      );
+                    })}
                     <button
                       type="button"
-                      className="btn btn-primary btn-sm"
-                      onClick={handleInstallPwa}
+                      className="ab-btn"
+                      onClick={() =>
+                        setUiPrefs((p) => ({
+                          ...p,
+                          accentHex: getThemeMeta(p.theme).defaultAccentHex,
+                        }))
+                      }
+                      title="Design-Standardfarbe wiederherstellen"
                     >
-                      <Smartphone size={15} /> {t(uiPrefs.lang, 'sys.appInstall')}
+                      Standard
                     </button>
-                  )}
-                </>
-              )}
-            </div>
+                  </div>
+                </div>
 
-            <div className="inverted-popup-tabs" style={{ padding: '0.5rem 0.9rem', margin: 0 }}>
-              <button
-                type="button"
-                className={`inverted-tab-btn ${themeSubTab === 'design' ? 'active' : ''}`}
-                onClick={() => setThemeSubTab('design')}
-              >
-                <Palette size={13} /> {t(uiPrefs.lang, 'sys.tabDesign')}
-              </button>
-              <button
-                type="button"
-                className={`inverted-tab-btn ${themeSubTab === 'midi' ? 'active' : ''}`}
-                onClick={() => setThemeSubTab('midi')}
-              >
-                <Cable size={13} /> {t(uiPrefs.lang, 'sys.tabMidi')}
-              </button>
-            </div>
-          </section>
-        </div>
-      )}
+                {/* MIDI Geräte & Blättern */}
+                <div className="midi-settings-block">
+                  <div className="row between wrap gap-1">
+                    <span className="tiny row gap-1" style={{ fontWeight: 600 }}>
+                      <Cable size={14} className="text-sky" /> {t(uiPrefs.lang, 'sys.midiTitle')}
+                    </span>
+                    <button
+                      type="button"
+                      className="ab-btn"
+                      onClick={() => void refreshSystemMidiPorts()}
+                    >
+                      {t(uiPrefs.lang, 'sys.midiScan')}
+                    </button>
+                  </div>
+                  {!midiSupported ? (
+                    <span className="tiny muted">
+                      Web MIDI in dieser WebView nicht aktiv (CoreMIDI vorbereitet).
+                    </span>
+                  ) : (
+                    <>
+                      <div className="row gap-1 wrap">
+                        <select
+                          className="audio-select"
+                          value={midiInId}
+                          onChange={(e) => {
+                            setMidiInId(e.target.value);
+                            saveMidiPortSelection(e.target.value, midiOutId);
+                            window.dispatchEvent(new CustomEvent('musiscan:midi-changed'));
+                          }}
+                        >
+                          <option value="">{t(uiPrefs.lang, 'sys.midiIn')}: Aus</option>
+                          {midiInputs.map((p) => (
+                            <option key={p.id} value={p.id}>
+                              In: {p.name}
+                            </option>
+                          ))}
+                        </select>
+                        <select
+                          className="audio-select"
+                          value={midiOutId}
+                          onChange={(e) => {
+                            setMidiOutId(e.target.value);
+                            saveMidiPortSelection(midiInId, e.target.value);
+                            window.dispatchEvent(new CustomEvent('musiscan:midi-changed'));
+                          }}
+                        >
+                          <option value="">{t(uiPrefs.lang, 'sys.midiOut')}: Aus</option>
+                          {midiOutputs.map((p) => (
+                            <option key={p.id} value={p.id}>
+                              Out: {p.name}
+                            </option>
+                          ))}
+                        </select>
+                      </div>
+                      {midiInId && (
+                        <div className="row gap-1 wrap">
+                          {(
+                            [
+                              { id: 'prev', label: t(uiPrefs.lang, 'sys.midiPrev') },
+                              { id: 'next', label: t(uiPrefs.lang, 'sys.midiNext') },
+                              { id: 'playPause', label: t(uiPrefs.lang, 'sys.midiPlay') },
+                            ] as const
+                          ).map((act) => (
+                            <button
+                              key={act.id}
+                              type="button"
+                              className={`ab-btn ${
+                                learningMidiAction === act.id
+                                  ? 'loop-on'
+                                  : midiBindings[act.id]
+                                    ? 'set'
+                                    : ''
+                              }`}
+                              onClick={() =>
+                                setLearningMidiAction((cur) => (cur === act.id ? null : act.id))
+                              }
+                            >
+                              {learningMidiAction === act.id
+                                ? `${act.label}: Taste drücken…`
+                                : `${act.label}: ${formatMidiBinding(midiBindings[act.id])}`}
+                            </button>
+                          ))}
+                        </div>
+                      )}
+                    </>
+                  )}
+                </div>
+
+                {/* Server / Erkennungs-Engine */}
+                <div className="card" style={{ marginTop: '0.15rem' }}>
+                  <div className="row gap-2 small" style={{ marginBottom: '0.45rem' }}>
+                    <Globe size={15} className="text-sky" />
+                    <span>{t(uiPrefs.lang, 'sys.serverLabel')}</span>
+                  </div>
+                  <form onSubmit={handleSaveBackendUrl} className="row gap-2 wrap">
+                    <input
+                      type="url"
+                      placeholder="http://localhost:8000"
+                      value={backendUrlInput}
+                      onChange={(e) => setBackendUrlInput(e.target.value)}
+                      className="url-input"
+                      style={{ flex: 1, padding: '0.35rem 0.6rem', fontSize: '0.82rem' }}
+                    />
+                    <button type="submit" className="btn btn-primary btn-xs">
+                      {t(uiPrefs.lang, 'sys.save')}
+                    </button>
+                  </form>
+                </div>
+
+                {installPrompt && (
+                  <button
+                    type="button"
+                    className="btn btn-primary btn-sm"
+                    onClick={handleInstallPwa}
+                  >
+                    <Smartphone size={15} /> {t(uiPrefs.lang, 'sys.appInstall')}
+                  </button>
+                )}
+              </div>
+            </section>
+          </div>
+        );
+      })()}
 
       {/* Fullscreen Original-Vorlage (Image / Multi-Page PDF) Lightbox */}
       {lightboxPageIdx !== null && originalPages[lightboxPageIdx] && (
@@ -3854,39 +4067,95 @@ export const App: React.FC = () => {
         </div>
       )}
 
-      {/* Setlist Quick-Assign Modal (forScore style) */}
+      {/* Setlist Quick-Assign Modal (forScore style + inline create) */}
       {setlistModalProjectId && (
-        <div className="modal-backdrop" onClick={() => setSetlistModalProjectId(null)}>
+        <div
+          className="modal-backdrop"
+          onClick={() => {
+            setSetlistModalProjectId(null);
+            setShowSetlistQuickCreate(false);
+            setSetlistQuickName('');
+          }}
+        >
           <div className="modal-card picker-modal" onClick={(e) => e.stopPropagation()}>
             <div className="modal-header">
               <strong>Zu Setlist hinzufügen</strong>
-              <button className="btn-icon" onClick={() => setSetlistModalProjectId(null)}>
-                <X size={18} />
-              </button>
+              <div className="row gap-1">
+                <button
+                  type="button"
+                  className={`btn-icon ${showSetlistQuickCreate ? 'active-chip' : ''}`}
+                  onClick={() => setShowSetlistQuickCreate((v) => !v)}
+                  title="Neue Setlist erstellen"
+                >
+                  <Plus size={17} />
+                </button>
+                <button
+                  type="button"
+                  className="btn-icon"
+                  onClick={() => {
+                    setSetlistModalProjectId(null);
+                    setShowSetlistQuickCreate(false);
+                    setSetlistQuickName('');
+                  }}
+                >
+                  <X size={18} />
+                </button>
+              </div>
             </div>
+            {showSetlistQuickCreate && (
+              <form
+                className="new-project-form"
+                style={{ padding: '0.6rem 0.9rem', borderBottom: '1px solid var(--border)' }}
+                onSubmit={(e) => {
+                  e.preventDefault();
+                  const clean = setlistQuickName.trim();
+                  if (!clean) return;
+                  setSetlists(forscoreStore.upsertSetlist(clean, [setlistModalProjectId]));
+                  setSetlistQuickName('');
+                  setShowSetlistQuickCreate(false);
+                }}
+              >
+                <input
+                  type="text"
+                  placeholder="Name der neuen Setlist…"
+                  value={setlistQuickName}
+                  onChange={(e) => setSetlistQuickName(e.target.value)}
+                  autoFocus
+                />
+                <button type="submit" className="btn btn-primary btn-xs">
+                  <Plus size={13} /> Erstellen
+                </button>
+              </form>
+            )}
             <div className="picker-list">
-              {setlists.map((sl) => {
-                const included = sl.project_ids.includes(setlistModalProjectId);
-                return (
-                  <button
-                    key={sl.id}
-                    type="button"
-                    className={`picker-item ${included ? 'active' : ''}`}
-                    onClick={() =>
-                      setSetlists(
-                        forscoreStore.toggleProjectInSetlist(sl.id, setlistModalProjectId)
-                      )
-                    }
-                  >
-                    <div className="row gap-2">
-                      <ListMusic size={16} className="text-sky" />
-                      <strong>{sl.name}</strong>
-                      <span className="tiny muted">({sl.project_ids.length})</span>
-                    </div>
-                    {included && <CheckCircle2 size={16} className="text-green" />}
-                  </button>
-                );
-              })}
+              {setlists.length === 0 ? (
+                <p className="muted tiny" style={{ padding: '0.8rem' }}>
+                  Noch keine Setlist – tippe oben auf + zum Anlegen.
+                </p>
+              ) : (
+                setlists.map((sl) => {
+                  const included = sl.project_ids.includes(setlistModalProjectId);
+                  return (
+                    <button
+                      key={sl.id}
+                      type="button"
+                      className={`picker-item ${included ? 'active' : ''}`}
+                      onClick={() =>
+                        setSetlists(
+                          forscoreStore.toggleProjectInSetlist(sl.id, setlistModalProjectId)
+                        )
+                      }
+                    >
+                      <div className="row gap-2">
+                        <ListMusic size={16} className="text-sky" />
+                        <strong>{sl.name}</strong>
+                        <span className="tiny muted">({sl.project_ids.length})</span>
+                      </div>
+                      {included && <CheckCircle2 size={16} className="text-green" />}
+                    </button>
+                  );
+                })
+              )}
             </div>
           </div>
         </div>

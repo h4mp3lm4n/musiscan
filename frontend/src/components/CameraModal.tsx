@@ -58,6 +58,7 @@ export const CameraModal: React.FC<CameraModalProps> = ({
   const [videoDims, setVideoDims] = useState<{ w: number; h: number } | null>(null);
   const [detectedQuad, setDetectedQuad] = useState<SheetQuad | null>(null);
   const [liveStableTicks, setLiveStableTicks] = useState(0);
+  const [focusRing, setFocusRing] = useState<{ x: number; y: number; id: number } | null>(null);
   const [saving, setSaving] = useState(false);
   const [pagesAdded, setPagesAdded] = useState(initialPagesCount);
 
@@ -148,6 +149,34 @@ export const CameraModal: React.FC<CameraModalProps> = ({
     } catch {
       setTorchOn(false);
       setTorchHint('Blitz-LED wird von dieser Kamera nicht unterstützt.');
+    }
+  };
+
+  const triggerTapFocus = async (e: React.MouseEvent<HTMLDivElement>) => {
+    if (activeBlob) return;
+    const vp = e.currentTarget.getBoundingClientRect();
+    const rx = Math.max(0.02, Math.min(0.98, (e.clientX - vp.left) / Math.max(1, vp.width)));
+    const ry = Math.max(0.02, Math.min(0.98, (e.clientY - vp.top) / Math.max(1, vp.height)));
+    setFocusRing({ x: rx * 100, y: ry * 100, id: Date.now() });
+    const track = streamRef.current?.getVideoTracks()[0];
+    if (!track || typeof track.applyConstraints !== 'function') return;
+    try {
+      await track.applyConstraints({
+        advanced: [
+          {
+            focusMode: 'single-shot',
+            pointsOfInterest: [{ x: rx, y: ry }],
+          } as unknown as MediaTrackConstraintSet,
+        ],
+      });
+    } catch {
+      try {
+        await track.applyConstraints({
+          advanced: [{ focusMode: 'continuous' } as unknown as MediaTrackConstraintSet],
+        });
+      } catch {
+        // ignore unsupported browser constraint
+      }
     }
   };
 
@@ -416,7 +445,7 @@ export const CameraModal: React.FC<CameraModalProps> = ({
       {torchHint && <div className="camera-hint-banner">{torchHint}</div>}
 
       {/* Large Fullscreen Camera Viewport with A4 Sheet Outline OR Crop/Enhance Stage */}
-      <div className="camera-viewport-lg">
+      <div className="camera-viewport-lg" onClick={(e) => void triggerTapFocus(e)}>
         {error ? (
           <div className="camera-error">
             <p>{error}</p>
@@ -431,6 +460,14 @@ export const CameraModal: React.FC<CameraModalProps> = ({
         ) : (
           <>
             <video ref={videoRef} autoPlay playsInline muted className="camera-video-lg" />
+            {focusRing && (
+              <span
+                key={focusRing.id}
+                className="camera-focus-ring"
+                style={{ left: `${focusRing.x}%`, top: `${focusRing.y}%` }}
+                aria-hidden="true"
+              />
+            )}
             {autoScanEnabled ? (
               <div className="auto-scan-overlay" aria-hidden="true">
                 {liveQuad && videoDims && (
@@ -461,11 +498,12 @@ export const CameraModal: React.FC<CameraModalProps> = ({
                   <span className="a4-corner tr" />
                   <span className="a4-corner bl" />
                   <span className="a4-corner br" />
-                  <span className="a4-grid-h" style={{ top: '25%' }} />
-                  <span className="a4-grid-h" style={{ top: '50%' }} />
-                  <span className="a4-grid-h" style={{ top: '75%' }} />
-                  <span className="a4-grid-v" style={{ left: '33.33%' }} />
-                  <span className="a4-grid-v" style={{ left: '66.66%' }} />
+                  {[16.6, 33.3, 50, 66.6, 83.3].map((pct) => (
+                    <span key={`h-${pct}`} className="a4-grid-h" style={{ top: `${pct}%` }} />
+                  ))}
+                  {[25, 50, 75].map((pct) => (
+                    <span key={`v-${pct}`} className="a4-grid-v" style={{ left: `${pct}%` }} />
+                  ))}
                   <span className="a4-center-cross" />
                 </div>
               </div>

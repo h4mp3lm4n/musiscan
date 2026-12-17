@@ -152,6 +152,27 @@ export const forscoreStore = {
     return this.saveSetlists(list);
   },
 
+  reorderProjectInSetlist(setlistId: string, fromIdx: number, toIdx: number): SetlistInfo[] {
+    if (fromIdx === toIdx) return this.listSetlists();
+    const now = new Date().toISOString().slice(0, 19);
+    const list = this.listSetlists().map((s) => {
+      if (s.id !== setlistId) return s;
+      if (
+        fromIdx < 0 ||
+        toIdx < 0 ||
+        fromIdx >= s.project_ids.length ||
+        toIdx >= s.project_ids.length
+      ) {
+        return s;
+      }
+      const copy = [...s.project_ids];
+      const [moved] = copy.splice(fromIdx, 1);
+      copy.splice(toIdx, 0, moved);
+      return { ...s, project_ids: copy, updated_at: now };
+    });
+    return this.saveSetlists(list);
+  },
+
   removeProjectReferences(projectId: string): SetlistInfo[] {
     const all = this.getAllMeta();
     if (projectId in all) {
