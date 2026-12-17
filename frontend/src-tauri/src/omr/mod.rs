@@ -382,12 +382,17 @@ where
         }
         Err(err) => {
             // TAB-only fallback when Segnet found zero 5-line systems (6-line Guitar / 4-line Bass TAB)
-            let tab_staves = tablature::detect_tab_staves(&scaled_gray, &[]);
-            if !tab_staves.is_empty() {
-                let tab_events: Vec<Vec<tablature::TabEvent>> = tab_staves
-                    .iter()
-                    .map(|s| tablature::extract_tab_events(&scaled_gray, s))
+            let mut tab_pairs: Vec<(tablature::TabStaffInfo, Vec<tablature::TabEvent>)> =
+                tablature::detect_tab_staves(&scaled_gray, &[])
+                    .into_iter()
+                    .map(|s| {
+                        let evs = tablature::extract_tab_events(&scaled_gray, &s);
+                        (s, evs)
+                    })
+                    .filter(|(s, evs)| s.num_strings == 6 || !evs.is_empty())
                     .collect();
+            if !tab_pairs.is_empty() {
+                let (tab_staves, tab_events): (Vec<_>, Vec<_>) = tab_pairs.drain(..).unzip();
                 let xml = tablature::generate_tab_only_musicxml(
                     &tab_staves,
                     &tab_events,
@@ -407,12 +412,17 @@ where
     let mut systems = extracted.systems;
     let detected_tempo = extracted.detected_tempo;
 
-    // Detect 6-line Guitar & 4-line Bass TAB staves (works in both Printed and Handwriting modes)
-    let tab_staves = tablature::detect_tab_staves(&scaled_gray, &systems);
-    let tab_events: Vec<Vec<tablature::TabEvent>> = tab_staves
-        .iter()
-        .map(|s| tablature::extract_tab_events(&scaled_gray, s))
-        .collect();
+    // Detect 6-line Guitar & 4-line Bass TAB staves (require actual fret events for 4-line candidates)
+    let mut tab_pairs: Vec<(tablature::TabStaffInfo, Vec<tablature::TabEvent>)> =
+        tablature::detect_tab_staves(&scaled_gray, &systems)
+            .into_iter()
+            .map(|s| {
+                let evs = tablature::extract_tab_events(&scaled_gray, &s);
+                (s, evs)
+            })
+            .filter(|(s, evs)| s.num_strings == 6 || !evs.is_empty())
+            .collect();
+    let (tab_staves, tab_events): (Vec<_>, Vec<_>) = tab_pairs.drain(..).unzip();
 
     // Remove false-positive 5-line detections overlapping genuine 6-line TAB staves
     if tab_staves.iter().any(|ts| ts.num_strings == 6) {
@@ -744,7 +754,10 @@ where
     if !drum_part_ids.is_empty() {
         xml = drums::convert_part_to_drum_musicxml(&xml, &drum_part_ids);
     }
-    if !tab_staves.is_empty() {
+    if !tab_staves.is_empty()
+        && (tab_staves.iter().any(|s| s.num_strings == 6)
+            || tab_events.iter().any(|evs| !evs.is_empty()))
+    {
         xml = tablature::append_tab_part_to_musicxml(&xml, &tab_staves, &tab_events);
     }
     let measure_boxes = compute_measure_boxes(&xml, &group_bboxes, &group_decoded_bars);

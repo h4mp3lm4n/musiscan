@@ -20,8 +20,8 @@ pub struct TabEvent {
     pub fret: u8,       // 0..=24
 }
 
-/// Detects 6-line Guitar or 4-line Bass TAB staves using horizontal projection peaks.
-/// Standard 5-line staves (even with short ledger lines) are ignored.
+/// Detects 6-line Guitar or 4-line Bass TAB staves using contiguous horizontal line runs.
+/// Standard 5-line staves (including broken/faint 5-line staves, grandstaves, beams, and text) are ignored.
 pub fn detect_tab_staves(
     gray: &GrayImage,
     existing_systems: &[DetectedSystem],
@@ -32,50 +32,78 @@ pub fn detect_tab_staves(
         return Vec::new();
     }
 
-    let mut row_counts = vec![0usize; h];
+    // Require contiguous horizontal line segments (>= 4% of page width, min 14 px)
+    // so scattered beams, chords, noteheads, and text cannot form phantom TAB lines.
+    let min_run_len = (w as f32 * 0.04).max(14.0) as usize;
+    let mut run_counts = vec![0usize; h];
+    let mut raw_counts = vec![0usize; h];
     let mut row_x0 = vec![w; h];
     let mut row_x1 = vec![0usize; h];
 
     for y in 0..h {
-        let mut cnt = 0usize;
+        let mut raw_cnt = 0usize;
+        let mut run_cnt = 0usize;
         let mut min_x = w;
         let mut max_x = 0usize;
-        for x in 0..w {
-            if gray.get_pixel(x as u32, y as u32)[0] < 175 {
-                cnt += 1;
-                if x < min_x {
-                    min_x = x;
+        let mut cur_run = 0usize;
+        let mut cur_start = 0usize;
+
+        for x in 0..=w {
+            let is_line_px = x < w && {
+                let p = gray.get_pixel(x as u32, y as u32)[0];
+                if p < 185 {
+                    raw_cnt += 1;
                 }
-                if x > max_x {
-                    max_x = x;
+                p < 175
+            };
+            if is_line_px {
+                if cur_run == 0 {
+                    cur_start = x;
                 }
+                cur_run += 1;
+            } else if cur_run > 0 {
+                if cur_run >= min_run_len {
+                    run_cnt += cur_run;
+                    min_x = min_x.min(cur_start);
+                    max_x = max_x.max(x - 1);
+                }
+                cur_run = 0;
             }
         }
-        row_counts[y] = cnt;
+        raw_counts[y] = raw_cnt;
+        run_counts[y] = run_cnt;
         row_x0[y] = min_x;
         row_x1[y] = max_x;
     }
 
-    // Smooth slightly and pick sharp long horizontal line peaks (>= 28% page width)
-    let min_line_pixels = (w as f32 * 0.28).max(32.0) as usize;
+    // Pick sharp long horizontal line peaks (>= 35% page width of contiguous segments)
+    let min_line_pixels = (w as f32 * 0.35).max(40.0) as usize;
+    let min_peak_span = (w as f32 * 0.38).max(40.0) as usize;
     let mut line_peaks: Vec<(f32, usize, usize)> = Vec::new();
     let mut y = 1usize;
     while y + 1 < h {
-        if row_counts[y] >= min_line_pixels {
+        if run_counts[y] >= min_line_pixels {
             let mut sum_w = 0.0f32;
             let mut sum_y = 0.0f32;
+            let mut max_row_run = 0usize;
             let mut best_x0 = w;
             let mut best_x1 = 0usize;
             let mut end_y = y;
-            while end_y < h && row_counts[end_y] >= min_line_pixels {
-                let wt = row_counts[end_y] as f32;
+            while end_y < h && run_counts[end_y] >= min_line_pixels {
+                let wt = run_counts[end_y] as f32;
                 sum_w += wt;
                 sum_y += end_y as f32 * wt;
+                max_row_run = max_row_run.max(run_counts[end_y]);
                 best_x0 = best_x0.min(row_x0[end_y]);
                 best_x1 = best_x1.max(row_x1[end_y]);
                 end_y += 1;
             }
-            if end_y - y <= 6 && best_x1 > best_x0 + (w / 4) {
+            let thickness = end_y - y;
+            let span = best_x1.saturating_sub(best_x0) + 1;
+            if thickness <= 5
+                && span >= min_peak_span
+                && max_row_run as f32 >= span as f32 * 0.50
+            {
                 line_peaks.push((sum_y / sum_w.max(1.0), best_x0, best_x1));
             }
             y = end_y + 1;
@@ -93,11 +121,11 @@ pub fn detect_tab_staves(
         let mut j = i + 1;
         while j < line_peaks.len() {
             let gap = line_peaks[j].0 - group.last().unwrap().0;
-            if gap < 6.0 || gap > 45.0 {
+            if gap < 7.0 || gap > 45.0 {
                 break;
             }
             if let Some(eg) = expected_gap {
-                if (gap - eg).abs() > eg * 0.24 {
+                if (gap - eg).abs() > eg * 0.15 {
                     break;
                 }
                 expected_gap = Some((eg * (group.len() - 1) as f32 + gap) / group.len() as f32);
@@ -109,22 +137,72 @@ pub fn detect_tab_staves(
         }
 
         let num_strings = group.len();
-        if num_strings == 6 || (num_strings == 4 && expected_gap.unwrap_or(0.0) >= 10.0) {
+        if num_strings == 6 || (num_strings == 4 && expected_gap.unwrap_or(0.0) >= 11.0) {
             let y_lines: Vec<f32> = group.iter().map(|g| g.0).collect();
             let gap = expected_gap.unwrap_or(12.0);
-            let x0 = group.iter().map(|g| g.1).min().unwrap_or(0);
-            let x1 = group.iter().map(|g| g.2).max().unwrap_or(w - 1);
-            let y_top = (y_lines[0] - gap * 0.6).max(0.0) / h as f32;
-            let y_bot = (y_lines[num_strings - 1] + gap * 0.6).min(h as f32) / h as f32;
-            let mid_y = (y_top + y_bot) * 0.5;
+            let min_x0 = group.iter().map(|g| g.1).min().unwrap_or(0);
+            let max_x0 = group.iter().map(|g| g.1).max().unwrap_or(0);
+            let min_x1 = group.iter().map(|g| g.2).min().unwrap_or(w - 1);
+            let max_x1 = group.iter().map(|g| g.2).max().unwrap_or(w - 1);
+            let x0 = min_x0;
+            let x1 = max_x1;
+            let span = x1.saturating_sub(x0) + 1;
 
-            // Skip if an existing standard 5-line system already cleanly covers this region AND
-            // it's only a 4-line candidate (avoid ledger-line / broken 5-line confusion for bass tab)
-            let overlaps_existing_five_line = existing_systems.iter().any(|sys| {
-                !sys.is_grandstaff && mid_y >= sys.bbox[1] && mid_y <= sys.bbox[3]
+            // 1. Margin alignment: TAB string lines share aligned start/end X margins
+            let margins_aligned = (max_x0.saturating_sub(min_x0) as f32) <= span as f32 * 0.12
+                && (max_x1.saturating_sub(min_x1) as f32) <= span as f32 * 0.12;
+
+            // 2. Inter-line whitespace contrast: gaps between staff lines must be predominantly clear
+            let clean_gaps = (0..num_strings - 1).all(|k| {
+                let mid_y = ((y_lines[k] + y_lines[k + 1]) * 0.5)
+                    .round()
+                    .clamp(0.0, (h - 1) as f32) as usize;
+                let mut dark_mid = 0usize;
+                for xx in x0..=x1 {
+                    if gray.get_pixel(xx as u32, mid_y as u32)[0] < 175 {
+                        dark_mid += 1;
+                    }
+                }
+                (dark_mid as f32 / span.max(1) as f32) < 0.25
             });
 
-            if num_strings == 6 || !overlaps_existing_five_line {
+            // 3. Reject 4-line candidates if a fainter/broken 5th staff line exists at +/- gap
+            let mut has_faint_fifth_line = false;
+            if num_strings == 4 {
+                for cand_y in [y_lines[0] - gap, y_lines[3] + gap] {
+                    if cand_y >= 2.0 && cand_y <= (h.saturating_sub(3)) as f32 {
+                        let yc = cand_y.round() as usize;
+                        for yy in yc.saturating_sub(2)..=(yc + 2).min(h - 1) {
+                            let mut dark = 0usize;
+                            for xx in x0..=x1 {
+                                if gray.get_pixel(xx as u32, yy as u32)[0] < 185 {
+                                    dark += 1;
+                                }
+                            }
+                            if dark as f32 >= span as f32 * 0.22 {
+                                has_faint_fifth_line = true;
+                                break;
+                            }
+                        }
+                    }
+                    if has_faint_fifth_line {
+                        break;
+                    }
+                }
+            }
+
+            let y_top = (y_lines[0] - gap * 0.6).max(0.0) / h as f32;
+            let y_bot = (y_lines[num_strings - 1] + gap * 0.6).min(h as f32) / h as f32;
+
+            // 4. Skip if ANY existing Segnet system (including grandstaff!) overlaps this 4-line region
+            let overlaps_existing_system = existing_systems
+                .iter()
+                .any(|sys| y_top <= sys.bbox[3] && y_bot >= sys.bbox[1]);
+
+            if margins_aligned
+                && clean_gaps
+                && (num_strings == 6 || (!has_faint_fifth_line && !overlaps_existing_system))
+            {
                 staves.push(TabStaffInfo {
                     y_lines,
                     x0,
@@ -853,5 +931,101 @@ mod tests {
         assert!(combined.contains("<part id=\"P_TAB\">"));
         assert!(combined.contains("<fret>3</fret>"));
         assert_eq!(combined.matches("<part ").count(), 2);
+    }
+
+    #[test]
+    fn test_rejects_broken_5_line_staff_as_bass_tab() {
+        let mut img = GrayImage::from_pixel(440, 200, Luma([255u8]));
+        // 4 crisp lines + 1 fainter/dashed 5th line at y = 120
+        for &yl in &[40u32, 60, 80, 100] {
+            for x in 25..410 {
+                img.put_pixel(x, yl, Luma([20u8]));
+            }
+        }
+        // Dashed 5th line covering ~35% of the span with dark ink (< 185)
+        for x in 25..410 {
+            if (x / 6) % 3 == 0 {
+                img.put_pixel(x, 120, Luma([90u8]));
+            }
+        }
+        let staves = detect_tab_staves(&img, &[]);
+        assert!(
+            staves.is_empty(),
+            "expected broken 5-line staff NOT to be misdetected as Bass TAB; got {staves:?}"
+        );
+    }
+
+    #[test]
+    fn test_rejects_4_line_overlap_with_grandstaff() {
+        let mut img = GrayImage::from_pixel(440, 220, Luma([255u8]));
+        for &yl in &[110u32, 126, 142, 158] {
+            for x in 25..410 {
+                img.put_pixel(x, yl, Luma([20u8]));
+            }
+        }
+        let grand_sys = DetectedSystem {
+            canvas_gray: GrayImage::new(8, 8),
+            is_grandstaff: true,
+            bbox: [0.05, 0.2, 0.95, 0.85],
+            visual_bar_count: 2,
+            system_group: 0,
+            part_slot: 0,
+            chunk_idx: 0,
+            total_chunks: 1,
+            has_prepended_header: false,
+            has_left_clef: true,
+        };
+        let staves = detect_tab_staves(&img, &[grand_sys]);
+        assert!(
+            staves.is_empty(),
+            "expected 4-line candidate overlapping grandstaff to be rejected; got {staves:?}"
+        );
+    }
+
+    #[test]
+    fn test_rejects_scattered_beams_and_text() {
+        let mut img = GrayImage::from_pixel(440, 200, Luma([255u8]));
+        // 4 evenly spaced rows made of short 6px dashes (staccato/lyrics/scattered notes)
+        for &yl in &[40u32, 60, 80, 100] {
+            for x in 25..410 {
+                if x % 10 < 6 {
+                    img.put_pixel(x, yl, Luma([20u8]));
+                }
+            }
+        }
+        let staves = detect_tab_staves(&img, &[]);
+        assert!(
+            staves.is_empty(),
+            "expected scattered short dashes NOT to trigger TAB detection; got {staves:?}"
+        );
+    }
+
+    #[test]
+    fn test_detects_genuine_4_line_bass_tab() {
+        let mut img = GrayImage::from_pixel(440, 200, Luma([255u8]));
+        for &yl in &[45u32, 67, 89, 111] {
+            for x in 25..410 {
+                img.put_pixel(x, yl, Luma([20u8]));
+            }
+        }
+        for y in 45..=111 {
+            img.put_pixel(220, y, Luma([20u8]));
+        }
+        draw_digit_template(&mut img, 90, 36, 3);
+        draw_digit_template(&mut img, 270, 80, 5);
+
+        let staves = detect_tab_staves(&img, &[]);
+        assert_eq!(staves.len(), 1);
+        assert_eq!(staves[0].num_strings, 4);
+
+        let evs = extract_tab_events(&img, &staves[0]);
+        assert!(
+            evs.iter().any(|e| e.string_num == 1 && e.fret == 3 && e.measure_idx == 0),
+            "expected fret 3 on bass string 1; got {evs:?}"
+        );
+        assert!(
+            evs.iter().any(|e| e.string_num == 3 && e.fret == 5 && e.measure_idx == 1),
+            "expected fret 5 on bass string 3; got {evs:?}"
+        );
     }
 }
