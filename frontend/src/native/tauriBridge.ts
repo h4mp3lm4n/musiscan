@@ -32,6 +32,7 @@ interface NativeCapabilitiesResponse {
     description: string;
     available: boolean;
     recommended_for: string;
+    status_message?: string;
   }>;
 }
 
@@ -40,6 +41,7 @@ interface NativeRecognizeResponse {
   engine_used: string;
   shadow_normalized: boolean;
   measure_boxes?: Array<{ measure: number; x0: number; y0: number; x1: number; y1: number }>;
+  model_variant?: string;
 }
 
 export function isTauriNative(): boolean {
@@ -73,7 +75,7 @@ export async function getTauriCapabilities(): Promise<SystemCapabilities | null>
         description: e.description,
         supports_handwriting: e.id !== 'audiveris',
         available: e.available,
-        status_message: `Nativ bereit (${res.platform})`,
+        status_message: e.status_message || `Nativ bereit (${res.platform})`,
         recommended_for: e.recommended_for,
       }));
 

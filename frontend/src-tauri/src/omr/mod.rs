@@ -28,6 +28,8 @@ pub struct NativeEngineInfo {
     pub description: String,
     pub available: bool,
     pub recommended_for: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub status_message: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -95,6 +97,8 @@ pub struct NativeRecognizeResult {
     pub shadow_normalized: bool,
     #[serde(default)]
     pub measure_boxes: Vec<MeasureBox>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model_variant: Option<String>,
 }
 
 fn ensure_ort_initialized() -> Result<(), String> {
@@ -136,24 +140,36 @@ fn find_audiveris_exe() -> Option<PathBuf> {
 }
 
 pub fn detect_capabilities() -> NativeCapabilities {
+    detect_capabilities_with_dir(None)
+}
+
+pub fn detect_capabilities_with_dir(data_dir: Option<&Path>) -> NativeCapabilities {
     let has_audiveris = find_audiveris_exe().is_some();
+    let has_hw_v4 = data_dir.map(models::has_handwriting_v4_weights).unwrap_or(false);
+    let os_name = std::env::consts::OS;
 
     let mut engines = vec![
         NativeEngineInfo {
             id: "hybrid".into(),
             name: "Gedruckte Noten (Standard)".into(),
             short_label: "Drucknoten".into(),
-            description: "Optimiert für gedruckte Noten, PDFs, Chorsätze & Smartphone-Fotos.".into(),
+            description: "Standard-homr-Modell, optimiert für gedruckte Noten, PDFs, Chorsätze & Smartphone-Fotos.".into(),
             available: true,
             recommended_for: "Gedruckte Noten, PDFs, Gesang+Klavier & Chorsätze".into(),
+            status_message: Some(format!("Standard-homr bereit ({os_name})")),
         },
         NativeEngineInfo {
             id: "handwriting".into(),
-            name: "Handschrift-Modus (Spezial)".into(),
+            name: "Handschrift-Modus (v4)".into(),
             short_label: "Handschrift".into(),
-            description: "Spezial-Pipeline für handgeschriebene Noten (Bleistift/Kugelschreiber-Verstärkung, Wellen-Begradigung & Doppelpass-Abgleich).".into(),
+            description: "Trainiertes Handschrift-Modell v4 (reale + synthetische Handschriftdaten) mit Tinten-Verstärkung, Wellen-Begradigung & Doppelpass-Abgleich.".into(),
             available: true,
             recommended_for: "Handgeschriebene Notenblätter, Bleistift-Skizzen & Kugelschreiber-Notizen".into(),
+            status_message: Some(if has_hw_v4 {
+                format!("Handschrift v4 lokal bereit ({os_name})")
+            } else {
+                format!("Handschrift v4 bereit zum Download / Basis-Fallback ({os_name})")
+            }),
         },
     ];
 
@@ -165,11 +181,12 @@ pub fn detect_capabilities() -> NativeCapabilities {
             description: "Klassische Hochpräzisions-OMR für komplexe mehrstimmige Druck-Partituren & Chornoten.".into(),
             available: true,
             recommended_for: "Mehrstimmige Druck-Partituren & Chornoten".into(),
+            status_message: Some(format!("Audiveris bereit ({os_name})")),
         });
     }
 
     NativeCapabilities {
-        platform: std::env::consts::OS.to_string(),
+        platform: os_name.to_string(),
         recommended_engine: "hybrid".into(),
         engines,
     }
@@ -212,11 +229,24 @@ pub fn recognize_image_native(
         .or_else(|_| app.path().app_cache_dir())
         .map_err(|e| format!("App-Speicherordner nicht verfügbar: {e}"))?;
 
-    let model_paths = models::ensure_models_downloaded(&data_dir, |pct, msg| {
-        emit_progress(app, pct, &msg);
-    })?;
-
     let is_handwriting = engine == "handwriting";
+    let (model_paths, using_v4) =
+        models::ensure_models_downloaded_for_mode(&data_dir, is_handwriting, |pct, msg| {
+            emit_progress(app, pct, &msg);
+        })?;
+
+    if is_handwriting {
+        emit_progress(
+            app,
+            29,
+            if using_v4 {
+                "Handschrift-Modell v4 aktiv…"
+            } else {
+                "Standard-Basismodell + Handschrift-Pipeline aktiv…"
+            },
+        );
+    }
+
     let (musicxml, shadow_normalized, measure_boxes) =
         run_native_onnx_pipeline_with_boxes(&raw_bytes, &model_paths, is_handwriting, |payload| {
             emit_cv_progress(app, payload);
@@ -244,6 +274,15 @@ pub fn recognize_image_native(
         },
         shadow_normalized,
         measure_boxes,
+        model_variant: Some(if is_handwriting {
+            if using_v4 {
+                "hw-v4".into()
+            } else {
+                "hw-fallback-std".into()
+            }
+        } else {
+            "homr-std".into()
+        }),
     })
 }
 
@@ -1055,6 +1094,7 @@ fn run_audiveris_cli(
         engine_used: "audiveris".into(),
         shadow_normalized: tele.shadow_normalized,
         measure_boxes: Vec::new(),
+        model_variant: Some("audiveris".into()),
     })
 }
 

@@ -1,11 +1,16 @@
 pub mod omr;
 
 use omr::{NativeCapabilities, NativeRecognizeResult};
-use tauri::AppHandle;
+use tauri::{AppHandle, Manager};
 
 #[tauri::command]
-fn get_native_capabilities() -> NativeCapabilities {
-    omr::detect_capabilities()
+fn get_native_capabilities(app: AppHandle) -> NativeCapabilities {
+    let data_dir = app
+        .path()
+        .app_data_dir()
+        .or_else(|_| app.path().app_cache_dir())
+        .ok();
+    omr::detect_capabilities_with_dir(data_dir.as_deref())
 }
 
 #[tauri::command]

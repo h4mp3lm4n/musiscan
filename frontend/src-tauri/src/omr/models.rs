@@ -3,10 +3,17 @@ use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 
 const BASE_URL: &str = "https://github.com/liebharc/homr/releases/download/onnx_checkpoints/";
+pub const HW_V4_BASE_URL: &str = "https://github.com/h4mp3lm4n/musiscan/releases/download/hw-v4/";
+pub const HW_V4_SUBDIR: &str = "handwriting_v4";
 
 pub const SEGNET_STEM: &str = "segnet_308-3296ccd40960f90ca6ab9c035cca945675d30a0f";
 pub const ENCODER_STEM: &str = "encoder_pytorch_model_509-2293bba14bfea47d9d28411339362af15fce4c31";
 pub const DECODER_STEM: &str = "decoder_pytorch_model_509-2293bba14bfea47d9d28411339362af15fce4c31";
+
+pub const HW_V4_ENCODER_STEM: &str = "encoder_handwriting_v4";
+pub const HW_V4_DECODER_STEM: &str = "decoder_handwriting_v4";
+const HW_V4_ENCODER_ALT: &str = "encoder_handwriting.onnx";
+const HW_V4_DECODER_ALT: &str = "decoder_handwriting.onnx";
 
 #[derive(Debug, Clone)]
 pub struct HomrModelPaths {
@@ -34,7 +41,131 @@ pub fn expected_model_paths(cache_dir: &Path) -> HomrModelPaths {
     }
 }
 
-/// Ensures all 3 homr ONNX models are downloaded and cached locally.
+fn resolve_hw_file(hw_dir: &Path, primary_stem: &str, alt_filename: &str) -> PathBuf {
+    let primary = hw_dir.join(format!("{primary_stem}.onnx"));
+    if is_valid_onnx(&primary) {
+        return primary;
+    }
+    let alt = hw_dir.join(alt_filename);
+    if is_valid_onnx(&alt) {
+        return alt;
+    }
+    primary
+}
+
+/// Model paths for the dedicated `v4` real-handwriting model (FP32 ONNX).
+/// Reuses standard `segnet` for staffline segmentation and stores `v4` encoder/decoder
+/// separately under `homr_models/handwriting_v4/` (never overwrites printed `homr`).
+pub fn expected_handwriting_v4_paths(cache_dir: &Path) -> HomrModelPaths {
+    let std_dir = cache_dir.join("homr_models");
+    let hw_dir = std_dir.join(HW_V4_SUBDIR);
+    HomrModelPaths {
+        segnet: std_dir.join(format!("{SEGNET_STEM}.onnx")),
+        encoder: resolve_hw_file(&hw_dir, HW_V4_ENCODER_STEM, HW_V4_ENCODER_ALT),
+        decoder: resolve_hw_file(&hw_dir, HW_V4_DECODER_STEM, HW_V4_DECODER_ALT),
+    }
+}
+
+pub fn has_handwriting_v4_weights(cache_dir: &Path) -> bool {
+    let hw = expected_handwriting_v4_paths(cache_dir);
+    is_valid_onnx(&hw.encoder) && is_valid_onnx(&hw.decoder)
+}
+
+fn download_and_extract_onnx<F>(
+    base_url: &str,
+    stem: &str,
+    target_onnx: &Path,
+    label: &str,
+    idx: usize,
+    total_specs: usize,
+    done_count: usize,
+    total_missing: usize,
+    on_progress: &mut F,
+) -> Result<(), String>
+where
+    F: FnMut(u8, String),
+{
+    let parent = target_onnx
+        .parent()
+        .ok_or_else(|| "Ungültiger Modell-Pfad.".to_string())?;
+    fs::create_dir_all(parent)
+        .map_err(|e| format!("Modell-Ordner konnte nicht erstellt werden: {e}"))?;
+
+    let zip_url = format!("{base_url}{stem}.zip");
+    let zip_tmp = parent.join(format!("{stem}.zip.part"));
+
+    on_progress(
+        5 + ((done_count * 25) / total_missing.max(1)) as u8,
+        format!("Erkennungspaket wird geladen ({idx}/{total_specs}: {label})…"),
+    );
+
+    let resp = ureq::get(&zip_url).call().map_err(|e| {
+        format!(
+            "Download fehlgeschlagen ({label}). Für den ersten Scan wird einmalig eine Internetverbindung benötigt: {e}"
+        )
+    })?;
+
+    let content_len: u64 = resp
+        .header("Content-Length")
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(50_000_000);
+
+    let mut reader = resp.into_reader();
+    let mut out_file = File::create(&zip_tmp)
+        .map_err(|e| format!("Temporäre Datei konnte nicht geschrieben werden: {e}"))?;
+
+    let mut buf = vec![0u8; 64 * 1024];
+    let mut downloaded: u64 = 0;
+    let mut last_reported_pct: u64 = 0;
+
+    loop {
+        let n = match reader.read(&mut buf) {
+            Ok(n) => n,
+            Err(e) => {
+                let _ = fs::remove_file(&zip_tmp);
+                return Err(format!("Download unterbrochen ({label}): {e}"));
+            }
+        };
+        if n == 0 {
+            break;
+        }
+        if let Err(e) = out_file.write_all(&buf[..n]) {
+            let _ = fs::remove_file(&zip_tmp);
+            return Err(format!("Schreibfehler beim Speichern ({label}): {e}"));
+        }
+        downloaded += n as u64;
+
+        let file_pct = ((downloaded * 100) / content_len.max(1)).min(100);
+        if file_pct >= last_reported_pct + 5 {
+            last_reported_pct = file_pct;
+            let overall = 5 + ((done_count * 100 + file_pct as usize) * 25)
+                / (total_missing.max(1) * 100);
+            on_progress(
+                overall.min(30) as u8,
+                format!(
+                    "Erkennungspaket wird einmalig geladen ({idx}/{total_specs}: {label} – {file_pct} %)…"
+                ),
+            );
+        }
+    }
+    drop(out_file);
+
+    on_progress(
+        (5 + ((done_count + 1) * 25) / total_missing.max(1)).min(30) as u8,
+        format!("Erkennungspaket wird entpackt ({idx}/{total_specs}: {label})…"),
+    );
+
+    let extract_res = extract_onnx_from_zip(&zip_tmp, target_onnx);
+    let _ = fs::remove_file(&zip_tmp);
+    extract_res?;
+
+    if !is_valid_onnx(target_onnx) {
+        return Err(format!("Entpacktes Modell ({label}) ist unvollständig."));
+    }
+    Ok(())
+}
+
+/// Ensures all 3 standard `homr` ONNX models (for printed scores) are downloaded and cached locally.
 /// After the first download, everything runs 100% offline.
 pub fn ensure_models_downloaded<F>(
     cache_dir: &Path,
@@ -47,10 +178,6 @@ where
     if paths.all_exist() {
         return Ok(paths);
     }
-
-    let dir = cache_dir.join("homr_models");
-    fs::create_dir_all(&dir)
-        .map_err(|e| format!("Modell-Ordner konnte nicht erstellt werden: {e}"))?;
 
     let specs = [
         (SEGNET_STEM, &paths.segnet, "Notenlinien-Erkennung", 1usize),
@@ -65,77 +192,100 @@ where
         if is_valid_onnx(target_onnx) {
             continue;
         }
-        let zip_url = format!("{BASE_URL}{stem}.zip");
-        let zip_tmp = dir.join(format!("{stem}.zip.part"));
-
-        on_progress(
-            5 + ((done_count * 25) / total_missing.max(1)) as u8,
-            format!("Erkennungspaket wird geladen ({idx}/3: {label})…"),
-        );
-
-        let resp = ureq::get(&zip_url)
-            .call()
-            .map_err(|e| {
-                format!(
-                    "Download fehlgeschlagen ({label}). Für den ersten Scan wird einmalig eine Internetverbindung benötigt: {e}"
-                )
-            })?;
-
-        let content_len: u64 = resp
-            .header("Content-Length")
-            .and_then(|s| s.parse().ok())
-            .unwrap_or(50_000_000);
-
-        let mut reader = resp.into_reader();
-        let mut out_file = File::create(&zip_tmp)
-            .map_err(|e| format!("Temporäre Datei konnte nicht geschrieben werden: {e}"))?;
-
-        let mut buf = vec![0u8; 64 * 1024];
-        let mut downloaded: u64 = 0;
-        let mut last_reported_pct: u64 = 0;
-
-        loop {
-            let n = reader
-                .read(&mut buf)
-                .map_err(|e| format!("Download unterbrochen ({label}): {e}"))?;
-            if n == 0 {
-                break;
-            }
-            out_file
-                .write_all(&buf[..n])
-                .map_err(|e| format!("Schreibfehler beim Speichern ({label}): {e}"))?;
-            downloaded += n as u64;
-
-            let file_pct = ((downloaded * 100) / content_len.max(1)).min(100);
-            if file_pct >= last_reported_pct + 5 {
-                last_reported_pct = file_pct;
-                let overall = 5 + ((done_count * 100 + file_pct as usize) * 25)
-                    / (total_missing.max(1) * 100);
-                on_progress(
-                    overall.min(30) as u8,
-                    format!(
-                        "Erkennungspaket wird einmalig geladen ({idx}/3: {label} – {file_pct} %)…"
-                    ),
-                );
-            }
-        }
-        drop(out_file);
-
-        on_progress(
-            (5 + ((done_count + 1) * 25) / total_missing.max(1)).min(30) as u8,
-            format!("Erkennungspaket wird entpackt ({idx}/3: {label})…"),
-        );
-
-        extract_onnx_from_zip(&zip_tmp, target_onnx)?;
-        let _ = fs::remove_file(&zip_tmp);
-
-        if !is_valid_onnx(target_onnx) {
-            return Err(format!("Entpacktes Modell ({label}) ist unvollständig."));
-        }
+        download_and_extract_onnx(
+            BASE_URL,
+            stem,
+            target_onnx,
+            label,
+            idx,
+            3,
+            done_count,
+            total_missing,
+            &mut on_progress,
+        )?;
         done_count += 1;
     }
 
     Ok(paths)
+}
+
+/// Mode-aware model loader:
+/// - `handwriting == false`: standard official `homr` models (for printed scores).
+/// - `handwriting == true`: standard `segnet` + dedicated `v4` handwriting encoder/decoder
+///   under `homr_models/handwriting_v4/`. If `v4` is not yet cached and download fails
+///   (e.g. offline or Release `hw-v4` not yet published), falls back gracefully to standard
+///   `homr` weights + handwriting pipeline and returns `using_v4 = false`.
+pub fn ensure_models_downloaded_for_mode<F>(
+    cache_dir: &Path,
+    handwriting: bool,
+    mut on_progress: F,
+) -> Result<(HomrModelPaths, bool), String>
+where
+    F: FnMut(u8, String),
+{
+    if !handwriting {
+        let paths = ensure_models_downloaded(cache_dir, on_progress)?;
+        return Ok((paths, false));
+    }
+
+    let hw_paths = expected_handwriting_v4_paths(cache_dir);
+    if !is_valid_onnx(&hw_paths.segnet) {
+        download_and_extract_onnx(
+            BASE_URL,
+            SEGNET_STEM,
+            &hw_paths.segnet,
+            "Notenlinien-Erkennung",
+            1,
+            3,
+            0,
+            3,
+            &mut on_progress,
+        )?;
+    }
+
+    if hw_paths.all_exist() {
+        return Ok((hw_paths, true));
+    }
+
+    let hw_specs = [
+        (HW_V4_ENCODER_STEM, &hw_paths.encoder, "Handschrift v4 Encoder", 2usize),
+        (HW_V4_DECODER_STEM, &hw_paths.decoder, "Handschrift v4 Decoder", 3usize),
+    ];
+    let missing = hw_specs.iter().filter(|(_, p, _, _)| !is_valid_onnx(p)).count();
+    let mut done = 0usize;
+    let mut v4_ok = true;
+
+    for (stem, target_onnx, label, idx) in hw_specs {
+        if is_valid_onnx(target_onnx) {
+            continue;
+        }
+        if let Err(err) = download_and_extract_onnx(
+            HW_V4_BASE_URL,
+            stem,
+            target_onnx,
+            label,
+            idx,
+            3,
+            done,
+            missing,
+            &mut on_progress,
+        ) {
+            on_progress(
+                28,
+                format!("Handschrift-Modell v4 noch nicht erreichbar – nutze Basismodell + Handschrift-Pipeline ({err})"),
+            );
+            v4_ok = false;
+            break;
+        }
+        done += 1;
+    }
+
+    if v4_ok && hw_paths.all_exist() {
+        return Ok((hw_paths, true));
+    }
+
+    let std_paths = ensure_models_downloaded(cache_dir, on_progress)?;
+    Ok((std_paths, false))
 }
 
 fn extract_onnx_from_zip(zip_path: &Path, target_onnx: &Path) -> Result<(), String> {
@@ -163,4 +313,50 @@ fn extract_onnx_from_zip(zip_path: &Path, target_onnx: &Path) -> Result<(), Stri
     }
 
     Err("ZIP-Archiv enthielt keine .onnx-Datei.".to_string())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn write_dummy_onnx(path: &Path) {
+        if let Some(parent) = path.parent() {
+            fs::create_dir_all(parent).unwrap();
+        }
+        let mut f = File::create(path).unwrap();
+        f.write_all(&vec![0u8; 1_000_005]).unwrap();
+    }
+
+    #[test]
+    fn handwriting_v4_paths_reuse_segnet_and_stay_separate_from_standard_homr() {
+        let tmp = tempfile::tempdir().unwrap();
+        let std_p = expected_model_paths(tmp.path());
+        let hw_p = expected_handwriting_v4_paths(tmp.path());
+
+        assert_eq!(std_p.segnet, hw_p.segnet);
+        assert_ne!(std_p.encoder, hw_p.encoder);
+        assert_ne!(std_p.decoder, hw_p.decoder);
+        assert!(hw_p.encoder.to_string_lossy().contains(HW_V4_SUBDIR));
+        assert!(hw_p.decoder.to_string_lossy().contains(HW_V4_SUBDIR));
+    }
+
+    #[test]
+    fn handwriting_v4_accepts_sideloaded_alt_filenames_only_when_both_valid() {
+        let tmp = tempfile::tempdir().unwrap();
+        let hw_dir = tmp.path().join("homr_models").join(HW_V4_SUBDIR);
+
+        assert!(!has_handwriting_v4_weights(tmp.path()));
+
+        let enc_alt = hw_dir.join(HW_V4_ENCODER_ALT);
+        write_dummy_onnx(&enc_alt);
+        assert!(!has_handwriting_v4_weights(tmp.path()));
+
+        let dec_alt = hw_dir.join(HW_V4_DECODER_ALT);
+        write_dummy_onnx(&dec_alt);
+        assert!(has_handwriting_v4_weights(tmp.path()));
+
+        let resolved = expected_handwriting_v4_paths(tmp.path());
+        assert_eq!(resolved.encoder, enc_alt);
+        assert_eq!(resolved.decoder, dec_alt);
+    }
 }
