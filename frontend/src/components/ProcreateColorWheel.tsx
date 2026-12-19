@@ -1,4 +1,5 @@
 import React, { useEffect, useRef, useState } from 'react';
+import { createPortal } from 'react-dom';
 
 interface ProcreateColorWheelProps {
   value: string;
@@ -304,15 +305,17 @@ interface ColorDotPickerButtonProps {
 }
 
 /**
- * Compact circular color dot + optional inline preset dots.
- * Clicking the dot opens the interactive ProcreateColorWheel in a non-clipped floating overlay.
+ * Compact circular color dot trigger.
+ * Only renders the current active color dot inline; clicking opens ProcreateColorWheel
+ * inside a `document.body` Portal (with presets underneath) so transformed/clipped floating panels
+ * never hide or trap the wheel overlay.
  */
 export const ColorDotPickerButton: React.FC<ColorDotPickerButtonProps> = ({
   value,
   onChange,
   presets = [],
   label,
-  wheelSize = 158,
+  wheelSize = 162,
   title = 'Farbrad öffnen',
   extraRight,
 }) => {
@@ -323,9 +326,9 @@ export const ColorDotPickerButton: React.FC<ColorDotPickerButtonProps> = ({
   const openOverlay = () => {
     if (btnRef.current) {
       const rect = btnRef.current.getBoundingClientRect();
-      const cardW = wheelSize + 44;
-      const cardH = wheelSize + 100;
-      const left = Math.max(10, Math.min(window.innerWidth - cardW - 10, rect.left - cardW / 3));
+      const cardW = wheelSize + 48;
+      const cardH = wheelSize + 132;
+      const left = Math.max(10, Math.min(window.innerWidth - cardW - 10, rect.left - cardW / 2 + 12));
       const preferAbove = rect.bottom + cardH > window.innerHeight - 16;
       const top = preferAbove
         ? Math.max(12, rect.top - cardH - 8)
@@ -343,59 +346,54 @@ export const ColorDotPickerButton: React.FC<ColorDotPickerButtonProps> = ({
         type="button"
         className={`color-wheel-dot-btn ${open ? 'open' : ''}`}
         style={{ backgroundColor: value }}
-        onClick={openOverlay}
+        onClick={(e) => {
+          e.stopPropagation();
+          openOverlay();
+        }}
         title={title}
         aria-label={title}
       >
         <span className="color-dot-ring" />
       </button>
-      {presets.map((hex) => (
-        <button
-          key={hex}
-          type="button"
-          className={`procreate-swatch-btn ${
-            value.toLowerCase() === hex.toLowerCase() ? 'active' : ''
-          }`}
-          style={{ backgroundColor: hex }}
-          onClick={() => onChange(hex)}
-          aria-label={`Farbe ${hex}`}
-          title={hex}
-        />
-      ))}
-      {extraRight}
-      {open && (
-        <>
-          <div
-            className="color-wheel-popover-backdrop"
-            onClick={() => setOpen(false)}
-          />
-          <div
-            className="color-wheel-popover-card"
-            style={{ left: pos.left, top: pos.top }}
-            onClick={(e) => e.stopPropagation()}
-          >
-            <div className="row between" style={{ width: '100%', marginBottom: '0.25rem' }}>
-              <span className="tiny" style={{ fontWeight: 700 }}>
-                {label || 'Farbrad'}
-              </span>
-              <button
-                type="button"
-                className="btn-icon"
-                onClick={() => setOpen(false)}
-                title="Schließen"
-              >
-                ✕
-              </button>
-            </div>
-            <ProcreateColorWheel
-              value={value}
-              onChange={onChange}
-              size={wheelSize}
-              presets={presets}
+      {open &&
+        typeof document !== 'undefined' &&
+        createPortal(
+          <>
+            <div
+              className="color-wheel-popover-backdrop"
+              onClick={() => setOpen(false)}
             />
-          </div>
-        </>
-      )}
+            <div
+              className="color-wheel-popover-card"
+              style={{ left: pos.left, top: pos.top }}
+              onClick={(e) => e.stopPropagation()}
+            >
+              <div className="row between" style={{ width: '100%', marginBottom: '0.28rem', gap: '0.5rem' }}>
+                <span className="tiny" style={{ fontWeight: 700 }}>
+                  {label ? label.replace(/:$/, '') : 'Farbe wählen'}
+                </span>
+                <div className="row gap-1">
+                  {extraRight}
+                  <button
+                    type="button"
+                    className="btn-icon"
+                    onClick={() => setOpen(false)}
+                    title="Schließen"
+                  >
+                    ✕
+                  </button>
+                </div>
+              </div>
+              <ProcreateColorWheel
+                value={value}
+                onChange={onChange}
+                size={wheelSize}
+                presets={presets}
+              />
+            </div>
+          </>,
+          document.body
+        )}
     </div>
   );
 };

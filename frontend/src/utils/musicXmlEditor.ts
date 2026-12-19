@@ -1014,3 +1014,128 @@ export function recognizeHandwrittenStroke(
   }
   return { durationType: 'quarter', isRest: false, dotted, yCenterFrac: yCenter };
 }
+
+/** Inserts a crescendo or diminuendo hairpin (`<wedge>`) starting in `startMeasure` and stopping at the end of `startMeasure + spanMeasures - 1`. */
+export function insertMultiMeasureHairpin(
+  xml: string,
+  startMeasure: number,
+  spanMeasures: number,
+  kind: 'crescendo' | 'diminuendo'
+): string {
+  const doc = parseXmlDoc(xml);
+  if (!doc) return xml;
+  const part = doc.getElementsByTagName('part')[0];
+  if (!part) return xml;
+  const total = part.getElementsByTagName('measure').length;
+  const sM = Math.max(1, Math.min(total, startMeasure));
+  const eM = Math.max(sM, Math.min(total, sM + Math.max(1, spanMeasures) - 1));
+
+  const startEl = findMeasureEl(doc, sM);
+  const endEl = findMeasureEl(doc, eM);
+  if (!startEl || !endEl) return xml;
+
+  const mkWedgeDir = (wType: 'crescendo' | 'diminuendo' | 'stop') => {
+    const dir = doc.createElement('direction');
+    dir.setAttribute('placement', 'below');
+    const dt = doc.createElement('direction-type');
+    const w = doc.createElement('wedge');
+    w.setAttribute('type', wType);
+    dt.appendChild(w);
+    dir.appendChild(dt);
+    return dir;
+  };
+
+  const firstNote = Array.from(startEl.children).find((c) => c.tagName === 'note');
+  const startDir = mkWedgeDir(kind);
+  if (firstNote) startEl.insertBefore(startDir, firstNote);
+  else startEl.appendChild(startDir);
+
+  const stopDir = mkWedgeDir('stop');
+  const endBarline = Array.from(endEl.children).find((c) => c.tagName === 'barline');
+  if (endBarline) endEl.insertBefore(stopDir, endBarline);
+  else endEl.appendChild(stopDir);
+
+  return serializeXmlDoc(doc);
+}
+
+export interface BlankScoreSpec {
+  title: string;
+  composer?: string;
+  instrumentName: string;
+  midiProgram: number;
+  isGrandStaff: boolean;
+  clefSign: 'G' | 'F' | 'C';
+  clefLine: number;
+  beats: number;
+  beatType: number;
+  keyFifths: number;
+  measuresCount: number;
+}
+
+/** Generates a clean MusicXML 4.0 blank score ready for immediate notation editing. */
+export function createBlankMusicXml(spec: BlankScoreSpec): string {
+  const esc = (s: string) =>
+    s.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
+  const divisions = 12;
+  const barTicks = Math.max(
+    1,
+    Math.round((spec.beats * divisions * 4) / Math.max(1, spec.beatType))
+  );
+  const count = Math.max(1, Math.min(64, Math.round(spec.measuresCount)));
+
+  const lines: string[] = [
+    '<?xml version="1.0" encoding="utf-8"?>',
+    '<score-partwise version="4.0">',
+    `  <work><work-title>${esc(spec.title || 'Neues Stück')}</work-title></work>`,
+  ];
+  if (spec.composer?.trim()) {
+    lines.push(
+      `  <identification><creator type="composer">${esc(spec.composer.trim())}</creator></identification>`
+    );
+  }
+  lines.push(
+    '  <part-list>',
+    '    <score-part id="P1">',
+    `      <part-name>${esc(spec.instrumentName || 'Klavier')}</part-name>`,
+    `      <midi-instrument id="P1-I1"><midi-channel>1</midi-channel><midi-program>${spec.midiProgram}</midi-program><volume>90</volume><pan>0</pan></midi-instrument>`,
+    '    </score-part>',
+    '  </part-list>',
+    '  <part id="P1">'
+  );
+
+  for (let m = 1; m <= count; m++) {
+    lines.push(`    <measure number="${m}">`);
+    if (m === 1) {
+      lines.push('      <attributes>');
+      lines.push(`        <divisions>${divisions}</divisions>`);
+      lines.push(`        <key><fifths>${spec.keyFifths}</fifths></key>`);
+      lines.push(`        <time><beats>${spec.beats}</beats><beat-type>${spec.beatType}</beat-type></time>`);
+      if (spec.isGrandStaff) {
+        lines.push('        <staves>2</staves>');
+        lines.push('        <clef number="1"><sign>G</sign><line>2</line></clef>');
+        lines.push('        <clef number="2"><sign>F</sign><line>4</line></clef>');
+      } else {
+        lines.push(
+          `        <clef number="1"><sign>${spec.clefSign}</sign><line>${spec.clefLine}</line></clef>`
+        );
+      }
+      lines.push('      </attributes>');
+    }
+    lines.push(
+      `      <note><rest measure="yes"/><duration>${barTicks}</duration><voice>1</voice><staff>1</staff></note>`
+    );
+    if (spec.isGrandStaff) {
+      lines.push(`      <backup><duration>${barTicks}</duration></backup>`);
+      lines.push(
+        `      <note><rest measure="yes"/><duration>${barTicks}</duration><voice>5</voice><staff>2</staff></note>`
+      );
+    }
+    if (m === count) {
+      lines.push('      <barline location="right"><bar-style>light-heavy</bar-style></barline>');
+    }
+    lines.push('    </measure>');
+  }
+
+  lines.push('  </part>', '</score-partwise>');
+  return lines.join('\n');
+}

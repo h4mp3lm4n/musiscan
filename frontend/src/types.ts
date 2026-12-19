@@ -101,6 +101,8 @@ export interface AnnotationStamp {
   text: string;
   color: string;
   size?: number;
+  scaleX?: number; // horizontal stretch factor (default 1)
+  scaleY?: number; // vertical stretch factor (default 1)
   bold?: boolean;
   italic?: boolean;
   measure?: number; // optional anchored measure for cross-view display

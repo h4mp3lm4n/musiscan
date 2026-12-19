@@ -1,4 +1,5 @@
 import React, { useCallback, useEffect, useRef, useState } from 'react';
+import { createPortal } from 'react-dom';
 import { OpenSheetMusicDisplay, TransposeCalculator } from 'opensheetmusicdisplay';
 import { Soundfont } from 'smplr';
 import * as Tone from 'tone';
@@ -18,6 +19,8 @@ import {
   ChevronLeft,
   ChevronRight,
   ChevronDown,
+  ChevronUp,
+  ArrowLeftRight,
   SlidersHorizontal,
   Eye,
   EyeOff,
@@ -61,6 +64,7 @@ import {
   deleteNoteFromMeasure,
   insertBlankMeasureAfter,
   insertMeasureDirection,
+  insertMultiMeasureHairpin,
   insertNoteInMeasure,
   listMeasureNotes,
   modifyNoteInMeasure,
@@ -188,7 +192,7 @@ const INSTRUMENT_GROUPS: { group: string; items: { id: InstrumentId; label: stri
       { id: 'acoustic_grand_piano', label: 'Konzertflügel' },
       { id: 'electric_piano_1', label: 'E-Piano' },
       { id: 'church_organ', label: 'Kirchenorgel' },
-      { id: 'reed_organ', label: 'Mellow Orgel' },
+      { id: 'reed_organ', label: 'Holzpfeifenorgel' },
       { id: 'drawbar_organ', label: 'Hammond Orgel' },
       { id: 'accordion', label: 'Akkordeon' },
     ],
@@ -352,6 +356,7 @@ interface ScorePreviewProps {
   onDirtyChange?: (dirty: boolean) => void;
   invertSheet?: boolean;
   onToggleInvertSheet?: () => void;
+  initialOpenEditor?: boolean;
 }
 
 function formatTime(sec: number): string {
@@ -632,6 +637,7 @@ export const ScorePreview: React.FC<ScorePreviewProps> = ({
   onDirtyChange,
   invertSheet = false,
   onToggleInvertSheet,
+  initialOpenEditor = false,
 }) => {
   const stageRef = useRef<HTMLDivElement | null>(null);
   const containerRef = useRef<HTMLDivElement | null>(null);
@@ -735,7 +741,32 @@ export const ScorePreview: React.FC<ScorePreviewProps> = ({
   >(new Map());
 
   // Score Editor v1.5 states (Classic MuseScore + Handwriting + Movable Category Palettes)
-  const [editorActive, setEditorActive] = useState(false);
+  const [editorActive, setEditorActive] = useState(initialOpenEditor);
+  useEffect(() => {
+    if (initialOpenEditor) {
+      setDisplayMode('score');
+      setEditorActive(true);
+    }
+  }, [initialOpenEditor, projectId]);
+  const [hairpinSpan, setHairpinSpan] = useState<number>(2);
+  const [showPlaybackTracks, setShowPlaybackTracks] = useState(false);
+  const [openPracticeLoop, setOpenPracticeLoop] = useState(true);
+  const [openPracticeInput, setOpenPracticeInput] = useState(false);
+  const [layerMenuOpen, setLayerMenuOpen] = useState(false);
+  const [layerMenuPos, setLayerMenuPos] = useState<{ left: number; top: number }>({ left: 16, top: 120 });
+  const layerMenuBtnRef = useRef<HTMLButtonElement | null>(null);
+  const resizeDragRef = useRef<{
+    kind: 'stamp' | 'stroke';
+    id: string;
+    startPt: [number, number];
+    origCx: number;
+    origCy: number;
+    origHalfW: number;
+    origHalfH: number;
+    origPts: Array<[number, number]>;
+    origScaleX: number;
+    origScaleY: number;
+  } | null>(null);
   const [editorMode, setEditorMode] = useState<'classic' | 'handwriting'>('classic');
   const [editorSubMode, setEditorSubMode] = useState<'input' | 'select'>('input');
   const [editorToolbarCollapsed, setEditorToolbarCollapsed] = useState(false);
@@ -963,20 +994,12 @@ export const ScorePreview: React.FC<ScorePreviewProps> = ({
     setMeasureBoxes(projectId ? forscoreStore.getMeasureBoxes(projectId) : []);
   }, [projectId, cacheKey]);
 
-  // Automatically compute exact visual barline measureBoxes when none are stored (e.g. demo or legacy scans)
+  // Automatically compute & repair visual barline measureBoxes when missing OR stale (e.g. Chopin Row 1 mismatch)
   useEffect(() => {
-    if (
-      measureBoxes.length > 0 ||
-      totalMeasures <= 0 ||
-      originalPages.length === 0 ||
-      !rawXmlRef.current
-    ) {
+    if (totalMeasures <= 0 || originalPages.length === 0 || !rawXmlRef.current) {
       return;
     }
-    let cancelled = false;
     const xmlStr = rawXmlRef.current;
-    // Extract measure numbers where `<print new-system="yes"` starts a new row on the sheet
-    // PLUS rhythmic beat/duration weight per measure (so 1-beat pickups like Chopin Op. 28 m.1 get exact proportional width!)
     const sysBreaks: number[] = [];
     const mWeights: number[] = [];
     const measureRegex = /<measure\b[^>]*number="(\d+)"[^>]*>([\s\S]*?)(?=<\/measure>)/gi;
@@ -987,7 +1010,6 @@ export const ScorePreview: React.FC<ScorePreviewProps> = ({
       if (mNum === 1 || /<print\b[^>]*new-system="yes"/i.test(body)) {
         sysBreaks.push(mNum);
       }
-      // Estimate measure width weight by summing non-chord note durations (or falling back to <note> count)
       const durMatches = Array.from(body.matchAll(/<note\b[^>]*>([\s\S]*?)<\/note>/gi)).filter(
         (nm) => !/<chord\b/i.test(nm[1])
       );
@@ -995,9 +1017,25 @@ export const ScorePreview: React.FC<ScorePreviewProps> = ({
         const dm = nm[1].match(/<duration>\s*(\d+)\s*<\/duration>/i);
         return acc + (dm ? parseInt(dm[1], 10) : 6);
       }, 0);
-      // Use max duration divided by staves (~sqrt scale feels visually right for music engraving!)
       mWeights.push(Math.max(0.35, Math.min(2.2, Math.sqrt(Math.max(4, durSum) / 24))));
     }
+
+    // Check if already cached measureBoxes match expected measure count & Row 1 break count
+    if (measureBoxes.length === totalMeasures) {
+      const expectedRow0 =
+        sysBreaks.length >= 2 && sysBreaks[0] === 1 ? sysBreaks[1] - 1 : 0;
+      if (expectedRow0 > 0 && measureBoxes.length > expectedRow0) {
+        const sameRowAsM1 = measureBoxes.filter(
+          (b) => b.pageIdx === 0 && Math.abs(b.y0 - measureBoxes[0].y0) < 0.045
+        ).length;
+        if (sameRowAsM1 === expectedRow0) {
+          return;
+        }
+      } else {
+        return;
+      }
+    }
+    let cancelled = false;
 
     const run = async () => {
       try {
@@ -1861,6 +1899,46 @@ export const ScorePreview: React.FC<ScorePreviewProps> = ({
     await ensureInstrumentLoaded(instrument);
   };
 
+  // Warm wooden flute-pipe organ synthesis (Gedackt 8' + soft Rohrflöte 4' + gentle lowpass)
+  const playWoodPipeOrganNote = (midi: number, durationSec: number, gainPeak: number) => {
+    const ctx = audioCtxRef.current;
+    if (!ctx) return;
+    const t0 = ctx.currentTime;
+    const freq = 440 * Math.pow(2, (midi - 69) / 12);
+    const osc8 = ctx.createOscillator();
+    const osc4 = ctx.createOscillator();
+    const subGain = ctx.createGain();
+    const masterGain = ctx.createGain();
+    const lp = ctx.createBiquadFilter();
+
+    osc8.type = 'triangle';
+    osc8.frequency.setValueAtTime(freq, t0);
+    osc4.type = 'sine';
+    osc4.frequency.setValueAtTime(freq * 2, t0);
+    subGain.gain.setValueAtTime(0.28, t0);
+
+    lp.type = 'lowpass';
+    lp.frequency.setValueAtTime(Math.min(1800, Math.max(680, freq * 3.1)), t0);
+    lp.Q.setValueAtTime(0.7, t0);
+
+    const vol = Math.max(0.015, Math.min(0.26, gainPeak * 0.24));
+    masterGain.gain.setValueAtTime(0.0001, t0);
+    masterGain.gain.linearRampToValueAtTime(vol, t0 + 0.032);
+    masterGain.gain.setValueAtTime(vol * 0.9, t0 + Math.max(0.05, durationSec - 0.04));
+    masterGain.gain.exponentialRampToValueAtTime(0.0001, t0 + durationSec + 0.08);
+
+    osc8.connect(lp);
+    osc4.connect(subGain);
+    subGain.connect(lp);
+    lp.connect(masterGain);
+    masterGain.connect(ctx.destination);
+
+    osc8.start(t0);
+    osc4.start(t0);
+    osc8.stop(t0 + durationSec + 0.12);
+    osc4.stop(t0 + durationSec + 0.12);
+  };
+
   const triggerStepNotes = (notes: StepNote[]) => {
     const audible = audibleStaffKeysRef.current;
     const activeNotes =
@@ -1892,15 +1970,20 @@ export const ScorePreview: React.FC<ScorePreviewProps> = ({
         const cfg = staffAudioRef.current.get(n.staffKey);
         const trackVol = cfg?.volume ?? 1;
         if (trackVol <= 0.005) continue;
-        const sf =
-          (multiVoice && cfg?.instrument
-            ? soundfontsMapRef.current.get(cfg.instrument)
-            : undefined) ?? soundfontRef.current;
+        const instKey = multiVoice && cfg?.instrument ? cfg.instrument : instrument;
         const baseVel = emphKey === null ? n.velocity : n.staffKey === emphKey ? 115 : 34;
         const vel = Math.max(1, Math.min(127, Math.round(baseVel * trackVol)));
         const durSec = Math.max(0.08, n.durationBeats * secPerBeat);
         maxDurMs = Math.max(maxDurMs, Math.min(1600, Math.round(durSec * 1000)));
         rollKeys.push({ midi: n.midi, color: cfg?.color ?? '#38bdf8' });
+        if (instKey === 'reed_organ') {
+          playWoodPipeOrganNote(n.midi, durSec, (baseVel / 127) * trackVol);
+          continue;
+        }
+        const sf =
+          (multiVoice && cfg?.instrument
+            ? soundfontsMapRef.current.get(cfg.instrument)
+            : undefined) ?? soundfontRef.current;
         if (sf) {
           sf.start({
             note: n.midi,
@@ -2968,6 +3051,40 @@ export const ScorePreview: React.FC<ScorePreviewProps> = ({
       eraseNearbyStrokes(pt, scope);
       return;
     }
+    if (drawTool === 'select' && resizeDragRef.current) {
+      e.preventDefault();
+      const rd = resizeDragRef.current;
+      const sx = Math.max(0.25, Math.abs(pt[0] - rd.origCx) / Math.max(18, rd.origHalfW));
+      const sy = Math.max(0.25, Math.abs(pt[1] - rd.origCy) / Math.max(18, rd.origHalfH));
+      if (rd.kind === 'stamp') {
+        setStamps((prev) =>
+          prev.map((s) =>
+            s.id === rd.id
+              ? {
+                  ...s,
+                  scaleX: Math.max(0.4, Math.min(4.5, +(rd.origScaleX * sx).toFixed(2))),
+                  scaleY: Math.max(0.4, Math.min(4.5, +(rd.origScaleY * sy).toFixed(2))),
+                }
+              : s
+          )
+        );
+      } else {
+        setAnnotations((prev) =>
+          prev.map((st) =>
+            st.id === rd.id
+              ? {
+                  ...st,
+                  points: rd.origPts.map(([px, py]) => [
+                    Math.max(0, Math.min(1000, rd.origCx + (px - rd.origCx) * sx)),
+                    Math.max(0, Math.min(1000, rd.origCy + (py - rd.origCy) * sy)),
+                  ]),
+                }
+              : st
+          )
+        );
+      }
+      return;
+    }
     if (drawTool === 'select' && selectedAnn && dragAnnOriginRef.current) {
       const dx = pt[0] - dragAnnOriginRef.current[0];
       const dy = pt[1] - dragAnnOriginRef.current[1];
@@ -3008,6 +3125,7 @@ export const ScorePreview: React.FC<ScorePreviewProps> = ({
     if (drawingPointerIdRef.current !== e.pointerId) return;
     drawingPointerIdRef.current = null;
     dragAnnOriginRef.current = null;
+    resizeDragRef.current = null;
     try {
       e.currentTarget.releasePointerCapture(e.pointerId);
     } catch {
@@ -3482,6 +3600,207 @@ export const ScorePreview: React.FC<ScorePreviewProps> = ({
       ? annotations.find((s) => s.id === selectedAnn.id) ?? null
       : null;
 
+  const handleTransferAnnotationsBetweenViews = (fromScope: 'scan' | 'score') => {
+    const toScope: 'scan' | 'score' = fromScope === 'scan' ? 'score' : 'scan';
+    const pageCount = Math.max(1, originalPages.length);
+    const mapYToTarget = (y: number, srcPage?: number): number => {
+      if (fromScope === 'scan' && toScope === 'score') {
+        const pIdx = srcPage ?? scanPageIdx;
+        return Math.max(0, Math.min(1000, ((pIdx * 1000 + y) / pageCount)));
+      }
+      if (fromScope === 'score' && toScope === 'scan') {
+        const scaled = y * pageCount;
+        const localY = scaled - scanPageIdx * 1000;
+        return Math.max(10, Math.min(990, localY));
+      }
+      return y;
+    };
+
+    const srcStrokes = annotations.filter(
+      (st) => (st.layer ?? 1) === activeLayer && isStrokeInCurrentView(st, fromScope)
+    );
+    const srcStamps = stamps.filter(
+      (sm) => sm.layer === activeLayer && isStampInCurrentView(sm, fromScope)
+    );
+    if (srcStrokes.length === 0 && srcStamps.length === 0) return;
+
+    const stamp = Date.now().toString(36);
+    const clonedStrokes: AnnotationStroke[] = srcStrokes.map((st, idx) => ({
+      ...st,
+      id: `st-tr-${stamp}-${idx}`,
+      viewScope: toScope,
+      ...(toScope === 'scan' ? { pageIdx: scanPageIdx } : { pageIdx: undefined }),
+      points: st.points.map(([x, y]) => [x, mapYToTarget(y, st.pageIdx)]),
+    }));
+    const clonedStamps: AnnotationStamp[] = srcStamps.map((sm, idx) => ({
+      ...sm,
+      id: `sm-tr-${stamp}-${idx}`,
+      viewScope: toScope,
+      ...(toScope === 'scan' ? { pageIdx: scanPageIdx } : { pageIdx: undefined }),
+      y: mapYToTarget(sm.y, sm.pageIdx),
+    }));
+
+    const nextStrokes = [...annotations, ...clonedStrokes];
+    const nextStamps = [...stamps, ...clonedStamps];
+    setAnnotations(nextStrokes);
+    setStamps(nextStamps);
+    if (projectId) {
+      forscoreStore.saveAnnotations(projectId, nextStrokes);
+      forscoreStore.saveStamps(projectId, nextStamps);
+    }
+    setLayerMenuOpen(false);
+    setDisplayMode(toScope);
+  };
+
+  const renderResizeFrame = (scope: 'scan' | 'score') => {
+    if (drawTool !== 'select' || !selectedAnn) return null;
+    if (selectedAnn.kind === 'stamp') {
+      const sm = stamps.find(
+        (s) => s.id === selectedAnn.id && isLayerVisible(s.layer) && isStampInCurrentView(s, scope)
+      );
+      if (!sm) return null;
+      const sx = sm.scaleX ?? 1;
+      const sy = sm.scaleY ?? 1;
+      const baseSz = sm.size ?? 26;
+      const halfW = Math.max(24, (sm.text.length * baseSz * 0.36 + 12) * sx);
+      const halfH = Math.max(18, (baseSz * 0.68 + 8) * sy);
+      const x0 = sm.x - halfW;
+      const y0 = sm.y - halfH;
+      const x1 = sm.x + halfW;
+      const y1 = sm.y + halfH;
+      const corners: Array<[number, number]> = [
+        [x0, y0],
+        [x1, y0],
+        [x1, y1],
+        [x0, y1],
+      ];
+      return (
+        <g>
+          <rect
+            x={x0}
+            y={y0}
+            width={Math.max(12, x1 - x0)}
+            height={Math.max(12, y1 - y0)}
+            fill="none"
+            stroke="var(--sky)"
+            strokeWidth={1.6}
+            strokeDasharray="6 4"
+            pointerEvents="none"
+          />
+          {corners.map(([cx, cy], ci) => (
+            <rect
+              key={ci}
+              className="ann-resize-handle"
+              x={cx - 8}
+              y={cy - 8}
+              width={16}
+              height={16}
+              rx={3}
+              fill="var(--surface)"
+              stroke="var(--sky)"
+              strokeWidth={2}
+              onPointerDown={(e) => {
+                e.stopPropagation();
+                e.preventDefault();
+                drawingPointerIdRef.current = e.pointerId;
+                e.currentTarget.ownerSVGElement?.setPointerCapture(e.pointerId);
+                resizeDragRef.current = {
+                  kind: 'stamp',
+                  id: sm.id,
+                  startPt: [cx, cy],
+                  origCx: sm.x,
+                  origCy: sm.y,
+                  origHalfW: Math.max(18, (sm.text.length * baseSz * 0.36 + 12)),
+                  origHalfH: Math.max(16, (baseSz * 0.68 + 8)),
+                  origPts: [],
+                  origScaleX: sx,
+                  origScaleY: sy,
+                };
+              }}
+            />
+          ))}
+        </g>
+      );
+    }
+
+    const st = annotations.find(
+      (a) => a.id === selectedAnn.id && isLayerVisible(a.layer) && isStrokeInCurrentView(a, scope)
+    );
+    if (!st || st.points.length === 0) return null;
+    let minX = Infinity;
+    let minY = Infinity;
+    let maxX = -Infinity;
+    let maxY = -Infinity;
+    for (const [px, py] of st.points) {
+      if (px < minX) minX = px;
+      if (py < minY) minY = py;
+      if (px > maxX) maxX = px;
+      if (py > maxY) maxY = py;
+    }
+    const pad = 12;
+    const x0 = minX - pad;
+    const y0 = minY - pad;
+    const x1 = maxX + pad;
+    const y1 = maxY + pad;
+    const cx0 = (minX + maxX) / 2;
+    const cy0 = (minY + maxY) / 2;
+    const halfW = Math.max(18, (maxX - minX) / 2);
+    const halfH = Math.max(18, (maxY - minY) / 2);
+    const corners: Array<[number, number]> = [
+      [x0, y0],
+      [x1, y0],
+      [x1, y1],
+      [x0, y1],
+    ];
+    return (
+      <g>
+        <rect
+          x={x0}
+          y={y0}
+          width={Math.max(12, x1 - x0)}
+          height={Math.max(12, y1 - y0)}
+          fill="none"
+          stroke="var(--sky)"
+          strokeWidth={1.6}
+          strokeDasharray="6 4"
+          pointerEvents="none"
+        />
+        {corners.map(([hx, hy], ci) => (
+          <rect
+            key={ci}
+            className="ann-resize-handle"
+            x={hx - 8}
+            y={hy - 8}
+            width={16}
+            height={16}
+            rx={3}
+            fill="var(--surface)"
+            stroke="var(--sky)"
+            strokeWidth={2}
+            onPointerDown={(e) => {
+              e.stopPropagation();
+              e.preventDefault();
+              drawingPointerIdRef.current = e.pointerId;
+              e.currentTarget.ownerSVGElement?.setPointerCapture(e.pointerId);
+              resizeDragRef.current = {
+                kind: 'stroke',
+                id: st.id,
+                startPt: [hx, hy],
+                origCx: cx0,
+                origCy: cy0,
+                origHalfW: halfW,
+                origHalfH: halfH,
+                origPts: st.points.map(([px, py]) => [px, py]),
+                origScaleX: 1,
+                origScaleY: 1,
+              };
+            }}
+          />
+        ))}
+      </g>
+    );
+  };
+
   return (
     <div
       ref={stageRef}
@@ -3897,20 +4216,21 @@ export const ScorePreview: React.FC<ScorePreviewProps> = ({
                     <div className="editor-tool-group">
                       {(
                         [
-                          { id: 'whole', label: '1/1' },
-                          { id: 'half', label: '1/2' },
-                          { id: 'quarter', label: '1/4' },
-                          { id: 'eighth', label: '1/8' },
-                          { id: '16th', label: '1/16' },
-                          { id: '32nd', label: '1/32' },
-                          { id: '64th', label: '1/64' },
+                          { id: 'whole', label: '𝅝', title: 'Ganze Note / Pause' },
+                          { id: 'half', label: '𝅗𝅥', title: 'Halbe Note / Pause' },
+                          { id: 'quarter', label: '𝅘𝅥', title: 'Viertelnote / Pause' },
+                          { id: 'eighth', label: '𝅘𝅥𝅮', title: 'Achtelnote / Pause' },
+                          { id: '16th', label: '𝅘𝅥𝅯', title: 'Sechzehntelnote / Pause' },
+                          { id: '32nd', label: '𝅘𝅥𝅰', title: 'Zweiunddreißigstel' },
+                          { id: '64th', label: '𝅘𝅥𝅱', title: 'Vierundsechzigstel' },
                         ] as const
                       ).map((d) => (
                         <button
                           key={d.id}
                           type="button"
-                          className={`ab-btn ${editorDur === d.id ? 'loop-on' : ''}`}
+                          className={`ab-btn editor-sym-btn ${editorDur === d.id ? 'loop-on' : ''}`}
                           onClick={() => setEditorDur(d.id)}
+                          title={d.title}
                         >
                           {d.label}
                         </button>
@@ -4233,7 +4553,13 @@ export const ScorePreview: React.FC<ScorePreviewProps> = ({
         {(displayMode === 'scan' || displayMode === 'split') && currentOriginalPage && (
           <div
             ref={scanScrollRef}
-            className={`scan-canvas-wrap ${displayMode === 'scan' && scanZoom <= 1.01 ? 'scan-fit' : ''}`}
+            className={`scan-canvas-wrap ${
+              displayMode === 'scan' && Math.abs(scanZoom - 1) <= 0.02
+                ? 'scan-fit'
+                : displayMode === 'scan'
+                  ? 'is-zoomed'
+                  : ''
+            }`}
           >
             {displayMode === 'scan' &&
             halfPageMode &&
@@ -4260,9 +4586,13 @@ export const ScorePreview: React.FC<ScorePreviewProps> = ({
               </div>
             ) : (
               <div
-                className={`score-surface-box ${displayMode === 'scan' && scanZoom <= 1.01 ? 'scan-fit-box' : 'scan-zoom-surface'}`}
+                className={`score-surface-box ${
+                  displayMode === 'scan' && Math.abs(scanZoom - 1) <= 0.02
+                    ? 'scan-fit-box'
+                    : 'scan-zoom-surface'
+                }`}
                 style={
-                  displayMode === 'scan' && scanZoom <= 1.01
+                  displayMode === 'scan' && Math.abs(scanZoom - 1) <= 0.02
                     ? undefined
                     : { width: `${Math.round((displayMode === 'scan' ? scanZoom : zoom) * 100)}%` }
                 }
@@ -4270,7 +4600,9 @@ export const ScorePreview: React.FC<ScorePreviewProps> = ({
                 <img
                   src={currentOriginalPage.url}
                   alt={currentOriginalPage.filename}
-                  className={`scan-zoom-img ${displayMode === 'scan' && scanZoom <= 1.01 ? 'fit-full' : ''}`}
+                  className={`scan-zoom-img ${
+                    displayMode === 'scan' && Math.abs(scanZoom - 1) <= 0.02 ? 'fit-full' : ''
+                  }`}
                 />
                 {displayMode === 'scan' &&
                   (isPlaying || isPaused) &&
@@ -4369,16 +4701,23 @@ export const ScorePreview: React.FC<ScorePreviewProps> = ({
                         .filter((sm) => isLayerVisible(sm.layer) && isStampInCurrentView(sm, 'scan'))
                         .map((sm) => {
                           const isSel = selectedAnn?.kind === 'stamp' && selectedAnn.id === sm.id;
+                          const sx = sm.scaleX ?? 1;
+                          const sy = sm.scaleY ?? 1;
+                          const tf =
+                            sx !== 1 || sy !== 1
+                              ? `translate(${sm.x} ${sm.y}) scale(${sx} ${sy}) translate(${-sm.x} ${-sm.y})`
+                              : undefined;
                           return (
                             <text
                               key={sm.id}
                               x={sm.x}
                               y={sm.y}
+                              transform={tf}
                               fill={sm.color}
                               fontSize={sm.size ?? 26}
                               fontWeight={sm.bold === false ? '400' : '700'}
                               fontStyle={sm.italic ? 'italic' : 'normal'}
-                              fontFamily="sans-serif"
+                              className="ann-stamp-musicfont"
                               dominantBaseline="middle"
                               textAnchor="middle"
                               stroke={isSel ? 'var(--sky)' : undefined}
@@ -4388,6 +4727,7 @@ export const ScorePreview: React.FC<ScorePreviewProps> = ({
                             </text>
                           );
                         })}
+                      {renderResizeFrame('scan')}
                     </svg>
                   )}
               </div>
@@ -4489,16 +4829,23 @@ export const ScorePreview: React.FC<ScorePreviewProps> = ({
                     .filter((sm) => isLayerVisible(sm.layer) && isStampInCurrentView(sm, 'score'))
                     .map((sm) => {
                       const isSel = selectedAnn?.kind === 'stamp' && selectedAnn.id === sm.id;
+                      const sx = sm.scaleX ?? 1;
+                      const sy = sm.scaleY ?? 1;
+                      const tf =
+                        sx !== 1 || sy !== 1
+                          ? `translate(${sm.x} ${sm.y}) scale(${sx} ${sy}) translate(${-sm.x} ${-sm.y})`
+                          : undefined;
                       return (
                         <text
                           key={sm.id}
                           x={sm.x}
                           y={sm.y}
+                          transform={tf}
                           fill={sm.color}
                           fontSize={sm.size ?? 26}
                           fontWeight={sm.bold === false ? '400' : '700'}
                           fontStyle={sm.italic ? 'italic' : 'normal'}
-                          fontFamily="sans-serif"
+                          className="ann-stamp-musicfont"
                           dominantBaseline="middle"
                           textAnchor="middle"
                           stroke={isSel ? 'var(--sky)' : undefined}
@@ -4508,6 +4855,7 @@ export const ScorePreview: React.FC<ScorePreviewProps> = ({
                         </text>
                       );
                     })}
+                  {renderResizeFrame('score')}
                 </svg>
               )}
             </div>
@@ -4548,7 +4896,7 @@ export const ScorePreview: React.FC<ScorePreviewProps> = ({
                         className="zoom-select"
                         value={
                           displayMode === 'scan'
-                            ? scanZoom <= 1.01
+                            ? Math.abs(scanZoom - 1) <= 0.02
                               ? 'auto'
                               : String(scanZoom)
                             : zoomMode === 'auto'
@@ -4607,7 +4955,7 @@ export const ScorePreview: React.FC<ScorePreviewProps> = ({
                   </div>
 
                   {playerSubTab === 'playback' && (
-                    <div className="studio-popup-section">
+                    <div className="studio-popup-section" style={{ gap: '0.85rem' }}>
                       {musicXmlUrl ? (
                         <>
                           <div className="row gap-2">
@@ -4748,7 +5096,7 @@ export const ScorePreview: React.FC<ScorePreviewProps> = ({
                             <span className="bpm-value-badge">{bpm}</span>
                             <button
                               type="button"
-                              className="ab-btn set"
+                              className="tap-btn-lg"
                               onClick={handleTapTempo}
                             >
                               TAP
@@ -4815,6 +5163,16 @@ export const ScorePreview: React.FC<ScorePreviewProps> = ({
                       )}
 
                       <div className="row gap-2 wrap">
+                        {onToggleInvertSheet && (
+                          <button
+                            type="button"
+                            className={`btn btn-secondary btn-xs ${invertSheet ? 'active-chip' : ''}`}
+                            onClick={onToggleInvertSheet}
+                          >
+                            {invertSheet ? <Sun size={14} /> : <Moon size={14} />}{' '}
+                            {t(lang, 'sys.invertSheet')}
+                          </button>
+                        )}
                         {musicXmlUrl && (
                           <button
                             type="button"
@@ -4834,17 +5192,57 @@ export const ScorePreview: React.FC<ScorePreviewProps> = ({
                         >
                           <Radio size={14} /> {t(lang, 'practice.pitchPipe')}
                         </button>
-                        {onToggleInvertSheet && (
+                      </div>
+
+                      {staffTracks.length > 0 && (
+                        <div style={{ borderTop: '1px solid var(--border)', paddingTop: '0.45rem' }}>
                           <button
                             type="button"
-                            className={`btn btn-secondary btn-xs ${invertSheet ? 'active-chip' : ''}`}
-                            onClick={onToggleInvertSheet}
+                            className="collapsible-section-toggle"
+                            onClick={() => setShowPlaybackTracks((v) => !v)}
                           >
-                            {invertSheet ? <Sun size={14} /> : <Moon size={14} />}{' '}
-                            {t(lang, 'sys.invertSheet')}
+                            <span className="row gap-1">
+                              <Volume2 size={14} className="text-sky" /> Spurlautstärken ({staffTracks.length})
+                            </span>
+                            {showPlaybackTracks ? <ChevronUp size={15} /> : <ChevronDown size={15} />}
                           </button>
-                        )}
-                      </div>
+                          {showPlaybackTracks && (
+                            <div style={{ display: 'flex', flexDirection: 'column', gap: '0.42rem', marginTop: '0.4rem' }}>
+                              {staffTracks.map((tr) => (
+                                <div key={tr.staffKey} className="row gap-2" style={{ alignItems: 'center' }}>
+                                  <button
+                                    type="button"
+                                    className={`voice-pill-btn ${tr.visible && !tr.muted ? 'on' : ''}`}
+                                    disabled={!tr.visible}
+                                    onClick={() => handleToggleTrackMute(tr.staffKey)}
+                                    title={tr.muted ? `${tr.label} einschalten` : `${tr.label} stummschalten`}
+                                  >
+                                    {tr.visible && !tr.muted ? <Volume2 size={13} /> : <VolumeX size={13} />}
+                                  </button>
+                                  <span className="tiny truncate" style={{ minWidth: 74, maxWidth: 112, fontWeight: 600 }}>
+                                    {tr.label}
+                                  </span>
+                                  <input
+                                    type="range"
+                                    className="voice-vol-slider"
+                                    style={{ flex: 1 }}
+                                    min={0}
+                                    max={100}
+                                    value={Math.round(tr.volume * 100)}
+                                    disabled={!tr.visible || tr.muted}
+                                    onChange={(e) =>
+                                      handleSetTrackVolume(tr.staffKey, parseInt(e.target.value, 10) / 100)
+                                    }
+                                  />
+                                  <span className="tiny muted" style={{ minWidth: 32, textAlign: 'right' }}>
+                                    {Math.round(tr.volume * 100)}%
+                                  </span>
+                                </div>
+                              ))}
+                            </div>
+                          )}
+                        </div>
+                      )}
 
                       {showPitchPipe && (
                         <div className="pitch-pipe-card">
@@ -5310,154 +5708,220 @@ export const ScorePreview: React.FC<ScorePreviewProps> = ({
           </div>
 
           <div className="floating-marker-body">
+            <div className="studio-popup-section" style={{ padding: '0.5rem 0.6rem', gap: '0.4rem' }}>
+              <div className="bpm-control-slim">
+                <span className="tiny muted" style={{ fontWeight: 700 }}>
+                  BPM
+                </span>
+                <button
+                  type="button"
+                  className="ab-btn"
+                  onClick={() => setBpm((b) => Math.max(40, b - 2))}
+                >
+                  −
+                </button>
+                <input
+                  type="range"
+                  className="bpm-slider-slim"
+                  min={40}
+                  max={220}
+                  step={1}
+                  value={bpm}
+                  onChange={(e) => setBpm(parseInt(e.target.value, 10))}
+                />
+                <button
+                  type="button"
+                  className="ab-btn"
+                  onClick={() => setBpm((b) => Math.min(220, b + 2))}
+                >
+                  +
+                </button>
+                <span className="bpm-value-badge">{bpm}</span>
+                <button
+                  type="button"
+                  className="tap-btn-lg"
+                  onClick={handleTapTempo}
+                >
+                  TAP
+                </button>
+              </div>
+            </div>
+
             {musicXmlUrl && (
               <div className="studio-popup-section">
-                <div className="row between wrap gap-1">
-                  <span className="popup-section-label">{t(lang, 'practice.loop')}</span>
-                  <span className="tiny muted">Tippe auf Note/Takt für A/B</span>
-                </div>
-                <div className="ab-loop-group" title="Übe-Bereich mit A/B-Markern">
-                  <button
-                    type="button"
-                    className={`ab-btn ${loopStartIdx !== null ? 'set' : ''}`}
-                    onClick={handleSetLoopStart}
-                    disabled={stepCount === 0}
-                  >
-                    A{loopStartMeasure ? `:${loopStartMeasure}` : ''}
-                  </button>
-                  <button
-                    type="button"
-                    className={`ab-btn ${loopEndIdx !== null ? 'set' : ''}`}
-                    onClick={handleSetLoopEnd}
-                    disabled={stepCount === 0}
-                  >
-                    B{loopEndMeasure ? `:${loopEndMeasure}` : ''}
-                  </button>
-                  {(loopStartIdx !== null || loopEndIdx !== null) && (
-                    <>
+                <button
+                  type="button"
+                  className="collapsible-section-toggle"
+                  onClick={() => setOpenPracticeLoop((v) => !v)}
+                >
+                  <span className="row gap-1">
+                    <Repeat size={13} className="text-sky" /> {t(lang, 'practice.loop')}
+                  </span>
+                  {openPracticeLoop ? <ChevronUp size={15} /> : <ChevronDown size={15} />}
+                </button>
+                {openPracticeLoop && (
+                  <>
+                    <span className="tiny muted">Tippe auf Note/Takt für A/B</span>
+                    <div className="ab-loop-group" title="Übe-Bereich mit A/B-Markern">
                       <button
                         type="button"
-                        className={`ab-btn ${loopEnabled ? 'loop-on' : ''}`}
-                        onClick={() => setLoopEnabled((v) => !v)}
-                        title="A-B Schleife aktivieren"
+                        className={`ab-btn ${loopStartIdx !== null ? 'set' : ''}`}
+                        onClick={handleSetLoopStart}
+                        disabled={stepCount === 0}
                       >
-                        <Repeat size={12} /> Loop
+                        A{loopStartMeasure ? `:${loopStartMeasure}` : ''}
                       </button>
                       <button
                         type="button"
-                        className="ab-btn"
-                        onClick={() => {
-                          loopCycleCountRef.current = 0;
-                          setLoopPassCount(0);
-                          handleClearLoop();
-                        }}
-                        title="A/B löschen"
+                        className={`ab-btn ${loopEndIdx !== null ? 'set' : ''}`}
+                        onClick={handleSetLoopEnd}
+                        disabled={stepCount === 0}
                       >
-                        <X size={12} />
+                        B{loopEndMeasure ? `:${loopEndMeasure}` : ''}
                       </button>
-                    </>
-                  )}
-                </div>
+                      {(loopStartIdx !== null || loopEndIdx !== null) && (
+                        <>
+                          <button
+                            type="button"
+                            className={`ab-btn ${loopEnabled ? 'loop-on' : ''}`}
+                            onClick={() => setLoopEnabled((v) => !v)}
+                            title="A-B Schleife aktivieren"
+                          >
+                            <Repeat size={12} /> Loop
+                          </button>
+                          <button
+                            type="button"
+                            className="ab-btn"
+                            onClick={() => {
+                              loopCycleCountRef.current = 0;
+                              setLoopPassCount(0);
+                              handleClearLoop();
+                            }}
+                            title="A/B löschen"
+                          >
+                            <X size={12} />
+                          </button>
+                        </>
+                      )}
+                    </div>
 
-                {/* Configurable Auto-BPM Increase with Repeat Count */}
-                <div className="row gap-1 wrap" style={{ marginTop: '0.15rem' }}>
-                  <button
-                    type="button"
-                    className={`ab-btn ${tempoRampOn ? 'loop-on' : ''}`}
-                    onClick={() => setTempoRampOn((v) => !v)}
-                    title="Automatisches Tempo-Steigern aktivieren"
-                  >
-                    <TrendingUp size={12} /> Tempo +
-                  </button>
-                  {tempoRampOn && (
-                    <>
-                      <select
-                        className="compact-tool-select"
-                        value={tempoRampStep}
-                        onChange={(e) => setTempoRampStep(parseInt(e.target.value, 10))}
-                        title="BPM-Schrittweite"
+                    {/* Configurable Auto-BPM Increase with Repeat Count */}
+                    <div className="row gap-1 wrap" style={{ marginTop: '0.15rem' }}>
+                      <button
+                        type="button"
+                        className={`ab-btn ${tempoRampOn ? 'loop-on' : ''}`}
+                        onClick={() => setTempoRampOn((v) => !v)}
+                        title="Automatisches Tempo-Steigern aktivieren"
                       >
-                        <option value={2}>+2 BPM</option>
-                        <option value={3}>+3 BPM</option>
-                        <option value={5}>+5 BPM</option>
-                        <option value={8}>+8 BPM</option>
-                        <option value={10}>+10 BPM</option>
-                      </select>
-                      <select
-                        className="compact-tool-select"
-                        value={tempoRampEvery}
-                        onChange={(e) => setTempoRampEvery(parseInt(e.target.value, 10))}
-                        title="Wiederholungen bis Erhöhung"
-                      >
-                        <option value={1}>jede Wdh.</option>
-                        <option value={2}>alle 2 Wdh.</option>
-                        <option value={3}>alle 3 Wdh.</option>
-                        <option value={4}>alle 4 Wdh.</option>
-                      </select>
-                      <span className="tiny muted">Runde {(loopPassCount % Math.max(1, tempoRampEvery)) + 1}/{tempoRampEvery}</span>
-                    </>
-                  )}
-                </div>
+                        <TrendingUp size={12} /> Tempo +
+                      </button>
+                      {tempoRampOn && (
+                        <>
+                          <select
+                            className="compact-tool-select"
+                            value={tempoRampStep}
+                            onChange={(e) => setTempoRampStep(parseInt(e.target.value, 10))}
+                            title="BPM-Schrittweite"
+                          >
+                            <option value={2}>+2 BPM</option>
+                            <option value={3}>+3 BPM</option>
+                            <option value={5}>+5 BPM</option>
+                            <option value={8}>+8 BPM</option>
+                            <option value={10}>+10 BPM</option>
+                          </select>
+                          <select
+                            className="compact-tool-select"
+                            value={tempoRampEvery}
+                            onChange={(e) => setTempoRampEvery(parseInt(e.target.value, 10))}
+                            title="Wiederholungen bis Erhöhung"
+                          >
+                            <option value={1}>jede Wdh.</option>
+                            <option value={2}>alle 2 Wdh.</option>
+                            <option value={3}>alle 3 Wdh.</option>
+                            <option value={4}>alle 4 Wdh.</option>
+                          </select>
+                          <span className="tiny muted">Runde {(loopPassCount % Math.max(1, tempoRampEvery)) + 1}/{tempoRampEvery}</span>
+                        </>
+                      )}
+                    </div>
+                  </>
+                )}
               </div>
             )}
 
             <div className="studio-popup-section">
-              <span className="popup-section-label">{t(lang, 'practice.inputLabel')}</span>
-              <div className="segmented" style={{ width: '100%' }}>
-                <button
-                  type="button"
-                  className={practiceInputMode === 'off' ? 'active' : ''}
-                  onClick={() => void switchPracticeInput('off')}
-                >
-                  {t(lang, 'practice.inputOff')}
-                </button>
-                <button
-                  type="button"
-                  className={practiceInputMode === 'mic' ? 'active' : ''}
-                  onClick={() => void switchPracticeInput('mic')}
-                >
-                  {practiceInputMode === 'mic' ? <Mic size={12} /> : <MicOff size={12} />}{' '}
-                  {t(lang, 'practice.inputMic')}
-                </button>
-                <button
-                  type="button"
-                  className={practiceInputMode === 'midi' ? 'active' : ''}
-                  onClick={() => void switchPracticeInput('midi')}
-                >
-                  <Piano size={12} /> {t(lang, 'practice.inputMidi')}
-                </button>
-              </div>
-
-              {micActive && (
-                <div className="row gap-2">
-                  <span className="tiny muted">Pegel:</span>
-                  <div className="mic-level-track">
-                    <div
-                      className="mic-level-fill"
-                      style={{ width: `${Math.min(100, Math.round(micLevel * 100))}%` }}
-                    />
+              <button
+                type="button"
+                className="collapsible-section-toggle"
+                onClick={() => setOpenPracticeInput((v) => !v)}
+              >
+                <span className="row gap-1">
+                  <Mic size={13} className="text-sky" /> {t(lang, 'practice.inputLabel')}
+                  {practiceInputMode !== 'off' && (
+                    <span className="mini-tag">{practiceInputMode === 'mic' ? 'Mikro' : 'MIDI'}</span>
+                  )}
+                </span>
+                {openPracticeInput ? <ChevronUp size={15} /> : <ChevronDown size={15} />}
+              </button>
+              {openPracticeInput && (
+                <>
+                  <div className="segmented" style={{ width: '100%' }}>
+                    <button
+                      type="button"
+                      className={practiceInputMode === 'off' ? 'active' : ''}
+                      onClick={() => void switchPracticeInput('off')}
+                    >
+                      {t(lang, 'practice.inputOff')}
+                    </button>
+                    <button
+                      type="button"
+                      className={practiceInputMode === 'mic' ? 'active' : ''}
+                      onClick={() => void switchPracticeInput('mic')}
+                    >
+                      {practiceInputMode === 'mic' ? <Mic size={12} /> : <MicOff size={12} />}{' '}
+                      {t(lang, 'practice.inputMic')}
+                    </button>
+                    <button
+                      type="button"
+                      className={practiceInputMode === 'midi' ? 'active' : ''}
+                      onClick={() => void switchPracticeInput('midi')}
+                    >
+                      <Piano size={12} /> {t(lang, 'practice.inputMidi')}
+                    </button>
                   </div>
-                  <span className="tiny">{micReading?.noteName ?? '—'}</span>
-                </div>
-              )}
 
-              {staffTracks.length >= 2 && (
-                <div className="row gap-1 wrap">
-                  <span className="tiny muted">{t(lang, 'practice.voicesQuick')}:</span>
-                  {staffTracks.map((tr) => {
-                    const isPracticeTarget = practiceTargetStaffKey === tr.staffKey;
-                    return (
-                      <button
-                        key={tr.staffKey}
-                        type="button"
-                        className={`ab-btn ${isPracticeTarget ? 'loop-on' : tr.muted ? '' : 'set'}`}
-                        onClick={() => handleTogglePracticeVoice(tr.staffKey)}
-                      >
-                        <Mic size={11} /> {tr.label}
-                      </button>
-                    );
-                  })}
-                </div>
+                  {micActive && (
+                    <div className="row gap-2">
+                      <span className="tiny muted">Pegel:</span>
+                      <div className="mic-level-track">
+                        <div
+                          className="mic-level-fill"
+                          style={{ width: `${Math.min(100, Math.round(micLevel * 100))}%` }}
+                        />
+                      </div>
+                      <span className="tiny">{micReading?.noteName ?? '—'}</span>
+                    </div>
+                  )}
+
+                  {staffTracks.length >= 2 && (
+                    <div className="row gap-1 wrap">
+                      <span className="tiny muted">{t(lang, 'practice.voicesQuick')}:</span>
+                      {staffTracks.map((tr) => {
+                        const isPracticeTarget = practiceTargetStaffKey === tr.staffKey;
+                        return (
+                          <button
+                            key={tr.staffKey}
+                            type="button"
+                            className={`ab-btn ${isPracticeTarget ? 'loop-on' : tr.muted ? '' : 'set'}`}
+                            onClick={() => handleTogglePracticeVoice(tr.staffKey)}
+                          >
+                            <Mic size={11} /> {tr.label}
+                          </button>
+                        );
+                      })}
+                    </div>
+                  )}
+                </>
               )}
             </div>
           </div>
@@ -5519,14 +5983,25 @@ export const ScorePreview: React.FC<ScorePreviewProps> = ({
               <>
                 <span className="popup-section-label">Notenwerte &amp; Punktierung</span>
                 <div className="palette-chip-grid">
-                  {(['whole', 'half', 'quarter', 'eighth', '16th', '32nd', '64th'] as const).map((d) => (
+                  {(
+                    [
+                      { id: 'whole', sym: '𝅝', title: 'Ganze Note' },
+                      { id: 'half', sym: '𝅗𝅥', title: 'Halbe Note' },
+                      { id: 'quarter', sym: '𝅘𝅥', title: 'Viertelnote' },
+                      { id: 'eighth', sym: '𝅘𝅥𝅮', title: 'Achtelnote' },
+                      { id: '16th', sym: '𝅘𝅥𝅯', title: 'Sechzehntelnote' },
+                      { id: '32nd', sym: '𝅘𝅥𝅰', title: 'Zweiunddreißigstel' },
+                      { id: '64th', sym: '𝅘𝅥𝅱', title: 'Vierundsechzigstel' },
+                    ] as const
+                  ).map((d) => (
                     <button
-                      key={d}
+                      key={d.id}
                       type="button"
-                      className={`ab-btn ${editorDur === d ? 'loop-on' : ''}`}
-                      onClick={() => setEditorDur(d)}
+                      className={`ab-btn editor-sym-btn ${editorDur === d.id ? 'loop-on' : ''}`}
+                      onClick={() => setEditorDur(d.id)}
+                      title={d.title}
                     >
-                      {d === 'whole' ? '1/1' : d === 'half' ? '1/2' : d === 'quarter' ? '1/4' : d === 'eighth' ? '1/8' : d}
+                      {d.sym}
                     </button>
                   ))}
                   {([0, 1, 2] as const).map((dt) => (
@@ -5648,19 +6123,43 @@ export const ScorePreview: React.FC<ScorePreviewProps> = ({
                       {dyn}
                     </button>
                   ))}
-                  {(['crescendo', 'diminuendo', 'stop'] as const).map((w) => (
+                  {([1, 2, 3, 4] as const).map((sp) => (
+                    <button
+                      key={`span-${sp}`}
+                      type="button"
+                      className={`ab-btn ${hairpinSpan === sp ? 'loop-on' : ''}`}
+                      onClick={() => setHairpinSpan(sp)}
+                      title={`Gabel über ${sp} Takt(e)`}
+                    >
+                      {sp}T
+                    </button>
+                  ))}
+                  {(['crescendo', 'diminuendo'] as const).map((w) => (
                     <button
                       key={w}
                       type="button"
-                      className="ab-btn"
+                      className="ab-btn set"
                       onClick={() => {
                         const cur = editedXml ?? rawXmlRef.current;
-                        if (cur) applyXmlEdit(insertMeasureDirection(cur, hwMeasureNum, { kind: 'wedge', value: w }));
+                        if (cur) {
+                          applyXmlEdit(insertMultiMeasureHairpin(cur, hwMeasureNum, hairpinSpan, w));
+                        }
                       }}
+                      title={`${w === 'crescendo' ? 'Crescendo' : 'Decrescendo'} über ${hairpinSpan} Takt(e)`}
                     >
-                      {w === 'crescendo' ? '‹ cresc.' : w === 'diminuendo' ? '› dim.' : 'Gabel Ende'}
+                      {w === 'crescendo' ? `‹ cresc. (${hairpinSpan}T)` : `› dim. (${hairpinSpan}T)`}
                     </button>
                   ))}
+                  <button
+                    type="button"
+                    className="ab-btn"
+                    onClick={() => {
+                      const cur = editedXml ?? rawXmlRef.current;
+                      if (cur) applyXmlEdit(insertMeasureDirection(cur, hwMeasureNum, { kind: 'wedge', value: 'stop' }));
+                    }}
+                  >
+                    Gabel Ende
+                  </button>
                   {['Andante', 'Moderato', 'Allegro', 'rit.', 'a tempo'].map((txt) => (
                     <button
                       key={txt}
@@ -6077,23 +6576,20 @@ export const ScorePreview: React.FC<ScorePreviewProps> = ({
                       </button>
                     </>
                   )}
+                  <ColorDotPickerButton
+                    wheelSize={148}
+                    value={drawColor}
+                    onChange={(hex) => {
+                      setDrawColor(hex);
+                      if (selectedAnn?.kind === 'stamp') updateSelectedStamp({ color: hex });
+                      if (selectedAnn?.kind === 'stroke') updateSelectedStroke({ color: hex });
+                    }}
+                    presets={['#ef4444', '#38bdf8', '#22c55e', '#facc15', '#a855f7', '#0f172a']}
+                    title="Zeichenfarbe per Farbrad wählen"
+                  />
                 </div>
               );
             })()}
-
-            {/* Compact Row 3: Color Dot Icon (click -> Procreate wheel overlay) + Presets */}
-            <ColorDotPickerButton
-              label="Farbe:"
-              wheelSize={148}
-              value={drawColor}
-              onChange={(hex) => {
-                setDrawColor(hex);
-                if (selectedAnn?.kind === 'stamp') updateSelectedStamp({ color: hex });
-                if (selectedAnn?.kind === 'stroke') updateSelectedStroke({ color: hex });
-              }}
-              presets={['#ef4444', '#38bdf8', '#22c55e', '#facc15', '#a855f7', '#0f172a']}
-              title="Zeichenfarbe per Farbrad wählen"
-            />
 
             {drawTool === 'stamp' && (
               <div className="stamp-palette">
@@ -6228,132 +6724,192 @@ export const ScorePreview: React.FC<ScorePreviewProps> = ({
                     </div>
                   )}
 
-                  {/* Compact Row 4: Layer Dropdown + Visibility + Add Layer + Actions */}
-                  <div className="layer-panel" style={{ gap: '0.4rem' }}>
-                    <div className="row gap-1" style={{ alignItems: 'center' }}>
-                      <button
-                        type="button"
-                        className={`voice-pill-btn ${activeLayerObj?.visible ? 'on' : ''}`}
-                        onClick={() => handleToggleLayerVisible(activeLayer)}
-                        title={activeLayerObj?.visible ? 'Ebene ausblenden' : 'Ebene einblenden'}
-                      >
-                        {activeLayerObj?.visible ? <Eye size={13} /> : <EyeOff size={13} />}
-                      </button>
-                      <select
-                        className="compact-tool-select"
-                        style={{ flex: 1 }}
-                        value={activeLayer}
-                        onChange={(e) => {
-                          setActiveLayer(parseInt(e.target.value, 10));
-                          setPendingDeleteLayerId(null);
-                        }}
-                        aria-label="Aktive Ebene wählen"
-                      >
-                        {layers.map((l) => {
-                          const cnt =
-                            annotations.filter((a) => (a.layer ?? 1) === l.id).length +
-                            stamps.filter((s) => s.layer === l.id).length;
-                          return (
-                            <option key={l.id} value={l.id}>
-                              {l.name} ({cnt}){l.visible ? '' : ' [aus]'}
-                            </option>
-                          );
-                        })}
-                      </select>
-                      <button
-                        type="button"
-                        className="btn btn-secondary btn-xs"
-                        disabled={layers.length >= MAX_ANNOTATION_LAYERS}
-                        onClick={handleAddLayer}
-                        title="Neue Ebene hinzufügen"
-                      >
-                        <Plus size={12} />
-                      </button>
-                      {layers.length > 1 && (
-                        <button
-                          type="button"
-                          className="btn-icon danger-hover"
-                          onClick={() => handleDeleteLayer(activeLayer)}
-                          title="Ebene löschen"
-                        >
-                          {pendingDeleteLayerId === activeLayer ? (
-                            <span className="tiny text-red">?</span>
-                          ) : (
-                            <Trash2 size={12} />
-                          )}
-                        </button>
-                      )}
-                    </div>
-                    <div className="row between gap-1 wrap">
-                      <div className="row gap-1">
-                        <button
-                          type="button"
-                          className="btn btn-secondary btn-xs"
-                          disabled={
-                            annotations.length === 0 && stamps.length === 0 && jumpLinks.length === 0
+                  {/* Ultra-Compact Row 3: Visibility + Layer Menu Dropdown (all actions inside Portal) + Undo + Fertig */}
+                  <div className="row gap-1" style={{ alignItems: 'center', justifyContent: 'space-between' }}>
+                    <button
+                      type="button"
+                      className={`voice-pill-btn ${activeLayerObj?.visible ? 'on' : ''}`}
+                      onClick={() => handleToggleLayerVisible(activeLayer)}
+                      title={activeLayerObj?.visible ? 'Ebene ausblenden' : 'Ebene einblenden'}
+                    >
+                      {activeLayerObj?.visible ? <Eye size={13} /> : <EyeOff size={13} />}
+                    </button>
+                    <button
+                      ref={layerMenuBtnRef}
+                      type="button"
+                      className="btn btn-secondary btn-xs"
+                      style={{ flex: 1, justifyContent: 'space-between', minWidth: 0 }}
+                      onClick={() => {
+                        if (layerMenuBtnRef.current) {
+                          const r = layerMenuBtnRef.current.getBoundingClientRect();
+                          const menuW = 215;
+                          const menuH = 260;
+                          const left = Math.max(10, Math.min(window.innerWidth - menuW - 10, r.left));
+                          const preferAbove = r.bottom + menuH > window.innerHeight - 12;
+                          const top = preferAbove ? Math.max(12, r.top - menuH - 6) : r.bottom + 6;
+                          setLayerMenuPos({ left, top });
+                        }
+                        setLayerMenuOpen((v) => !v);
+                      }}
+                    >
+                      <span className="truncate">{activeLayerName}</span>
+                      <ChevronDown size={13} />
+                    </button>
+                    <button
+                      type="button"
+                      className="btn btn-secondary btn-xs"
+                      disabled={
+                        annotations.length === 0 && stamps.length === 0 && jumpLinks.length === 0
+                      }
+                      onClick={() => {
+                        while (undoStackRef.current.length > 0) {
+                          const last = undoStackRef.current.pop()!;
+                          if (last.kind === 'stroke' && annotations.some((a) => a.id === last.id)) {
+                            const next = annotations.filter((a) => a.id !== last.id);
+                            setAnnotations(next);
+                            forscoreStore.saveAnnotations(projectId, next);
+                            return;
                           }
-                          onClick={() => {
-                            while (undoStackRef.current.length > 0) {
-                              const last = undoStackRef.current.pop()!;
-                              if (last.kind === 'stroke' && annotations.some((a) => a.id === last.id)) {
-                                const next = annotations.filter((a) => a.id !== last.id);
-                                setAnnotations(next);
-                                forscoreStore.saveAnnotations(projectId, next);
-                                return;
-                              }
-                              if (last.kind === 'stamp' && stamps.some((s) => s.id === last.id)) {
-                                const next = stamps.filter((s) => s.id !== last.id);
-                                setStamps(next);
-                                forscoreStore.saveStamps(projectId, next);
-                                return;
-                              }
-                              if (last.kind === 'link' && jumpLinks.some((l) => l.id === last.id)) {
-                                const next = jumpLinks.filter((l) => l.id !== last.id);
-                                setJumpLinks(next);
-                                forscoreStore.saveJumpLinks(projectId, next);
-                                return;
-                              }
-                            }
-                          }}
-                          title="Rückgängig"
-                        >
-                          <Undo2 size={12} />
-                        </button>
-                        <button
-                          type="button"
-                          className="btn btn-secondary btn-xs"
-                          disabled={
-                            !annotations.some((a) => (a.layer ?? 1) === activeLayer) &&
-                            !stamps.some((s) => s.layer === activeLayer)
+                          if (last.kind === 'stamp' && stamps.some((s) => s.id === last.id)) {
+                            const next = stamps.filter((s) => s.id !== last.id);
+                            setStamps(next);
+                            forscoreStore.saveStamps(projectId, next);
+                            return;
                           }
-                          onClick={() => {
-                            const nextStrokes = annotations.filter(
-                              (a) => (a.layer ?? 1) !== activeLayer
-                            );
-                            const nextStamps = stamps.filter((s) => s.layer !== activeLayer);
-                            setAnnotations(nextStrokes);
-                            setStamps(nextStamps);
-                            forscoreStore.saveAnnotations(projectId, nextStrokes);
-                            forscoreStore.saveStamps(projectId, nextStamps);
-                          }}
-                          title="Aktive Ebene leeren"
-                        >
-                          <Trash2 size={12} />
-                        </button>
-                      </div>
-                      <button
-                        type="button"
-                        className="btn btn-primary btn-xs"
-                        onClick={() => {
-                          setDrawTool('off');
-                          setSelectedAnn(null);
-                          setActivePopup(null);
-                        }}
-                      >
-                        <Check size={12} /> Fertig
-                      </button>
-                    </div>
+                          if (last.kind === 'link' && jumpLinks.some((l) => l.id === last.id)) {
+                            const next = jumpLinks.filter((l) => l.id !== last.id);
+                            setJumpLinks(next);
+                            forscoreStore.saveJumpLinks(projectId, next);
+                            return;
+                          }
+                        }
+                      }}
+                      title="Rückgängig"
+                    >
+                      <Undo2 size={12} />
+                    </button>
+                    <button
+                      type="button"
+                      className="btn btn-primary btn-xs"
+                      onClick={() => {
+                        setLayerMenuOpen(false);
+                        setDrawTool('off');
+                        setSelectedAnn(null);
+                        setActivePopup(null);
+                      }}
+                    >
+                      <Check size={12} /> Fertig
+                    </button>
                   </div>
+
+                  {layerMenuOpen &&
+                    typeof document !== 'undefined' &&
+                    createPortal(
+                      <>
+                        <div
+                          className="color-wheel-popover-backdrop"
+                          onClick={() => setLayerMenuOpen(false)}
+                        />
+                        <div
+                          className="layer-menu-list"
+                          style={{ left: layerMenuPos.left, top: layerMenuPos.top }}
+                          onClick={(e) => e.stopPropagation()}
+                        >
+                          {layers.map((l) => {
+                            const cnt =
+                              annotations.filter((a) => (a.layer ?? 1) === l.id).length +
+                              stamps.filter((s) => s.layer === l.id).length;
+                            const isAct = l.id === activeLayer;
+                            return (
+                              <div key={l.id} className="row gap-1" style={{ alignItems: 'center' }}>
+                                <button
+                                  type="button"
+                                  className={`voice-pill-btn ${l.visible ? 'on' : ''}`}
+                                  style={{ width: 24, height: 24 }}
+                                  onClick={() => handleToggleLayerVisible(l.id)}
+                                  title={l.visible ? 'Ausblenden' : 'Einblenden'}
+                                >
+                                  {l.visible ? <Eye size={11} /> : <EyeOff size={11} />}
+                                </button>
+                                <button
+                                  type="button"
+                                  className={`ab-btn ${isAct ? 'loop-on' : ''}`}
+                                  style={{ flex: 1, justifyContent: 'space-between', textAlign: 'left' }}
+                                  onClick={() => {
+                                    setActiveLayer(l.id);
+                                    setPendingDeleteLayerId(null);
+                                  }}
+                                >
+                                  <span className="truncate">{l.name}</span>
+                                  <span className="tiny muted">{cnt}</span>
+                                </button>
+                              </div>
+                            );
+                          })}
+                          <div style={{ borderTop: '1px solid var(--border)', margin: '0.2rem 0' }} />
+                          <button
+                            type="button"
+                            className="ab-btn set"
+                            style={{ width: '100%', justifyContent: 'flex-start' }}
+                            disabled={layers.length >= MAX_ANNOTATION_LAYERS}
+                            onClick={handleAddLayer}
+                          >
+                            <Plus size={12} /> Neue Ebene
+                          </button>
+                          {musicXmlUrl && originalPages.length > 0 && (
+                            <button
+                              type="button"
+                              className="ab-btn"
+                              style={{ width: '100%', justifyContent: 'flex-start' }}
+                              onClick={() =>
+                                handleTransferAnnotationsBetweenViews(
+                                  displayMode === 'scan' ? 'scan' : 'score'
+                                )
+                              }
+                            >
+                              <ArrowLeftRight size={12} />{' '}
+                              {displayMode === 'scan' ? 'Auf Noten (XML) übertragen' : 'Auf Vorlage übertragen'}
+                            </button>
+                          )}
+                          <button
+                            type="button"
+                            className="ab-btn"
+                            style={{ width: '100%', justifyContent: 'flex-start' }}
+                            disabled={
+                              !annotations.some((a) => (a.layer ?? 1) === activeLayer) &&
+                              !stamps.some((s) => s.layer === activeLayer)
+                            }
+                            onClick={() => {
+                              const nextStrokes = annotations.filter(
+                                (a) => (a.layer ?? 1) !== activeLayer
+                              );
+                              const nextStamps = stamps.filter((s) => s.layer !== activeLayer);
+                              setAnnotations(nextStrokes);
+                              setStamps(nextStamps);
+                              forscoreStore.saveAnnotations(projectId, nextStrokes);
+                              forscoreStore.saveStamps(projectId, nextStamps);
+                              setLayerMenuOpen(false);
+                            }}
+                          >
+                            <Eraser size={12} /> Aktive Ebene leeren
+                          </button>
+                          {layers.length > 1 && (
+                            <button
+                              type="button"
+                              className="ab-btn"
+                              style={{ width: '100%', justifyContent: 'flex-start', color: 'var(--red)' }}
+                              onClick={() => handleDeleteLayer(activeLayer)}
+                            >
+                              <Trash2 size={12} />{' '}
+                              {pendingDeleteLayerId === activeLayer
+                                ? 'Wirklich löschen?'
+                                : 'Aktive Ebene löschen'}
+                            </button>
+                          )}
+                        </div>
+                      </>,
+                      document.body
+                    )}
                 </div>
         </div>
       )}
@@ -6403,18 +6959,21 @@ export const ScorePreview: React.FC<ScorePreviewProps> = ({
                   <ScanBracketCameraSvg size={18} />
                 </button>
               )}
-              <button
-                type="button"
-                className={`dock-btn ${
-                  activePopup === 'practice' || micActive || practiceInputMode === 'midi'
-                    ? 'active'
-                    : ''
-                }`}
-                onClick={() => toggleStudioPopup('practice')}
-                title={t(lang, 'practice.title')}
-              >
-                <GraduationCap size={17} />
-              </button>
+              {musicXmlUrl && (
+                <button
+                  type="button"
+                  className={`dock-btn ${editorActive ? 'active' : ''}`}
+                  onClick={() => {
+                    setActivePopup(null);
+                    setDrawTool('off');
+                    setDisplayMode('score');
+                    setEditorActive((v) => !v);
+                  }}
+                  title="Noten-Editor (Klassisch & Handschrift)"
+                >
+                  <Edit3 size={17} />
+                </button>
+              )}
               <button
                 type="button"
                 className={`dock-btn ${
@@ -6446,21 +7005,18 @@ export const ScorePreview: React.FC<ScorePreviewProps> = ({
               >
                 <SlidersHorizontal size={17} />
               </button>
-              {musicXmlUrl && (
-                <button
-                  type="button"
-                  className={`dock-btn ${editorActive ? 'active' : ''}`}
-                  onClick={() => {
-                    setActivePopup(null);
-                    setDrawTool('off');
-                    setDisplayMode('score');
-                    setEditorActive((v) => !v);
-                  }}
-                  title="Noten-Editor (Klassisch & Handschrift)"
-                >
-                  <Edit3 size={17} />
-                </button>
-              )}
+              <button
+                type="button"
+                className={`dock-btn ${
+                  activePopup === 'practice' || micActive || practiceInputMode === 'midi'
+                    ? 'active'
+                    : ''
+                }`}
+                onClick={() => toggleStudioPopup('practice')}
+                title={t(lang, 'practice.title')}
+              >
+                <GraduationCap size={17} />
+              </button>
               {projectId && (
                 <button
                   type="button"

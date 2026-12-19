@@ -64,16 +64,16 @@ export async function detectVisualMeasureBoxesFromImage(
     let dark = 0;
     const base = y * w;
     for (let x = xStart; x < xEnd; x++) {
-      if (gray[base + x] < 168) dark++;
+      if (gray[base + x] < 184) dark++;
     }
     rowDarkRatio[y] = dark / span;
   }
 
-  // Collect peak rows representing horizontal staff lines (stricter ratio filters out titles/text)
+  // Collect peak rows representing horizontal staff lines
   const peakYs: number[] = [];
   for (let y = 2; y < h - 2; y++) {
     const r = rowDarkRatio[y];
-    if (r >= 0.34 && r >= rowDarkRatio[y - 1] && r >= rowDarkRatio[y + 1]) {
+    if (r >= 0.3 && r >= rowDarkRatio[y - 1] && r >= rowDarkRatio[y + 1]) {
       if (peakYs.length === 0 || y - peakYs[peakYs.length - 1] >= 3) {
         peakYs.push(y);
       }
@@ -91,16 +91,16 @@ export async function detectVisualMeasureBoxesFromImage(
     }
     gaps.sort((a, b) => a - b);
     const estLineGap = gaps.length > 0 ? gaps[Math.floor(gaps.length * 0.45)] : 7;
-    const maxStaffInternalGap = Math.max(10, Math.round(estLineGap * 2.1));
+    const maxStaffInternalGap = Math.max(10, Math.round(estLineGap * 2.15));
 
     const flushStaff = (pts: number[]) => {
-      if (pts.length >= 4 && pts.length <= 7) {
-        // Check spacing uniformity so multi-line titles never masquerade as a 5-line staff
-        const lineGaps: number[] = [];
-        for (let k = 1; k < pts.length; k++) lineGaps.push(pts[k] - pts[k - 1]);
-        const minG = Math.min(...lineGaps);
-        const maxG = Math.max(...lineGaps);
-        if (maxG > minG * 2.4) return;
+      if (pts.length >= 4) {
+        // Accept dense chord/beam overlays inside a single 5-line staff (even 8 peaks) as long
+        // as total staff height stays within one 5-line staff (~4..7.5 * estLineGap)!
+        const totalSpan = pts[pts.length - 1] - pts[0];
+        if (totalSpan < estLineGap * 2.2 || totalSpan > Math.max(36, estLineGap * 7.8)) {
+          return;
+        }
 
         const y0 = Math.max(0, pts[0] - Math.round(estLineGap * 1.35));
         const y1 = Math.min(h - 1, pts[pts.length - 1] + Math.round(estLineGap * 1.35));
@@ -110,12 +110,12 @@ export async function detectVisualMeasureBoxesFromImage(
         for (let x = 0; x < w; x++) {
           let any = false;
           for (const py of pts) {
-            if (gray[py * w + x] < 185) {
+            if (gray[py * w + x] < 192) {
               any = true;
               break;
             }
           }
-          if (any || gray[midY * w + x] < 170) {
+          if (any || gray[midY * w + x] < 180) {
             if (x < sx0) sx0 = x;
             if (x > sx1) sx1 = x;
           }
@@ -186,6 +186,29 @@ export async function detectVisualMeasureBoxesFromImage(
     }
   } else {
     systems = singleStaves;
+  }
+
+  // If stray lines caused systems > expectedSystems, merge the vertically closest pair until exact match
+  if (expectedSystems > 0) {
+    while (systems.length > expectedSystems) {
+      let bestIdx = 0;
+      let bestGap = Infinity;
+      for (let i = 0; i < systems.length - 1; i++) {
+        const g = systems[i + 1].y0 - systems[i].y1;
+        if (g < bestGap) {
+          bestGap = g;
+          bestIdx = i;
+        }
+      }
+      const a = systems[bestIdx];
+      const b = systems[bestIdx + 1];
+      systems.splice(bestIdx, 2, {
+        y0: a.y0,
+        y1: b.y1,
+        x0: Math.min(a.x0, b.x0),
+        x1: Math.max(a.x1, b.x1),
+      });
+    }
   }
 
   if (systems.length === 0) {
@@ -284,9 +307,10 @@ export async function detectVisualMeasureBoxesFromImage(
     }
     const localSum = localWeights.reduce((a, b) => a + b, 0) || cnt;
 
-    const headerFrac = s === 0 ? 0.115 : 0.075;
+    const hasPickup = s === 0 && localWeights.length >= 2 && localWeights[0] < localWeights[1] * 0.65;
+    const headerFrac = s === 0 ? (hasPickup ? 0.088 : 0.115) : 0.072;
     const defaultLeft0Px = Math.min(sys.x1 - 30, sys.x0 + Math.round(sysW * headerFrac));
-    const filteredBars = barsPx.filter((bx) => bx > defaultLeft0Px + Math.max(8, sysW * 0.025));
+    const filteredBars = barsPx.filter((bx) => bx > defaultLeft0Px + Math.max(8, sysW * 0.022));
 
     // Weighted target cuts for smart nearest barline matching when extra vertical lines exist
     const weightedCuts: number[] = [defaultLeft0Px];

@@ -140,7 +140,7 @@ function invalidateBlobUrl(blobKey: string): void {
   }
 }
 
-const DEMO_CHOPIN_FIX_FLAG = 'musiscan_demo_chopin_44_v2';
+const DEMO_CHOPIN_FIX_FLAG = 'musiscan_demo_chopin_44_v3';
 
 async function ensureDemoSeeded(): Promise<void> {
   if (localStorage.getItem(SEEDED_FLAG)) {

@@ -105,6 +105,7 @@ import {
   type MidiPortInfo,
 } from './utils/midiBridge';
 import { usePinchZoom } from './utils/usePinchZoom';
+import { createBlankMusicXml } from './utils/musicXmlEditor';
 import {
   applyUiPreferences,
   getThemeMeta,
@@ -154,13 +155,21 @@ const PageWithNotePlusSvg: React.FC<{ size?: number }> = ({ size = 16 }) => (
   >
     <path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h7" />
     <path d="M14 2v6h6" />
-    <path d="M20 8v4" />
-    <circle cx="10.2" cy="15.2" r="1.9" />
-    <path d="M12.1 15.2V10l2.8-.7" />
+    <path d="M14 2l6 6v4" />
     <path d="M18.5 15v6" />
     <path d="M15.5 18h6" />
   </svg>
 );
+
+const BLANK_INSTRUMENT_PRESETS: Array<{ label: string; name: string; midi: number; grand: boolean; clef: 'G' | 'F' | 'C'; line: number }> = [
+  { label: 'Klavier (Großes System)', name: 'Klavier', midi: 1, grand: true, clef: 'G', line: 2 },
+  { label: 'Orgel (Großes System)', name: 'Orgel', midi: 20, grand: true, clef: 'G', line: 2 },
+  { label: 'Violine / Flöte (G-Schlüssel)', name: 'Violine', midi: 41, grand: false, clef: 'G', line: 2 },
+  { label: 'Gesang / Sopran (G-Schlüssel)', name: 'Gesang', midi: 53, grand: false, clef: 'G', line: 2 },
+  { label: 'Viola (Altschlüssel)', name: 'Viola', midi: 42, grand: false, clef: 'C', line: 3 },
+  { label: 'Violoncello / Bass (F-Schlüssel)', name: 'Violoncello', midi: 43, grand: false, clef: 'F', line: 4 },
+  { label: 'Gitarre (G-Schlüssel)', name: 'Gitarre', midi: 25, grand: false, clef: 'G', line: 2 },
+];
 
 const ScanBracketCameraSvg: React.FC<{ size?: number }> = ({ size = 16 }) => (
   <svg
@@ -268,6 +277,21 @@ export const App: React.FC = () => {
   const [lightboxPageIdx, setLightboxPageIdx] = useState<number | null>(null);
   const [lightboxZoom, setLightboxZoom] = useState(1.0);
   const [showNewProjectForm, setShowNewProjectForm] = useState(false);
+  const [justCreatedBlankId, setJustCreatedBlankId] = useState<string | null>(null);
+  const [newScoreComposer, setNewScoreComposer] = useState('');
+  const [newScoreInstrumentIdx, setNewScoreInstrumentIdx] = useState(0);
+  const [newScoreGrandStaff, setNewScoreGrandStaff] = useState(true);
+  const [newScoreClef, setNewScoreClef] = useState<'G2' | 'F4' | 'C3' | 'C4'>('G2');
+  const [newScoreBeats, setNewScoreBeats] = useState(4);
+  const [newScoreBeatType, setNewScoreBeatType] = useState(4);
+  const [newScoreKeyFifths, setNewScoreKeyFifths] = useState(0);
+  const [newScoreMeasures, setNewScoreMeasures] = useState(16);
+
+  // Library Batch Selection & Actions
+  const [batchMode, setBatchMode] = useState(false);
+  const [batchSelectedIds, setBatchSelectedIds] = useState<string[]>([]);
+  const [batchMoveFolder, setBatchMoveFolder] = useState('');
+  const [batchDeleting, setBatchDeleting] = useState(false);
 
   // Library Folders (Verzeichnisse)
   const [libraryFolders, setLibraryFolders] = useState<string[]>(() => {
@@ -1099,22 +1123,161 @@ export const App: React.FC = () => {
     if (res.outcome === 'accepted') setInstallPrompt(null);
   };
 
-  const handleCreateProject = async (e?: React.FormEvent) => {
+  const handleCreateBlankScore = async (e?: React.FormEvent) => {
     e?.preventDefault();
-    const name = newProjectName.trim() || `Partitur ${projects.length + 1}`;
+    const title = newProjectName.trim() || `Partitur ${projects.length + 1}`;
+    const preset = BLANK_INSTRUMENT_PRESETS[newScoreInstrumentIdx] ?? BLANK_INSTRUMENT_PRESETS[0];
+    const clefSign = newScoreClef[0] as 'G' | 'F' | 'C';
+    const clefLine = parseInt(newScoreClef[1], 10) || 2;
+    const xmlText = createBlankMusicXml({
+      title,
+      composer: newScoreComposer.trim() || undefined,
+      instrumentName: preset.name,
+      midiProgram: preset.midi,
+      isGrandStaff: newScoreGrandStaff,
+      clefSign,
+      clefLine,
+      beats: newScoreBeats,
+      beatType: newScoreBeatType,
+      keyFifths: newScoreKeyFifths,
+      measuresCount: newScoreMeasures,
+    });
+
     setErrorBanner(null);
+    setBusyMessage('Leeres Notenblatt wird erstellt…');
     try {
-      const created = backendConnected
-        ? await api.createProject(name)
-        : await localStore.createProject(name);
+      let created: ProjectInfo;
+      if (backendConnected) {
+        const base = await api.createProject(title);
+        const xmlFile = new File([xmlText], `${title.replace(/[^\w\d-]+/g, '_')}.musicxml`, {
+          type: 'application/vnd.recordare.musicxml+xml',
+        });
+        created = await api.importScore(base.id, xmlFile);
+      } else {
+        created = await localStore.importMusicXmlText(xmlText, {
+          name: title,
+          artist: newScoreComposer.trim() || undefined,
+        });
+      }
       syncProject(created);
+      setActiveProject(created);
+      setJustCreatedBlankId(created.id);
       setNewProjectName('');
+      setNewScoreComposer('');
+      setShowNewProjectForm(false);
       setSelectedPageId(null);
-      setDetailSubTab('pages');
-      setActiveOverlay('detail');
+      setActiveOverlay(null);
       void refreshTaxonomy(backendConnected);
     } catch (err) {
-      setErrorBanner(err instanceof Error ? err.message : 'Projekt konnte nicht erstellt werden.');
+      setErrorBanner(err instanceof Error ? err.message : 'Partitur konnte nicht erstellt werden.');
+    } finally {
+      setBusyMessage(null);
+    }
+  };
+
+  const toggleBatchSelect = (id: string) => {
+    setBatchSelectedIds((prev) =>
+      prev.includes(id) ? prev.filter((x) => x !== id) : [...prev, id]
+    );
+  };
+
+  const handleBatchMoveToFolder = () => {
+    if (batchSelectedIds.length === 0) return;
+    setProjectFolders((prev) => {
+      const next = { ...prev };
+      for (const id of batchSelectedIds) {
+        if (!batchMoveFolder) delete next[id];
+        else next[id] = batchMoveFolder;
+      }
+      try {
+        localStorage.setItem('musiscan_project_folders_v1', JSON.stringify(next));
+      } catch {
+        // ignore
+      }
+      return next;
+    });
+    setBatchSelectedIds([]);
+  };
+
+  const handleBatchShareExport = async () => {
+    const selected = projects.filter((p) => batchSelectedIds.includes(p.id));
+    if (selected.length === 0) return;
+    if (selected.length === 1) {
+      await handleExportProjectArchive(selected[0]);
+      return;
+    }
+    setErrorBanner(null);
+    setBusyMessage(`Exportiere ${selected.length} Projekte…`);
+    try {
+      const items = await Promise.all(
+        selected.map(async (p) => {
+          const musicxml = backendConnected
+            ? p.has_merged_musicxml
+              ? await api.fetchText(api.mergedMusicXmlUrl(p.id)).catch(() => null)
+              : null
+            : await localStore.getMergedMusicXmlText(p.id);
+          return {
+            name: p.name,
+            artist: p.artist,
+            genre: p.genre,
+            tags: p.tags,
+            musical_key: p.musical_key,
+            difficulty: p.difficulty,
+            notes: p.notes,
+            voice_label: p.voice_label,
+            annotations: forscoreStore.getAnnotations(p.id),
+            musicxml,
+          };
+        })
+      );
+      const json = serializeSetlistBundle({
+        format: 'musiscan-bundle',
+        version: 1,
+        exported_at: new Date().toISOString(),
+        setlist_name: `Auswahl_${selected.length}_Stuecke`,
+        items,
+      });
+      const blob = new Blob([json], { type: 'application/json' });
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement('a');
+      a.href = url;
+      a.download = `MusiScan_Auswahl_${selected.length}.musiscan.json`;
+      document.body.appendChild(a);
+      a.click();
+      a.remove();
+      window.setTimeout(() => URL.revokeObjectURL(url), 1000);
+    } catch (err) {
+      setErrorBanner(err instanceof Error ? err.message : 'Batch-Export fehlgeschlagen.');
+    } finally {
+      setBusyMessage(null);
+    }
+  };
+
+  const handleBatchDelete = async () => {
+    if (batchSelectedIds.length === 0 || batchDeleting) return;
+    if (!window.confirm(`${batchSelectedIds.length} ausgewählte Projekte wirklich löschen?`)) return;
+    setBatchDeleting(true);
+    setErrorBanner(null);
+    try {
+      for (const id of batchSelectedIds) {
+        if (backendConnected) await api.deleteProject(id);
+        else await localStore.deleteProject(id);
+        setSetlists(forscoreStore.removeProjectReferences(id));
+      }
+      const deletedSet = new Set(batchSelectedIds);
+      const remaining = projects.filter((p) => !deletedSet.has(p.id));
+      setProjects(remaining);
+      if (activeProject && deletedSet.has(activeProject.id)) {
+        setActiveProject(remaining[0] ?? null);
+        setSelectedPageId(remaining[0]?.pages[0]?.id ?? null);
+      }
+      setBatchSelectedIds([]);
+      setBatchMode(false);
+      void refreshTaxonomy(backendConnected);
+    } catch (err) {
+      setErrorBanner(err instanceof Error ? err.message : 'Batch-Löschen fehlgeschlagen.');
+    } finally {
+      setBatchDeleting(false);
     }
   };
 
@@ -2263,6 +2426,7 @@ export const App: React.FC = () => {
             onDirtyChange={setPracticeDirty}
             invertSheet={uiPrefs.invertSheet}
             onToggleInvertSheet={() => setUiPrefs((p) => ({ ...p, invertSheet: !p.invertSheet }))}
+            initialOpenEditor={justCreatedBlankId === activeProject.id}
             onSaveMusicXml={!backendConnected ? handleSaveCorrectedMusicXml : undefined}
             onEditOriginalPage={
               !backendConnected
@@ -2513,47 +2677,229 @@ export const App: React.FC = () => {
                   </select>
 
                   {groupBy !== 'setlist' && (
-                    <div className="segmented" title="Ansicht wechseln">
+                    <div className="row gap-1">
                       <button
                         type="button"
-                        className={libraryLayout === 'list' ? 'active' : ''}
-                        onClick={() => setLibraryLayout('list')}
-                        title="Listenansicht"
+                        className={`btn btn-secondary btn-xs ${batchMode ? 'active-chip' : ''}`}
+                        onClick={() => {
+                          setBatchMode((v) => !v);
+                          setBatchSelectedIds([]);
+                        }}
+                        title="Mehrere Projekte für Batch-Aktionen auswählen"
                       >
-                        <List size={14} />
+                        <Check size={13} /> <span className="hide-xs">{batchMode ? 'Fertig' : 'Auswählen'}</span>
                       </button>
-                      <button
-                        type="button"
-                        className={libraryLayout === 'grid' ? 'active' : ''}
-                        onClick={() => setLibraryLayout('grid')}
-                        title="Kartenansicht"
-                      >
-                        <LayoutGrid size={14} />
-                      </button>
+                      <div className="segmented" title="Ansicht wechseln">
+                        <button
+                          type="button"
+                          className={libraryLayout === 'list' ? 'active' : ''}
+                          onClick={() => setLibraryLayout('list')}
+                          title="Listenansicht"
+                        >
+                          <List size={14} />
+                        </button>
+                        <button
+                          type="button"
+                          className={libraryLayout === 'grid' ? 'active' : ''}
+                          onClick={() => setLibraryLayout('grid')}
+                          title="Kartenansicht"
+                        >
+                          <LayoutGrid size={14} />
+                        </button>
+                      </div>
                     </div>
                   )}
                 </div>
               </div>
 
               {showNewProjectForm && (
-                <form
-                  onSubmit={(e) => {
-                    void handleCreateProject(e);
-                    setShowNewProjectForm(false);
-                  }}
-                  className="new-project-form"
-                >
-                  <input
-                    type="text"
-                    placeholder="Name für neues leeres Projekt…"
-                    value={newProjectName}
-                    onChange={(e) => setNewProjectName(e.target.value)}
-                    autoFocus
-                  />
-                  <button type="submit" className="btn btn-primary btn-xs">
-                    <Plus size={14} /> Anlegen
-                  </button>
+                <form onSubmit={(e) => void handleCreateBlankScore(e)} className="new-score-wizard">
+                  <div className="row between">
+                    <strong className="tiny">Neues leeres Notenblatt anlegen</strong>
+                    <button
+                      type="button"
+                      className="btn-icon"
+                      onClick={() => setShowNewProjectForm(false)}
+                      title="Abbrechen"
+                    >
+                      <X size={14} />
+                    </button>
+                  </div>
+                  <div className="new-score-grid">
+                    <input
+                      type="text"
+                      placeholder="Titel des Stücks…"
+                      value={newProjectName}
+                      onChange={(e) => setNewProjectName(e.target.value)}
+                      autoFocus
+                    />
+                    <input
+                      type="text"
+                      placeholder="Komponist (optional)"
+                      value={newScoreComposer}
+                      onChange={(e) => setNewScoreComposer(e.target.value)}
+                    />
+                    <select
+                      className="audio-select"
+                      value={newScoreInstrumentIdx}
+                      onChange={(e) => {
+                        const idx = parseInt(e.target.value, 10);
+                        setNewScoreInstrumentIdx(idx);
+                        const pr = BLANK_INSTRUMENT_PRESETS[idx];
+                        if (pr) {
+                          setNewScoreGrandStaff(pr.grand);
+                          setNewScoreClef(`${pr.clef}${pr.line}` as 'G2' | 'F4' | 'C3' | 'C4');
+                        }
+                      }}
+                    >
+                      {BLANK_INSTRUMENT_PRESETS.map((pr, idx) => (
+                        <option key={pr.label} value={idx}>
+                          {pr.label}
+                        </option>
+                      ))}
+                    </select>
+                    <select
+                      className="audio-select"
+                      value={newScoreGrandStaff ? 'grand' : 'single'}
+                      onChange={(e) => setNewScoreGrandStaff(e.target.value === 'grand')}
+                    >
+                      <option value="grand">Akkolade (2 Systeme: G + F)</option>
+                      <option value="single">Einzelnes Notensystem</option>
+                    </select>
+                    {!newScoreGrandStaff && (
+                      <select
+                        className="audio-select"
+                        value={newScoreClef}
+                        onChange={(e) => setNewScoreClef(e.target.value as 'G2' | 'F4' | 'C3' | 'C4')}
+                      >
+                        <option value="G2">𝄞 Violinschlüssel (G2)</option>
+                        <option value="F4">𝄢 Bassschlüssel (F4)</option>
+                        <option value="C3">𝄡 Altschlüssel (C3)</option>
+                        <option value="C4">𝄡 Tenorschlüssel (C4)</option>
+                      </select>
+                    )}
+                    <select
+                      className="audio-select"
+                      value={`${newScoreBeats}/${newScoreBeatType}`}
+                      onChange={(e) => {
+                        const [b, bt] = e.target.value.split('/').map((n) => parseInt(n, 10));
+                        setNewScoreBeats(b || 4);
+                        setNewScoreBeatType(bt || 4);
+                      }}
+                    >
+                      <option value="4/4">Takt: 4/4</option>
+                      <option value="3/4">Takt: 3/4</option>
+                      <option value="2/4">Takt: 2/4</option>
+                      <option value="6/8">Takt: 6/8</option>
+                      <option value="2/2">Takt: 2/2</option>
+                      <option value="3/8">Takt: 3/8</option>
+                      <option value="12/8">Takt: 12/8</option>
+                      <option value="5/4">Takt: 5/4</option>
+                    </select>
+                    <select
+                      className="audio-select"
+                      value={newScoreKeyFifths}
+                      onChange={(e) => setNewScoreKeyFifths(parseInt(e.target.value, 10))}
+                    >
+                      <option value={0}>Tonart: C-Dur / a-Moll</option>
+                      <option value={1}>1♯ (G-Dur / e-Moll)</option>
+                      <option value={2}>2♯ (D-Dur / h-Moll)</option>
+                      <option value={3}>3♯ (A-Dur / fis-Moll)</option>
+                      <option value={4}>4♯ (E-Dur / cis-Moll)</option>
+                      <option value={-1}>1♭ (F-Dur / d-Moll)</option>
+                      <option value={-2}>2♭ (B-Dur / g-Moll)</option>
+                      <option value={-3}>3♭ (Es-Dur / c-Moll)</option>
+                      <option value={-4}>4♭ (As-Dur / f-Moll)</option>
+                    </select>
+                    <input
+                      type="number"
+                      min={1}
+                      max={64}
+                      value={newScoreMeasures}
+                      onChange={(e) =>
+                        setNewScoreMeasures(Math.max(1, Math.min(64, parseInt(e.target.value, 10) || 16)))
+                      }
+                      title="Anzahl Takte"
+                      placeholder="Takte"
+                    />
+                  </div>
+                  <div className="row between wrap gap-2">
+                    <span className="tiny muted">Öffnet direkt im Noten-Editor</span>
+                    <button type="submit" className="btn btn-primary btn-xs">
+                      <Plus size={14} /> Partitur erstellen &amp; bearbeiten
+                    </button>
+                  </div>
                 </form>
+              )}
+
+              {batchMode && groupBy !== 'setlist' && (
+                <div className="lib-batch-bar">
+                  <div className="row gap-1 wrap">
+                    <span className="tiny" style={{ fontWeight: 700 }}>
+                      {batchSelectedIds.length} gewählt
+                    </span>
+                    <button
+                      type="button"
+                      className="ab-btn"
+                      onClick={() =>
+                        setBatchSelectedIds(groupedProjects.flatMap((g) => g.items.map((i) => i.id)))
+                      }
+                    >
+                      Alle
+                    </button>
+                    <button
+                      type="button"
+                      className="ab-btn"
+                      onClick={() => setBatchSelectedIds([])}
+                    >
+                      Keine
+                    </button>
+                  </div>
+                  <div className="row gap-1 wrap">
+                    {libraryFolders.length > 0 && (
+                      <>
+                        <select
+                          className="compact-tool-select"
+                          value={batchMoveFolder}
+                          onChange={(e) => setBatchMoveFolder(e.target.value)}
+                          aria-label="Zielordner"
+                        >
+                          <option value="">(Ohne Ordner)</option>
+                          {libraryFolders.map((f) => (
+                            <option key={f} value={f}>
+                              {f}
+                            </option>
+                          ))}
+                        </select>
+                        <button
+                          type="button"
+                          className="btn btn-secondary btn-xs"
+                          disabled={batchSelectedIds.length === 0}
+                          onClick={handleBatchMoveToFolder}
+                        >
+                          <Folder size={13} /> Verschieben
+                        </button>
+                      </>
+                    )}
+                    <button
+                      type="button"
+                      className="btn btn-secondary btn-xs"
+                      disabled={batchSelectedIds.length === 0}
+                      onClick={() => void handleBatchShareExport()}
+                    >
+                      <Share2 size={13} /> Teilen / Export
+                    </button>
+                    <button
+                      type="button"
+                      className="btn btn-secondary btn-xs"
+                      style={{ color: 'var(--red)' }}
+                      disabled={batchSelectedIds.length === 0 || batchDeleting}
+                      onClick={() => void handleBatchDelete()}
+                    >
+                      <Trash2 size={13} /> Löschen ({batchSelectedIds.length})
+                    </button>
+                  </div>
+                </div>
               )}
 
               {showNewFolderForm && (
@@ -2882,6 +3228,16 @@ export const App: React.FC = () => {
                               key={`${group.label}-${proj.id}`}
                               className={`forscore-row ${isSelected ? 'selected' : ''}`}
                             >
+                              {batchMode && (
+                                <input
+                                  type="checkbox"
+                                  className="lib-row-check"
+                                  checked={batchSelectedIds.includes(proj.id)}
+                                  onChange={() => toggleBatchSelect(proj.id)}
+                                  onClick={(e) => e.stopPropagation()}
+                                  aria-label={`${proj.name} auswählen`}
+                                />
+                              )}
                               <button
                                 type="button"
                                 className={`star-btn ${proj.favorite ? 'filled' : ''}`}
@@ -2896,6 +3252,10 @@ export const App: React.FC = () => {
                               <div
                                 className="forscore-row-main"
                                 onClick={() => {
+                                  if (batchMode) {
+                                    toggleBatchSelect(proj.id);
+                                    return;
+                                  }
                                   setActiveSetlistId(null);
                                   openProjectOverlay(proj, null);
                                 }}
@@ -3018,6 +3378,15 @@ export const App: React.FC = () => {
                               <div className="row between" style={{ alignItems: 'flex-start' }}>
                                 <div style={{ minWidth: 0 }}>
                                   <div className="row gap-1">
+                                    {batchMode && (
+                                      <input
+                                        type="checkbox"
+                                        className="lib-row-check"
+                                        checked={batchSelectedIds.includes(proj.id)}
+                                        onChange={() => toggleBatchSelect(proj.id)}
+                                        aria-label={`${proj.name} auswählen`}
+                                      />
+                                    )}
                                     <button
                                       type="button"
                                       className={`star-btn ${proj.favorite ? 'filled' : ''}`}
@@ -3923,10 +4292,10 @@ export const App: React.FC = () => {
                   </div>
                 </div>
 
-                {/* Design Dropdown + Rechts/Links */}
-                <div style={{ display: 'flex', flexDirection: 'column', gap: '0.4rem' }}>
-                  <span className="tiny muted">Design-Thema (13 Designs):</span>
-                  <div className="row gap-1">
+                {/* Unified Design-Thema + Akzentfarbe Card */}
+                <div className="studio-popup-section" style={{ gap: '0.5rem' }}>
+                  <span className="popup-section-label">Design-Thema &amp; Akzentfarbe (13 Designs)</span>
+                  <div className="row gap-1" style={{ alignItems: 'center' }}>
                     <button
                       type="button"
                       className="btn-icon"
@@ -3937,7 +4306,7 @@ export const App: React.FC = () => {
                     </button>
                     <select
                       className="audio-select"
-                      style={{ flex: 1 }}
+                      style={{ flex: 1, minWidth: 0 }}
                       value={uiPrefs.theme}
                       onChange={(e) => selectThemeWithDefaultAccent(e.target.value as UiThemeMode)}
                     >
@@ -3964,36 +4333,29 @@ export const App: React.FC = () => {
                     >
                       <ChevronRight size={16} />
                     </button>
+                    <ColorDotPickerButton
+                      wheelSize={156}
+                      value={uiPrefs.accentHex || getThemeMeta(uiPrefs.theme).defaultAccentHex}
+                      onChange={(hex) => setUiPrefs((p) => ({ ...p, accentHex: hex }))}
+                      presets={ACCENT_PRESETS.map((ac) => ac.hex)}
+                      title="Akzentfarbe per Farbrad wählen"
+                      extraRight={
+                        <button
+                          type="button"
+                          className="ab-btn"
+                          onClick={() =>
+                            setUiPrefs((p) => ({
+                              ...p,
+                              accentHex: getThemeMeta(p.theme).defaultAccentHex,
+                            }))
+                          }
+                          title="Design-Standardfarbe wiederherstellen"
+                        >
+                          Standard
+                        </button>
+                      }
+                    />
                   </div>
-                </div>
-
-                {/* Akzentfarbe als Punkt-Icon -> Farbrad-Overlay in Echtzeit + Presets */}
-                <div className="studio-popup-section">
-                  <div className="row between wrap gap-1">
-                    <span className="popup-section-label">{t(uiPrefs.lang, 'sys.accentLabel')}</span>
-                  </div>
-                  <ColorDotPickerButton
-                    wheelSize={156}
-                    value={uiPrefs.accentHex || getThemeMeta(uiPrefs.theme).defaultAccentHex}
-                    onChange={(hex) => setUiPrefs((p) => ({ ...p, accentHex: hex }))}
-                    presets={ACCENT_PRESETS.map((ac) => ac.hex)}
-                    title="Akzentfarbe per Farbrad wählen"
-                    extraRight={
-                      <button
-                        type="button"
-                        className="ab-btn"
-                        onClick={() =>
-                          setUiPrefs((p) => ({
-                            ...p,
-                            accentHex: getThemeMeta(p.theme).defaultAccentHex,
-                          }))
-                        }
-                        title="Design-Standardfarbe wiederherstellen"
-                      >
-                        Standard
-                      </button>
-                    }
-                  />
                 </div>
 
                 {/* MIDI Geräte & Blättern */}
