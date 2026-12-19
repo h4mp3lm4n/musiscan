@@ -968,6 +968,8 @@ mod tests {
             is_grandstaff: true,
             bbox: [0.05, 0.2, 0.95, 0.85],
             visual_bar_count: 2,
+            visual_barline_xs: Vec::new(),
+            header_end_x: 0.1,
             system_group: 0,
             part_slot: 0,
             chunk_idx: 0,

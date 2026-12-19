@@ -49,12 +49,30 @@ import {
   MousePointer2,
   Bold,
   Italic,
+  GripHorizontal,
+  Edit3,
+  Save,
+  ArrowUp,
+  ArrowDown,
 } from 'lucide-react';
 import { api } from '../api';
 import { DEFAULT_ANNOTATION_LAYERS, MAX_ANNOTATION_LAYERS, forscoreStore } from '../browser/forscoreStore';
 import { t } from '../utils/i18n';
+import { detectVisualMeasureBoxesFromImage } from '../utils/scanMeasureBoxes';
+import {
+  deleteNoteFromMeasure,
+  insertNoteInMeasure,
+  listMeasureNotes,
+  modifyNoteInMeasure,
+  recognizeHandwrittenStroke,
+  yRatioToPitch,
+  type EditorAccidental,
+  type EditorDuration,
+  type EditorNoteInfo,
+} from '../utils/musicXmlEditor';
 import type { UiLanguage } from '../utils/uiTheme';
 import { KeyboardRoll, type PlaybackKeyHighlight } from './KeyboardRoll';
+import { ProcreateColorWheel } from './ProcreateColorWheel';
 import {
   GM_PROGRAM_BY_INSTRUMENT,
   loadMidiBindings,
@@ -134,15 +152,26 @@ const ScanBracketCameraSvg: React.FC<{ size?: number }> = ({ size = 17 }) => (
     strokeLinejoin="round"
     aria-hidden="true"
   >
-    <path d="M3 7V5a2 2 0 0 1 2-2h2" />
-    <path d="M17 3h2a2 2 0 0 1 2 2v2" />
-    <path d="M3 17v2a2 2 0 0 0 2 2h2" />
-    <path d="M7.5 10.5a1.5 1.5 0 0 1 1.5-1.5h1l1-1.3h3l1 1.3h1a1.5 1.5 0 0 1 1.5 1.5v4a1.5 1.5 0 0 1-1.5 1.5H9a1.5 1.5 0 0 1-1.5-1.5z" />
-    <circle cx="12.5" cy="12.5" r="1.6" />
-    <path d="M18.5 15.5v5" />
-    <path d="M16 18h5" />
+    <path d="M13 18H4a2 2 0 0 1-2-2V9a2 2 0 0 1 2-2h2.2l1.4-2h5.8l1.4 2H17a2 2 0 0 1 2 2v3" />
+    <circle cx="10.5" cy="12.5" r="3" />
+    <path d="M19 15v6" />
+    <path d="M16 18h6" />
   </svg>
 );
+
+function classicalTempoLabel(bpmVal: number): string {
+  if (bpmVal < 46) return 'Larghissimo';
+  if (bpmVal < 60) return 'Largo';
+  if (bpmVal < 66) return 'Larghetto';
+  if (bpmVal < 76) return 'Adagio';
+  if (bpmVal < 92) return 'Andante';
+  if (bpmVal < 108) return 'Moderato';
+  if (bpmVal < 120) return 'Allegretto';
+  if (bpmVal < 144) return 'Allegro';
+  if (bpmVal < 168) return 'Vivace';
+  if (bpmVal < 192) return 'Presto';
+  return 'Prestissimo';
+}
 
 const INSTRUMENT_GROUPS: { group: string; items: { id: InstrumentId; label: string }[] }[] = [
   {
@@ -588,11 +617,11 @@ export const ScorePreview: React.FC<ScorePreviewProps> = ({
   onOpenThemeMenu,
   onOpenDetails,
   onStartRecognizeCurrent,
-  onSaveMusicXml: _onSaveMusicXml,
+  onSaveMusicXml,
   onEditOriginalPage: _onEditOriginalPage,
   setlistNav = null,
   initialScanPageIdx = 0,
-  onDirtyChange: _onDirtyChange,
+  onDirtyChange,
   invertSheet = false,
   onToggleInvertSheet,
 }) => {
@@ -653,8 +682,66 @@ export const ScorePreview: React.FC<ScorePreviewProps> = ({
   const [chromeHidden, setChromeHidden] = useState(false);
   const [noXmlHint, setNoXmlHint] = useState(false);
   const [activePopup, setActivePopup] = useState<null | 'player' | 'metro' | 'pen'>(null);
+  const [markerDragPos, setMarkerDragPos] = useState<{ x: number; y: number }>({ x: 0, y: 0 });
+  const markerDragRef = useRef<{
+    startClientX: number;
+    startClientY: number;
+    origX: number;
+    origY: number;
+  } | null>(null);
   const [playerSubTab, setPlayerSubTab] = useState<'playback' | 'mixer' | 'practice'>('playback');
   const [showPitchPipe, setShowPitchPipe] = useState(false);
+
+  // SingStar-style persistent note pitch evaluation bars on MusicXML notes
+  const [pitchEvalHistory, setPitchEvalHistory] = useState<
+    Array<{
+      stepIndex: number;
+      xPx: number;
+      yPx: number;
+      widthPx: number;
+      status: 'in-tune' | 'near' | 'off';
+    }>
+  >([]);
+  const stepPosCacheRef = useRef<Map<number, { xPx: number; yPx: number }>>(new Map());
+  const pitchEvalMapRef = useRef<
+    Map<
+      number,
+      { stepIndex: number; xPx: number; yPx: number; widthPx: number; status: 'in-tune' | 'near' | 'off' }
+    >
+  >(new Map());
+
+  // Score Editor v1 states (Classic MuseScore + Handwriting)
+  const [editorActive, setEditorActive] = useState(false);
+  const [editorMode, setEditorMode] = useState<'classic' | 'handwriting'>('classic');
+  const [editorSubMode, setEditorSubMode] = useState<'input' | 'select'>('input');
+  const [editorToolbarCollapsed, setEditorToolbarCollapsed] = useState(false);
+  const [editorDur, setEditorDur] = useState<EditorDuration>('quarter');
+  const [editorDotted, setEditorDotted] = useState(false);
+  const [editorIsRest, setEditorIsRest] = useState(false);
+  const [editorAccidental, setEditorAccidental] = useState<EditorAccidental>(null);
+  const [editorTargetStaff] = useState<number>(1);
+  const [editedXml, setEditedXml] = useState<string | null>(null);
+  const [editorUndoStack, setEditorUndoStack] = useState<string[]>([]);
+  const [editorRedoStack, setEditorRedoStack] = useState<string[]>([]);
+  const [editorDirty, setEditorDirty] = useState(false);
+  const [editorSaving, setEditorSaving] = useState(false);
+  const [selectedEditNote, setSelectedEditNote] = useState<EditorNoteInfo | null>(null);
+  const [dragPreview, setDragPreview] = useState<{
+    clientX: number;
+    clientY: number;
+    measureNum: number;
+    staff: number;
+    step: string;
+    octave: number;
+    atNoteIndex?: number;
+  } | null>(null);
+  const editorDragRef = useRef<typeof dragPreview>(null);
+  const hwCanvasRef = useRef<HTMLCanvasElement | null>(null);
+  const hwStrokesRef = useRef<Array<Array<{ x: number; y: number }>>>([]);
+  const hwDrawingRef = useRef(false);
+  const [hwMeasureNum, setHwMeasureNum] = useState(1);
+  const [hwStaff, setHwStaff] = useState(1);
+  const [hwHasInk, setHwHasInk] = useState(false);
   const [practiceInputMode, setPracticeInputMode] = useState<'off' | 'mic' | 'midi'>('off');
   const [showKeyboardRoll, setShowKeyboardRoll] = useState(false);
   const [staffTracks, setStaffTracks] = useState<StaffTrackInfo[]>([]);
@@ -836,6 +923,75 @@ export const ScorePreview: React.FC<ScorePreviewProps> = ({
     setMeasureBoxes(projectId ? forscoreStore.getMeasureBoxes(projectId) : []);
   }, [projectId, cacheKey]);
 
+  // Automatically compute exact visual barline measureBoxes when none are stored (e.g. demo or legacy scans)
+  useEffect(() => {
+    if (
+      measureBoxes.length > 0 ||
+      totalMeasures <= 0 ||
+      originalPages.length === 0 ||
+      !rawXmlRef.current
+    ) {
+      return;
+    }
+    let cancelled = false;
+    const xmlStr = rawXmlRef.current;
+    // Extract measure numbers where a `<print new-system="yes"` starts a new row on the sheet
+    const sysBreaks: number[] = [];
+    const measureRegex = /<measure\b[^>]*number="(\d+)"[^>]*>([\s\S]*?)(?=<\/measure>)/gi;
+    let mMatch: RegExpExecArray | null;
+    while ((mMatch = measureRegex.exec(xmlStr)) !== null) {
+      const mNum = parseInt(mMatch[1], 10);
+      if (mNum === 1 || /<print\b[^>]*new-system="yes"/i.test(mMatch[2])) {
+        sysBreaks.push(mNum);
+      }
+    }
+
+    const run = async () => {
+      try {
+        const allBoxes: ScoreMeasureBox[] = [];
+        const pageCount = originalPages.length;
+        const perPage = Math.ceil(totalMeasures / pageCount);
+        for (let pIdx = 0; pIdx < pageCount; pIdx++) {
+          const mStart = pIdx * perPage + 1;
+          const mEnd = Math.min(totalMeasures, (pIdx + 1) * perPage);
+          const countForPage = Math.max(0, mEnd - mStart + 1);
+          if (countForPage === 0) break;
+          const pageBreaks = sysBreaks
+            .filter((b) => b >= mStart && b <= mEnd)
+            .map((b) => b - mStart + 1);
+          const detected = await detectVisualMeasureBoxesFromImage(
+            originalPages[pIdx].url,
+            countForPage,
+            pageBreaks.length > 0 ? pageBreaks : undefined
+          );
+          if (cancelled) return;
+          for (const b of detected) {
+            allBoxes.push({
+              pageIdx: pIdx,
+              measure: mStart + b.measure - 1,
+              x0: b.x0,
+              y0: b.y0,
+              x1: b.x1,
+              y1: b.y1,
+            });
+          }
+        }
+        if (!cancelled && allBoxes.length > 0) {
+          setMeasureBoxes(allBoxes);
+          if (projectId) {
+            forscoreStore.saveMeasureBoxes(projectId, allBoxes);
+          }
+        }
+      } catch {
+        // graceful fallback handled by activeScanMeasureBox
+      }
+    };
+    void run();
+    return () => {
+      cancelled = true;
+    };
+  }, [measureBoxes.length, originalPages, projectId, totalMeasures, displayMode]);
+
   useEffect(() => {
     return () => {
       micStopRef.current?.();
@@ -862,6 +1018,16 @@ export const ScorePreview: React.FC<ScorePreviewProps> = ({
     setActiveStroke(null);
     setHalfPageSplit(false);
     setNoXmlHint(false);
+    setEditedXml(null);
+    setEditorUndoStack([]);
+    setEditorRedoStack([]);
+    setEditorDirty(false);
+    onDirtyChange?.(false);
+    setSelectedEditNote(null);
+    setEditorActive(false);
+    pitchEvalMapRef.current.clear();
+    stepPosCacheRef.current.clear();
+    setPitchEvalHistory([]);
     {
       const nextLayers = projectId
         ? forscoreStore.getLayers(projectId)
@@ -1387,10 +1553,14 @@ export const ScorePreview: React.FC<ScorePreviewProps> = ({
 
     const renderScore = async () => {
       try {
-        const fetchUrl = musicXmlUrl.startsWith('blob:')
-          ? musicXmlUrl
-          : `${musicXmlUrl}?v=${encodeURIComponent(cacheKey)}`;
-        const rawXml = await api.fetchText(fetchUrl);
+        const rawXml =
+          editedXml !== null
+            ? editedXml
+            : await api.fetchText(
+                musicXmlUrl.startsWith('blob:')
+                  ? musicXmlUrl
+                  : `${musicXmlUrl}?v=${encodeURIComponent(cacheKey)}`
+              );
         const xmlText = sanitizeScoreXml(rawXml);
         rawXmlRef.current = xmlText;
         const beatsMatch = xmlText.match(/<beats>\s*(\d+)\s*<\/beats>/i);
@@ -1532,6 +1702,7 @@ export const ScorePreview: React.FC<ScorePreviewProps> = ({
 
         const { steps, maxBeats, maxMeasure } = extractStepsFromOsmd(osmd);
         stepsRef.current = steps;
+        stepPosCacheRef.current.clear();
         totalBeatsRef.current = maxBeats;
         setTotalBeats(maxBeats);
         setStepCount(steps.length);
@@ -1553,7 +1724,7 @@ export const ScorePreview: React.FC<ScorePreviewProps> = ({
     return () => {
       cancelled = true;
     };
-  }, [musicXmlUrl, cacheKey, displayMode]);
+  }, [musicXmlUrl, cacheKey, displayMode, editedXml]);
 
   useEffect(() => {
     if (osmdRef.current && musicXmlUrl && displayMode !== 'scan' && !loading && !error) {
@@ -2000,6 +2171,13 @@ export const ScorePreview: React.FC<ScorePreviewProps> = ({
         } else {
           moveOsmdCursorToStep(idx);
         }
+      }
+      const cel = cursor.cursorElement;
+      if (cel) {
+        stepPosCacheRef.current.set(idx, {
+          xPx: (cel.offsetLeft || 0) + 8,
+          yPx: Math.max(8, (cel.offsetTop || 14) - 8),
+        });
       }
     }
 
@@ -2886,6 +3064,302 @@ export const ScorePreview: React.FC<ScorePreviewProps> = ({
     return 'off';
   })();
 
+  // Record SingStar-style persistent note pitch bars above played/sung notes in MusicXML view
+  useEffect(() => {
+    if (!activePitchEval || !isPlaying || displayMode === 'scan') return;
+    const pos = stepPosCacheRef.current.get(currentStepIdx);
+    const curStep = stepsRef.current[currentStepIdx];
+    const nextStep = stepsRef.current[currentStepIdx + 1];
+    const nextPos = nextStep ? stepPosCacheRef.current.get(currentStepIdx + 1) : null;
+    if (!pos && !osmdRef.current?.cursor?.cursorElement) return;
+    const cel = osmdRef.current?.cursor?.cursorElement;
+    const xPx = pos?.xPx ?? (cel ? (cel.offsetLeft || 0) + 8 : 0);
+    const yPx = pos?.yPx ?? (cel ? Math.max(8, (cel.offsetTop || 14) - 8) : 12);
+    const stepDurBeats =
+      curStep && nextStep ? Math.max(0.25, nextStep.beat - curStep.beat) : 1;
+    const dx = nextPos && nextPos.xPx > xPx + 8 && Math.abs(nextPos.yPx - yPx) < 40
+      ? Math.min(54, Math.max(18, nextPos.xPx - xPx - 4))
+      : Math.min(44, Math.max(16, Math.round(stepDurBeats * 22)));
+    const prev = pitchEvalMapRef.current.get(currentStepIdx);
+    if (prev && prev.status === activePitchEval) return;
+    pitchEvalMapRef.current.set(currentStepIdx, {
+      stepIndex: currentStepIdx,
+      xPx,
+      yPx,
+      widthPx: dx,
+      status: activePitchEval,
+    });
+    if (pitchEvalMapRef.current.size > 260) {
+      const firstKey = pitchEvalMapRef.current.keys().next().value;
+      if (firstKey !== undefined) pitchEvalMapRef.current.delete(firstKey);
+    }
+    setPitchEvalHistory(Array.from(pitchEvalMapRef.current.values()));
+  }, [activePitchEval, currentStepIdx, displayMode, isPlaying]);
+
+  // Score Editor v1 XML mutation & touch-drag-release pitch placement
+  const applyXmlEdit = useCallback(
+    (nextXml: string) => {
+      const current = editedXml ?? rawXmlRef.current;
+      if (current && current !== nextXml) {
+        setEditorUndoStack((prev) => [...prev.slice(-24), current]);
+        setEditorRedoStack([]);
+      }
+      rawXmlRef.current = nextXml;
+      setEditedXml(nextXml);
+      setEditorDirty(true);
+      onDirtyChange?.(true);
+    },
+    [editedXml, onDirtyChange]
+  );
+
+  const handleUndoEditor = () => {
+    setEditorUndoStack((prev) => {
+      if (prev.length === 0) return prev;
+      const prevXml = prev[prev.length - 1];
+      const cur = editedXml ?? rawXmlRef.current;
+      if (cur) setEditorRedoStack((r) => [...r, cur]);
+      rawXmlRef.current = prevXml;
+      setEditedXml(prevXml);
+      const stillDirty = prev.length > 1;
+      setEditorDirty(stillDirty);
+      onDirtyChange?.(stillDirty);
+      return prev.slice(0, -1);
+    });
+  };
+
+  const handleRedoEditor = () => {
+    setEditorRedoStack((prev) => {
+      if (prev.length === 0) return prev;
+      const nextXml = prev[prev.length - 1];
+      const cur = editedXml ?? rawXmlRef.current;
+      if (cur) setEditorUndoStack((u) => [...u, cur]);
+      rawXmlRef.current = nextXml;
+      setEditedXml(nextXml);
+      setEditorDirty(true);
+      onDirtyChange?.(true);
+      return prev.slice(0, -1);
+    });
+  };
+
+  const handleSaveEditor = async () => {
+    if (!onSaveMusicXml || !rawXmlRef.current) return;
+    setEditorSaving(true);
+    try {
+      await onSaveMusicXml(rawXmlRef.current);
+      setEditorDirty(false);
+      onDirtyChange?.(false);
+      setEditorUndoStack([]);
+      setEditorRedoStack([]);
+    } finally {
+      setEditorSaving(false);
+    }
+  };
+
+  const handleCloseEditor = () => {
+    if (editorDirty && !window.confirm('Ungespeicherte Noten-Änderungen verwerfen?')) {
+      return;
+    }
+    if (editorDirty) {
+      setEditedXml(null);
+      setEditorDirty(false);
+      onDirtyChange?.(false);
+      setEditorUndoStack([]);
+      setEditorRedoStack([]);
+    }
+    setSelectedEditNote(null);
+    setEditorActive(false);
+  };
+
+  const hitTestEditorMeasure = (
+    clientX: number,
+    clientY: number
+  ): { measureNum: number; staff: number; yFrac: number; xFrac: number } | null => {
+    const osmd = osmdRef.current;
+    const container = containerRef.current;
+    if (!osmd || !container) return null;
+    const svg = container.querySelector('svg');
+    if (!svg) return null;
+    const svgRect = svg.getBoundingClientRect();
+    const clickX = clientX - svgRect.left;
+    const clickY = clientY - svgRect.top;
+    const unitPx = 10 * osmd.zoom;
+    const measureList = osmd.GraphicSheet?.MeasureList;
+    if (!measureList || measureList.length === 0) return null;
+
+    let bestM = -1;
+    let bestStaff = editorTargetStaff;
+    let bestDist = Infinity;
+    let bestYFrac = 0.5;
+    let bestXFrac = 0.5;
+
+    for (let mIdx = 0; mIdx < measureList.length; mIdx++) {
+      const staffMeasures = measureList[mIdx];
+      if (!staffMeasures) continue;
+      for (let sIdx = 0; sIdx < staffMeasures.length; sIdx++) {
+        const gm = staffMeasures[sIdx];
+        const bb = gm?.PositionAndShape;
+        if (!bb?.AbsolutePosition || !bb?.Size) continue;
+        const x0 = (bb.AbsolutePosition.x + (bb.BorderLeft ?? 0)) * unitPx;
+        const x1 = (bb.AbsolutePosition.x + (bb.BorderRight ?? bb.Size.width)) * unitPx;
+        const y0 = (bb.AbsolutePosition.y + (bb.BorderTop ?? 0)) * unitPx;
+        const y1 = (bb.AbsolutePosition.y + (bb.BorderBottom ?? bb.Size.height)) * unitPx;
+        const dx = clickX < x0 ? x0 - clickX : clickX > x1 ? clickX - x1 : 0;
+        const dy = clickY < y0 ? y0 - clickY : clickY > y1 ? clickY - y1 : 0;
+        const dist = dx + dy * 2;
+        if (dist < bestDist) {
+          bestDist = dist;
+          bestM = mIdx + 1;
+          bestStaff = sIdx + 1;
+          bestYFrac = Math.max(0, Math.min(1, (clickY - (y0 - 12)) / Math.max(24, y1 - y0 + 24)));
+          bestXFrac = Math.max(0, Math.min(0.99, (clickX - x0) / Math.max(12, x1 - x0)));
+        }
+      }
+    }
+    if (bestM < 1) return null;
+    return { measureNum: bestM, staff: bestStaff, yFrac: bestYFrac, xFrac: bestXFrac };
+  };
+
+  const handleEditorPointerDown = (e: React.PointerEvent<HTMLDivElement>) => {
+    if (!editorActive || editorMode !== 'classic' || displayMode !== 'score') return;
+    if ((e.target as HTMLElement)?.closest('button, input, select')) return;
+    const hit = hitTestEditorMeasure(e.clientX, e.clientY);
+    if (!hit) return;
+    setHwMeasureNum(hit.measureNum);
+
+    const curXml = editedXml ?? rawXmlRef.current;
+    if (!curXml) return;
+    const notesInM = listMeasureNotes(curXml, hit.measureNum);
+    const staffNotes = notesInM.filter((n) => n.staff === hit.staff && !n.isChord);
+
+    if (editorSubMode === 'select') {
+      if (staffNotes.length > 0) {
+        const pick =
+          staffNotes[Math.min(staffNotes.length - 1, Math.floor(hit.xFrac * staffNotes.length))];
+        setSelectedEditNote(pick);
+      } else if (notesInM.length > 0) {
+        const pick = notesInM[Math.min(notesInM.length - 1, Math.floor(hit.xFrac * notesInM.length))];
+        setSelectedEditNote(pick);
+      }
+      return;
+    }
+
+    // Input mode: release commits; dragging lets the user dial the exact pitch smoothly!
+    e.currentTarget.setPointerCapture(e.pointerId);
+    const pitch = yRatioToPitch(hit.yFrac, hit.staff);
+    const atNote =
+      staffNotes.length > 0
+        ? staffNotes[Math.min(staffNotes.length - 1, Math.floor(hit.xFrac * staffNotes.length))]
+        : undefined;
+    const preview = {
+      clientX: e.clientX,
+      clientY: e.clientY,
+      measureNum: hit.measureNum,
+      staff: hit.staff,
+      step: pitch.step,
+      octave: pitch.octave,
+      atNoteIndex: atNote?.isRest ? atNote.noteIndex : undefined,
+    };
+    editorDragRef.current = preview;
+    setDragPreview(preview);
+  };
+
+  const handleEditorPointerMove = (e: React.PointerEvent<HTMLDivElement>) => {
+    const active = editorDragRef.current;
+    if (!active) return;
+    const hit = hitTestEditorMeasure(e.clientX, e.clientY);
+    const yFrac = hit && hit.measureNum === active.measureNum ? hit.yFrac : undefined;
+    const deltaOctY = (active.clientY - e.clientY) / 140;
+    const computedFrac = yFrac ?? Math.max(0, Math.min(1, 0.5 - deltaOctY));
+    const pitch = yRatioToPitch(computedFrac, active.staff);
+    const next = {
+      ...active,
+      clientX: e.clientX,
+      clientY: e.clientY,
+      step: pitch.step,
+      octave: pitch.octave,
+    };
+    editorDragRef.current = next;
+    setDragPreview(next);
+  };
+
+  const handleEditorPointerUp = () => {
+    const active = editorDragRef.current;
+    if (!active) return;
+    editorDragRef.current = null;
+    setDragPreview(null);
+    const curXml = editedXml ?? rawXmlRef.current;
+    if (!curXml) return;
+    const nextXml = insertNoteInMeasure(curXml, active.measureNum, {
+      staff: active.staff,
+      step: active.step,
+      octave: active.octave,
+      alter: editorAccidental,
+      durationType: editorDur,
+      dotted: editorDotted,
+      isRest: editorIsRest,
+      atNoteIndex: active.atNoteIndex,
+    });
+    applyXmlEdit(nextXml);
+  };
+
+  const drawHwStrokesOnCanvas = () => {
+    const canvas = hwCanvasRef.current;
+    if (!canvas) return;
+    const ctx = canvas.getContext('2d');
+    if (!ctx) return;
+    const w = canvas.width;
+    const h = canvas.height;
+    ctx.clearRect(0, 0, w, h);
+    // Faint 5 staff guide lines
+    ctx.strokeStyle = 'rgba(100, 116, 139, 0.35)';
+    ctx.lineWidth = 1;
+    for (let i = 0; i < 5; i++) {
+      const y = Math.round(h * (0.25 + i * 0.125));
+      ctx.beginPath();
+      ctx.moveTo(8, y);
+      ctx.lineTo(w - 8, y);
+      ctx.stroke();
+    }
+    ctx.strokeStyle = '#0f172a';
+    ctx.lineWidth = 3;
+    ctx.lineCap = 'round';
+    ctx.lineJoin = 'round';
+    for (const st of hwStrokesRef.current) {
+      if (st.length < 2) continue;
+      ctx.beginPath();
+      ctx.moveTo(st[0].x, st[0].y);
+      for (let i = 1; i < st.length; i++) {
+        ctx.lineTo(st[i].x, st[i].y);
+      }
+      ctx.stroke();
+    }
+  };
+
+  const clearHwPad = () => {
+    hwStrokesRef.current = [];
+    setHwHasInk(false);
+    drawHwStrokesOnCanvas();
+  };
+
+  const commitHwInkToScore = () => {
+    const canvas = hwCanvasRef.current;
+    const curXml = editedXml ?? rawXmlRef.current;
+    if (!canvas || !curXml || hwStrokesRef.current.length === 0) return;
+    const res = recognizeHandwrittenStroke(hwStrokesRef.current, canvas.height);
+    const pitch = yRatioToPitch(res.yCenterFrac, hwStaff);
+    const nextXml = insertNoteInMeasure(curXml, Math.max(1, Math.min(totalMeasures || 999, hwMeasureNum)), {
+      staff: hwStaff,
+      step: pitch.step,
+      octave: pitch.octave,
+      alter: editorAccidental,
+      durationType: res.durationType,
+      dotted: res.dotted,
+      isRest: res.isRest,
+    });
+    applyXmlEdit(nextXml);
+    clearHwPad();
+  };
+
   const openLibraryAction = onOpenLibrary ?? onOpenProjectPicker;
 
   const selectedStampItem =
@@ -3151,8 +3625,402 @@ export const ScorePreview: React.FC<ScorePreviewProps> = ({
                   </span>
                 </>
               )}
+              {pitchEvalHistory.length > 0 && (
+                <button
+                  type="button"
+                  className="ab-btn"
+                  onClick={() => {
+                    pitchEvalMapRef.current.clear();
+                    setPitchEvalHistory([]);
+                  }}
+                  title="SingStar-Bewertungsbalken löschen"
+                >
+                  <RotateCcw size={11} /> Verlauf
+                </button>
+              )}
             </div>
           )}
+
+          {/* Collapsible Score Editor v1 Toolbar (Classic MuseScore Input/Select + Handwriting) */}
+          {editorActive && displayMode === 'score' && musicXmlUrl && (
+            <div className="editor-dock-bar">
+              <div className="editor-bar-row">
+                <div className="editor-tool-group">
+                  <div className="segmented">
+                    <button
+                      type="button"
+                      className={editorMode === 'classic' ? 'active' : ''}
+                      onClick={() => setEditorMode('classic')}
+                    >
+                      Klassisch
+                    </button>
+                    <button
+                      type="button"
+                      className={editorMode === 'handwriting' ? 'active' : ''}
+                      onClick={() => setEditorMode('handwriting')}
+                    >
+                      Handschrift
+                    </button>
+                  </div>
+                  <button
+                    type="button"
+                    className="btn-icon"
+                    onClick={() => setEditorToolbarCollapsed((c) => !c)}
+                    title={editorToolbarCollapsed ? 'Werkzeuge aufklappen' : 'Werkzeuge einklappen'}
+                  >
+                    <ChevronDown
+                      size={14}
+                      style={{
+                        transform: editorToolbarCollapsed ? 'rotate(180deg)' : 'none',
+                        transition: 'transform 0.15s ease',
+                      }}
+                    />
+                  </button>
+                </div>
+
+                <div className="editor-tool-group">
+                  <button
+                    type="button"
+                    className="btn btn-secondary btn-xs"
+                    disabled={editorUndoStack.length === 0}
+                    onClick={handleUndoEditor}
+                    title="Rückgängig"
+                  >
+                    <Undo2 size={13} />
+                  </button>
+                  <button
+                    type="button"
+                    className="btn btn-secondary btn-xs"
+                    disabled={editorRedoStack.length === 0}
+                    onClick={handleRedoEditor}
+                    title="Wiederholen"
+                  >
+                    ↷
+                  </button>
+                  {onSaveMusicXml && (
+                    <button
+                      type="button"
+                      className="btn btn-primary btn-xs"
+                      disabled={!editorDirty || editorSaving}
+                      onClick={() => void handleSaveEditor()}
+                      title="Änderungen speichern"
+                    >
+                      {editorSaving ? <Loader2 size={13} className="spin" /> : <Save size={13} />}{' '}
+                      <span className="hide-xs">Speichern</span>
+                    </button>
+                  )}
+                  <button
+                    type="button"
+                    className="btn-icon"
+                    onClick={handleCloseEditor}
+                    title="Editor schließen"
+                  >
+                    <X size={15} />
+                  </button>
+                </div>
+              </div>
+
+              {!editorToolbarCollapsed && editorMode === 'classic' && (
+                <>
+                  <div className="editor-bar-row">
+                    <div className="editor-tool-group">
+                      <div className="segmented">
+                        <button
+                          type="button"
+                          className={editorSubMode === 'input' ? 'active' : ''}
+                          onClick={() => {
+                            setEditorSubMode('input');
+                            setSelectedEditNote(null);
+                          }}
+                        >
+                          <PenTool size={12} /> Eingabe
+                        </button>
+                        <button
+                          type="button"
+                          className={editorSubMode === 'select' ? 'active' : ''}
+                          onClick={() => setEditorSubMode('select')}
+                        >
+                          <MousePointer2 size={12} /> Auswählen
+                        </button>
+                      </div>
+                      <button
+                        type="button"
+                        className={`ab-btn ${editorIsRest ? 'set' : ''}`}
+                        onClick={() => setEditorIsRest((v) => !v)}
+                        title="Zwischen Note & Pause umschalten"
+                      >
+                        {editorIsRest ? 'Pause' : '♩ Note'}
+                      </button>
+                      <button
+                        type="button"
+                        className={`ab-btn ${editorDotted ? 'set' : ''}`}
+                        onClick={() => setEditorDotted((v) => !v)}
+                        title="Punktiert"
+                      >
+                        • Punkt
+                      </button>
+                    </div>
+
+                    <div className="editor-tool-group">
+                      {(
+                        [
+                          { id: 'whole', label: '1/1' },
+                          { id: 'half', label: '1/2' },
+                          { id: 'quarter', label: '1/4' },
+                          { id: 'eighth', label: '1/8' },
+                          { id: '16th', label: '1/16' },
+                        ] as const
+                      ).map((d) => (
+                        <button
+                          key={d.id}
+                          type="button"
+                          className={`ab-btn ${editorDur === d.id ? 'loop-on' : ''}`}
+                          onClick={() => setEditorDur(d.id)}
+                        >
+                          {d.label}
+                        </button>
+                      ))}
+                    </div>
+
+                    <div className="editor-tool-group">
+                      {(
+                        [
+                          { id: null, label: 'Auto' },
+                          { id: 1, label: '♯' },
+                          { id: -1, label: '♭' },
+                          { id: 0, label: '♮' },
+                        ] as const
+                      ).map((acc) => (
+                        <button
+                          key={String(acc.id)}
+                          type="button"
+                          className={`ab-btn ${editorAccidental === acc.id ? 'set' : ''}`}
+                          onClick={() => setEditorAccidental(acc.id)}
+                        >
+                          {acc.label}
+                        </button>
+                      ))}
+                    </div>
+                  </div>
+
+                  {editorSubMode === 'select' && selectedEditNote && (
+                    <div className="editor-bar-row" style={{ paddingTop: '0.2rem', borderTop: '1px solid var(--border)' }}>
+                      <span className="tiny">
+                        Auswahl T.{selectedEditNote.measureNumber}:{' '}
+                        <strong>
+                          {selectedEditNote.isRest
+                            ? `Pause (${selectedEditNote.durationType})`
+                            : `${selectedEditNote.step ?? ''}${
+                                selectedEditNote.alter === 1 ? '♯' : selectedEditNote.alter === -1 ? '♭' : ''
+                              }${selectedEditNote.octave ?? ''} · ${selectedEditNote.durationType}${
+                                selectedEditNote.dotted ? '.' : ''
+                              }`}
+                        </strong>
+                      </span>
+                      <div className="editor-tool-group">
+                        {!selectedEditNote.isRest && (
+                          <>
+                            <button
+                              type="button"
+                              className="ab-btn set"
+                              onClick={() => {
+                                const cur = editedXml ?? rawXmlRef.current;
+                                if (!cur) return;
+                                const next = modifyNoteInMeasure(
+                                  cur,
+                                  selectedEditNote.measureNumber,
+                                  selectedEditNote.noteIndex,
+                                  { stepDelta: 1 }
+                                );
+                                applyXmlEdit(next);
+                              }}
+                              title="Tonhöhe erhöhen"
+                            >
+                              <ArrowUp size={13} />
+                            </button>
+                            <button
+                              type="button"
+                              className="ab-btn set"
+                              onClick={() => {
+                                const cur = editedXml ?? rawXmlRef.current;
+                                if (!cur) return;
+                                const next = modifyNoteInMeasure(
+                                  cur,
+                                  selectedEditNote.measureNumber,
+                                  selectedEditNote.noteIndex,
+                                  { stepDelta: -1 }
+                                );
+                                applyXmlEdit(next);
+                              }}
+                              title="Tonhöhe verringern"
+                            >
+                              <ArrowDown size={13} />
+                            </button>
+                            <button
+                              type="button"
+                              className="ab-btn"
+                              onClick={() => {
+                                const cur = editedXml ?? rawXmlRef.current;
+                                if (!cur) return;
+                                const nextAlter: EditorAccidental =
+                                  selectedEditNote.alter === 1
+                                    ? -1
+                                    : selectedEditNote.alter === -1
+                                      ? 0
+                                      : 1;
+                                const next = modifyNoteInMeasure(
+                                  cur,
+                                  selectedEditNote.measureNumber,
+                                  selectedEditNote.noteIndex,
+                                  { alter: nextAlter }
+                                );
+                                applyXmlEdit(next);
+                              }}
+                              title="Vorzeichen wechseln"
+                            >
+                              ♯/♭
+                            </button>
+                          </>
+                        )}
+                        <button
+                          type="button"
+                          className="ab-btn"
+                          onClick={() => {
+                            const cur = editedXml ?? rawXmlRef.current;
+                            if (!cur) return;
+                            const next = modifyNoteInMeasure(
+                              cur,
+                              selectedEditNote.measureNumber,
+                              selectedEditNote.noteIndex,
+                              { durationType: editorDur, dotted: !selectedEditNote.dotted }
+                            );
+                            applyXmlEdit(next);
+                          }}
+                          title="Ausgewählte Note punktieren"
+                        >
+                          • Punkt
+                        </button>
+                        <button
+                          type="button"
+                          className="ab-btn"
+                          style={{ color: 'var(--red)' }}
+                          onClick={() => {
+                            const cur = editedXml ?? rawXmlRef.current;
+                            if (!cur) return;
+                            const next = deleteNoteFromMeasure(
+                              cur,
+                              selectedEditNote.measureNumber,
+                              selectedEditNote.noteIndex
+                            );
+                            applyXmlEdit(next);
+                            setSelectedEditNote(null);
+                          }}
+                          title="Note in Pause wandeln / löschen"
+                        >
+                          <Trash2 size={13} />
+                        </button>
+                      </div>
+                    </div>
+                  )}
+
+                  {editorSubMode === 'input' && (
+                    <span className="tiny muted">
+                      Tippe auf eine Taktstelle und ziehe vertikal für die Tonhöhe – beim Loslassen wird die Note platziert.
+                    </span>
+                  )}
+                </>
+              )}
+
+              {!editorToolbarCollapsed && editorMode === 'handwriting' && (
+                <div className="editor-hw-pad-wrap">
+                  <div className="editor-bar-row">
+                    <div className="editor-tool-group">
+                      <span className="tiny muted">Ziel-Takt:</span>
+                      <button
+                        type="button"
+                        className="ab-btn"
+                        onClick={() => setHwMeasureNum((m) => Math.max(1, m - 1))}
+                      >
+                        −
+                      </button>
+                      <strong className="tiny">T.{hwMeasureNum}</strong>
+                      <button
+                        type="button"
+                        className="ab-btn"
+                        onClick={() => setHwMeasureNum((m) => Math.min(totalMeasures || 999, m + 1))}
+                      >
+                        +
+                      </button>
+                      {staffTracks.length >= 2 && (
+                        <button
+                          type="button"
+                          className="ab-btn set"
+                          onClick={() => setHwStaff((s) => (s === 1 ? 2 : 1))}
+                        >
+                          System {hwStaff}
+                        </button>
+                      )}
+                    </div>
+                    <div className="editor-tool-group">
+                      <button type="button" className="ab-btn" onClick={clearHwPad}>
+                        Leeren
+                      </button>
+                      <button
+                        type="button"
+                        className="btn btn-primary btn-xs"
+                        disabled={!hwHasInk}
+                        onClick={commitHwInkToScore}
+                      >
+                        <Check size={12} /> Übernehmen
+                      </button>
+                    </div>
+                  </div>
+                  <canvas
+                    ref={hwCanvasRef}
+                    className="editor-hw-canvas"
+                    width={520}
+                    height={112}
+                    onPointerDown={(e) => {
+                      e.preventDefault();
+                      e.currentTarget.setPointerCapture(e.pointerId);
+                      const r = e.currentTarget.getBoundingClientRect();
+                      const x = ((e.clientX - r.left) / r.width) * e.currentTarget.width;
+                      const y = ((e.clientY - r.top) / r.height) * e.currentTarget.height;
+                      hwDrawingRef.current = true;
+                      hwStrokesRef.current.push([{ x, y }]);
+                      setHwHasInk(true);
+                      drawHwStrokesOnCanvas();
+                    }}
+                    onPointerMove={(e) => {
+                      if (!hwDrawingRef.current) return;
+                      const r = e.currentTarget.getBoundingClientRect();
+                      const x = ((e.clientX - r.left) / r.width) * e.currentTarget.width;
+                      const y = ((e.clientY - r.top) / r.height) * e.currentTarget.height;
+                      const cur = hwStrokesRef.current[hwStrokesRef.current.length - 1];
+                      if (cur) cur.push({ x, y });
+                      drawHwStrokesOnCanvas();
+                    }}
+                    onPointerUp={() => {
+                      hwDrawingRef.current = false;
+                    }}
+                    onPointerCancel={() => {
+                      hwDrawingRef.current = false;
+                    }}
+                  />
+                </div>
+              )}
+            </div>
+          )}
+        </div>
+      )}
+
+      {dragPreview && (
+        <div
+          className="editor-pitch-preview"
+          style={{ left: dragPreview.clientX, top: dragPreview.clientY }}
+        >
+          {editorIsRest ? 'Pause' : `${dragPreview.step}${dragPreview.octave}`} · {editorDur}
+          {editorDotted ? '.' : ''}
         </div>
       )}
 
@@ -3160,7 +4028,7 @@ export const ScorePreview: React.FC<ScorePreviewProps> = ({
       <div
         className={`stage-body ${displayMode === 'split' ? 'is-split' : ''}`}
         onClick={(e) => {
-          if (drawTool !== 'off') return;
+          if (drawTool !== 'off' || editorActive) return;
           const el = e.target as HTMLElement | null;
           if (!el) return;
           if (el.closest('button, input, select, a, .jump-link-pill')) return;
@@ -3404,9 +4272,35 @@ export const ScorePreview: React.FC<ScorePreviewProps> = ({
               <div
                 ref={containerRef}
                 className="osmd-container clickable-score"
-                onClick={handleScoreClick}
-                title="Auf eine beliebige Note / Takt tippen, um den Abspielbalken dorthin zu setzen"
+                onClick={(e) => {
+                  if (!editorActive) handleScoreClick(e);
+                }}
+                onPointerDown={handleEditorPointerDown}
+                onPointerMove={handleEditorPointerMove}
+                onPointerUp={handleEditorPointerUp}
+                onPointerCancel={handleEditorPointerUp}
+                style={editorActive && editorMode === 'classic' ? { touchAction: 'none' } : undefined}
+                title={
+                  editorActive
+                    ? 'Tippen & vertikal ziehen zum Platzieren von Noten (Loslassen bestätigt)'
+                    : 'Auf eine beliebige Note / Takt tippen, um den Abspielbalken dorthin zu setzen'
+                }
               />
+              {pitchEvalHistory.length > 0 && (
+                <div className="singstar-overlay-layer" aria-hidden="true">
+                  {pitchEvalHistory.map((ev) => (
+                    <div
+                      key={ev.stepIndex}
+                      className={`singstar-timeline-bar is-${ev.status}`}
+                      style={{
+                        left: `${ev.xPx}px`,
+                        top: `${ev.yPx}px`,
+                        width: `${ev.widthPx}px`,
+                      }}
+                    />
+                  ))}
+                </div>
+              )}
               {activePitchEval &&
                 osmdRef.current?.cursor?.cursorElement &&
                 (isPlaying || isPaused) && (
@@ -3478,8 +4372,8 @@ export const ScorePreview: React.FC<ScorePreviewProps> = ({
         )}
       </div>
 
-      {/* Consistent Blurred Studio Overlay Modal for Playback, Metronom & Notizen */}
-      {!chromeHidden && activePopup !== null && (
+      {/* Consistent Blurred Studio Overlay Modal for Playback & Metronome */}
+      {!chromeHidden && (activePopup === 'player' || activePopup === 'metro') && (
         <div
           className="studio-sheet-backdrop"
           onClick={() => setActivePopup(null)}
@@ -4142,30 +5036,117 @@ export const ScorePreview: React.FC<ScorePreviewProps> = ({
                   </div>
                 </div>
                 <div className="studio-sheet-body">
-                  <div className="bpm-control-lg">
-                    <div style={{ flex: 1, display: 'flex', flexDirection: 'column', gap: '0.4rem' }}>
-                      <div className="row between">
-                        <span className="tiny muted">Tempo</span>
-                        <span className="bpm-value-badge">{bpm} BPM</span>
-                      </div>
-                      <input
-                        type="range"
-                        className="bpm-slider-lg"
-                        min={40}
-                        max={220}
-                        step={1}
-                        value={bpm}
-                        onChange={(e) => setBpm(parseInt(e.target.value, 10))}
-                      />
+                  {/* Circular BPM Dial (-135deg .. +135deg) with Centered Large TAP Button */}
+                  <div className="metro-rotary-wrap">
+                    <div className="metro-dial-box">
+                      {(() => {
+                        const minBpm = 40;
+                        const maxBpm = 220;
+                        const norm = (Math.max(minBpm, Math.min(maxBpm, bpm)) - minBpm) / (maxBpm - minBpm);
+                        const startAngle = 135;
+                        const sweepDeg = 270;
+                        const curAngle = startAngle + norm * sweepDeg;
+                        const rad = (deg: number) => (deg * Math.PI) / 180;
+                        const r = 74;
+                        const cx = 87;
+                        const cy = 87;
+                        const arcPt = (deg: number) => ({
+                          x: cx + r * Math.cos(rad(deg)),
+                          y: cy + r * Math.sin(rad(deg)),
+                        });
+                        const p0 = arcPt(startAngle);
+                        const pEnd = arcPt(startAngle + sweepDeg);
+                        const pCur = arcPt(curAngle);
+                        const updateFromPointer = (clientX: number, clientY: number, el: SVGSVGElement) => {
+                          const rect = el.getBoundingClientRect();
+                          const dx = clientX - (rect.left + rect.width / 2);
+                          const dy = clientY - (rect.top + rect.height / 2);
+                          let deg = (Math.atan2(dy, dx) * 180) / Math.PI;
+                          if (deg < 0) deg += 360;
+                          // Map bottom-left gap [45..135] away: clockwise from 135deg through 360 -> 0..45
+                          let rel = deg - startAngle;
+                          if (rel < 0) rel += 360;
+                          if (rel > sweepDeg) {
+                            rel = rel < sweepDeg + 45 ? sweepDeg : 0;
+                          }
+                          const nextVal = Math.round(minBpm + (rel / sweepDeg) * (maxBpm - minBpm));
+                          setBpm(Math.max(minBpm, Math.min(maxBpm, nextVal)));
+                        };
+                        return (
+                          <svg
+                            viewBox="0 0 174 174"
+                            className="metro-dial-svg"
+                            onPointerDown={(e) => {
+                              e.preventDefault();
+                              e.currentTarget.setPointerCapture(e.pointerId);
+                              updateFromPointer(e.clientX, e.clientY, e.currentTarget);
+                            }}
+                            onPointerMove={(e) => {
+                              if (e.buttons === 0 && e.pointerType === 'mouse') return;
+                              if (e.currentTarget.hasPointerCapture(e.pointerId)) {
+                                updateFromPointer(e.clientX, e.clientY, e.currentTarget);
+                              }
+                            }}
+                          >
+                            <path
+                              d={`M ${p0.x} ${p0.y} A ${r} ${r} 0 1 1 ${pEnd.x} ${pEnd.y}`}
+                              fill="none"
+                              stroke="var(--border)"
+                              strokeWidth="12"
+                              strokeLinecap="round"
+                            />
+                            <path
+                              d={`M ${p0.x} ${p0.y} A ${r} ${r} 0 ${norm * sweepDeg > 180 ? 1 : 0} 1 ${pCur.x} ${pCur.y}`}
+                              fill="none"
+                              stroke="var(--sky)"
+                              strokeWidth="12"
+                              strokeLinecap="round"
+                            />
+                            <circle
+                              cx={pCur.x}
+                              cy={pCur.y}
+                              r="9"
+                              fill="#ffffff"
+                              stroke="var(--sky)"
+                              strokeWidth="3"
+                            />
+                          </svg>
+                        );
+                      })()}
+                      <button
+                        type="button"
+                        className="metro-tap-center"
+                        onClick={handleTapTempo}
+                        title="Tempo antippen (TAP)"
+                      >
+                        <span className="metro-tap-bpm">{bpm}</span>
+                        <span className="metro-tap-sub">TAP · BPM</span>
+                      </button>
                     </div>
-                    <button type="button" className="tap-circle-btn" onClick={handleTapTempo}>
-                      TAP
-                    </button>
+
+                    <div className="metro-tempo-meta">
+                      <span className="popup-section-label">Tempo &amp; Charakter</span>
+                      <span className="metro-tempo-term">{classicalTempoLabel(bpm)}</span>
+                      <div className="row gap-1">
+                        <button type="button" className="ab-btn" onClick={() => setBpm((b) => Math.max(40, b - 5))}>
+                          −5
+                        </button>
+                        <button type="button" className="ab-btn" onClick={() => setBpm((b) => Math.max(40, b - 1))}>
+                          −1
+                        </button>
+                        <button type="button" className="ab-btn" onClick={() => setBpm((b) => Math.min(220, b + 1))}>
+                          +1
+                        </button>
+                        <button type="button" className="ab-btn" onClick={() => setBpm((b) => Math.min(220, b + 5))}>
+                          +5
+                        </button>
+                      </div>
+                    </div>
                   </div>
 
-                  <div className="row gap-2 wrap">
-                    <span className="tiny muted">Modus:</span>
-                    <div className="segmented">
+                  <div className="studio-popup-section">
+                    <span className="popup-section-label">Metronom-Modus &amp; Takt-1</span>
+                    <div className="segmented" style={{ width: '100%' }}>
                       {(
                         [
                           { id: 'off', label: 'Aus' },
@@ -4184,110 +5165,124 @@ export const ScorePreview: React.FC<ScorePreviewProps> = ({
                         </button>
                       ))}
                     </div>
-                  </div>
 
-                  <div className="row gap-2 wrap">
-                    <button
-                      type="button"
-                      className={`btn btn-secondary btn-xs ${metronomeAccentOn ? 'active-chip' : ''}`}
-                      onClick={() => setMetronomeAccentOn((v) => !v)}
-                    >
-                      Akzent auf 1
-                    </button>
-                    <button
-                      type="button"
-                      className={`btn btn-secondary btn-xs ${metronomeOn ? 'active-chip' : ''}`}
-                      onClick={() => setMetronomeOn((v) => !v)}
-                    >
-                      <MetronomeSvg size={14} /> {t(lang, 'metro.onPlay')}
-                    </button>
-                    <button
-                      type="button"
-                      className={`btn btn-secondary btn-xs ${metronomeOnlyRunning ? 'active-chip' : ''}`}
-                      onClick={toggleMetronomeOnly}
-                    >
-                      <MetronomeSvg size={14} /> {metronomeOnlyRunning ? 'Solo AN' : t(lang, 'metro.solo')}
-                    </button>
-                    {metronomeOn && (
-                      <>
-                        <button
-                          type="button"
-                          className={`btn btn-secondary btn-xs ${countInOn ? 'active-chip' : ''}`}
-                          onClick={() => setCountInOn((v) => !v)}
-                        >
-                          {t(lang, 'metro.countIn')}
-                        </button>
-                        {countInOn && (
+                    <div className="studio-popup-row-spaced">
+                      <button
+                        type="button"
+                        className={`btn btn-secondary btn-xs ${metronomeAccentOn ? 'active-chip' : ''}`}
+                        onClick={() => setMetronomeAccentOn((v) => !v)}
+                      >
+                        Akzent auf 1
+                      </button>
+                      <button
+                        type="button"
+                        className={`btn btn-secondary btn-xs ${metronomeOn ? 'active-chip' : ''}`}
+                        onClick={() => setMetronomeOn((v) => !v)}
+                      >
+                        <MetronomeSvg size={14} /> {t(lang, 'metro.onPlay')}
+                      </button>
+                      <button
+                        type="button"
+                        className={`btn btn-secondary btn-xs ${metronomeOnlyRunning ? 'active-chip' : ''}`}
+                        onClick={toggleMetronomeOnly}
+                      >
+                        <MetronomeSvg size={14} /> {metronomeOnlyRunning ? 'Solo AN' : t(lang, 'metro.solo')}
+                      </button>
+                      {metronomeOn && (
+                        <>
                           <button
                             type="button"
-                            className="ab-btn set"
-                            onClick={() => setCountInBars((b) => (b === 1 ? 2 : 1))}
+                            className={`btn btn-secondary btn-xs ${countInOn ? 'active-chip' : ''}`}
+                            onClick={() => setCountInOn((v) => !v)}
                           >
-                            {countInBars}T
+                            {t(lang, 'metro.countIn')}
                           </button>
-                        )}
-                      </>
-                    )}
+                          {countInOn && (
+                            <button
+                              type="button"
+                              className="ab-btn set"
+                              onClick={() => setCountInBars((b) => (b === 1 ? 2 : 1))}
+                            >
+                              {countInBars}T
+                            </button>
+                          )}
+                        </>
+                      )}
+                    </div>
                   </div>
 
                   {(metronomeMode === 'visual' || metronomeMode === 'combo') && (
-                    <div className="row gap-2 wrap">
-                      <span className="tiny muted">Blitzfarbe:</span>
-                      <div className="color-wheel-wrap" title="Blitzfarbe frei wählen">
-                        <input
-                          type="color"
-                          className="color-wheel-input"
-                          value={metronomeVisualColor}
-                          onChange={(e) => setMetronomeVisualColor(e.target.value)}
-                          aria-label="Blitzfarbe"
-                        />
-                      </div>
-                      {METRONOME_COLORS.map((c) => (
-                        <button
-                          key={c}
-                          type="button"
-                          onClick={() => setMetronomeVisualColor(c)}
-                          style={{
-                            width: 22,
-                            height: 22,
-                            borderRadius: '50%',
-                            backgroundColor: c,
-                            border:
-                              metronomeVisualColor === c
-                                ? '2.5px solid #fff'
-                                : '1px solid rgba(148,163,184,0.45)',
-                            cursor: 'pointer',
-                          }}
-                          aria-label={`Metronomfarbe ${c}`}
-                        />
-                      ))}
-                    </div>
+                    <ProcreateColorWheel
+                      size={138}
+                      label="Visuelle Blitzfarbe"
+                      value={metronomeVisualColor}
+                      onChange={(hex) => setMetronomeVisualColor(hex)}
+                      presets={[...METRONOME_COLORS]}
+                    />
                   )}
                 </div>
               </>
             )}
+          </div>
+        </div>
+      )}
 
-            {activePopup === 'pen' && projectId && (
-              <>
-                <div className="studio-sheet-header">
-                  <strong className="row gap-2">
-                    <PenTool size={17} className="text-sky" /> Notizen &amp; Ebenen ({activeLayerName})
-                  </strong>
-                  <button
-                    type="button"
-                    className="btn-icon"
-                    onClick={() => {
-                      setDrawTool('off');
-                      setSelectedAnn(null);
-                      setActivePopup(null);
-                    }}
-                    title="Schließen"
-                  >
-                    <X size={16} />
-                  </button>
-                </div>
-
-                <div className="studio-sheet-body">
+      {/* Freely Draggable Compact Floating Marker & Notes Overlay (non-blocking while annotating) */}
+      {!chromeHidden && activePopup === 'pen' && projectId && (
+        <div
+          className="floating-marker-overlay"
+          style={{
+            transform: `translate3d(${markerDragPos.x}px, ${markerDragPos.y}px, 0)`,
+          }}
+          role="dialog"
+          aria-label="Marker & Notizen"
+        >
+          <div
+            className="floating-drag-handle"
+            onPointerDown={(e) => {
+              if ((e.target as HTMLElement)?.closest('button')) return;
+              e.currentTarget.setPointerCapture(e.pointerId);
+              markerDragRef.current = {
+                startClientX: e.clientX,
+                startClientY: e.clientY,
+                origX: markerDragPos.x,
+                origY: markerDragPos.y,
+              };
+            }}
+            onPointerMove={(e) => {
+              const d = markerDragRef.current;
+              if (!d) return;
+              const dx = e.clientX - d.startClientX;
+              const dy = e.clientY - d.startClientY;
+              setMarkerDragPos({
+                x: Math.max(-40, Math.min(window.innerWidth - 180, d.origX + dx)),
+                y: Math.max(-window.innerHeight + 180, Math.min(80, d.origY + dy)),
+              });
+            }}
+            onPointerUp={() => {
+              markerDragRef.current = null;
+            }}
+            onPointerCancel={() => {
+              markerDragRef.current = null;
+            }}
+          >
+            <strong className="row gap-1 tiny">
+              <GripHorizontal size={15} className="text-sky" /> Marker ({activeLayerName})
+            </strong>
+            <button
+              type="button"
+              className="btn-icon"
+              onClick={() => {
+                setDrawTool('off');
+                setSelectedAnn(null);
+                setActivePopup(null);
+              }}
+              title="Schließen"
+            >
+              <X size={15} />
+            </button>
+          </div>
+          <div className="floating-marker-body">
                   <div className="row gap-1 wrap">
                     <button
                       type="button"
@@ -4342,46 +5337,18 @@ export const ScorePreview: React.FC<ScorePreviewProps> = ({
                     </button>
                   </div>
 
-                  {/* Color Picker Row */}
-                  <div className="row gap-2 wrap">
-                    <span className="tiny muted">Farbe:</span>
-                    <div className="color-wheel-wrap" title="Freie Farbe wählen">
-                      <input
-                        type="color"
-                        className="color-wheel-input"
-                        value={drawColor}
-                        onChange={(e) => {
-                          setDrawColor(e.target.value);
-                          if (selectedAnn?.kind === 'stamp') updateSelectedStamp({ color: e.target.value });
-                          if (selectedAnn?.kind === 'stroke') updateSelectedStroke({ color: e.target.value });
-                        }}
-                        aria-label="Zeichenfarbe"
-                      />
-                    </div>
-                    {['#ef4444', '#38bdf8', '#22c55e', '#facc15', '#a855f7', '#0f172a'].map((c) => (
-                      <button
-                        key={c}
-                        type="button"
-                        onClick={() => {
-                          setDrawColor(c);
-                          if (selectedAnn?.kind === 'stamp') updateSelectedStamp({ color: c });
-                          if (selectedAnn?.kind === 'stroke') updateSelectedStroke({ color: c });
-                        }}
-                        style={{
-                          width: 22,
-                          height: 22,
-                          borderRadius: '50%',
-                          backgroundColor: c,
-                          border:
-                            drawColor.toLowerCase() === c.toLowerCase()
-                              ? '2.5px solid var(--sky)'
-                              : '1px solid rgba(148,163,184,0.5)',
-                          cursor: 'pointer',
-                        }}
-                        aria-label={`Farbe ${c}`}
-                      />
-                    ))}
-                  </div>
+                  {/* Procreate-Style Color Wheel */}
+                  <ProcreateColorWheel
+                    size={132}
+                    label="Stift- / Markerfarbe"
+                    value={drawColor}
+                    onChange={(hex) => {
+                      setDrawColor(hex);
+                      if (selectedAnn?.kind === 'stamp') updateSelectedStamp({ color: hex });
+                      if (selectedAnn?.kind === 'stroke') updateSelectedStroke({ color: hex });
+                    }}
+                    presets={['#ef4444', '#38bdf8', '#22c55e', '#facc15', '#a855f7', '#0f172a']}
+                  />
 
                   {(drawTool === 'pen' || drawTool === 'highlight') && (
                     <div className="row gap-2">
@@ -4711,9 +5678,6 @@ export const ScorePreview: React.FC<ScorePreviewProps> = ({
                     </div>
                   </div>
                 </div>
-              </>
-            )}
-          </div>
         </div>
       )}
 
@@ -4773,7 +5737,7 @@ export const ScorePreview: React.FC<ScorePreviewProps> = ({
             <button
               type="button"
               className={`dock-btn ${
-                activePopup === 'player' || activePopup === 'metro' || micActive || practiceInputMode === 'midi' || metronomeOnlyRunning
+                activePopup === 'player' || micActive || practiceInputMode === 'midi'
                   ? 'active'
                   : ''
               }`}
@@ -4782,11 +5746,39 @@ export const ScorePreview: React.FC<ScorePreviewProps> = ({
             >
               <SlidersHorizontal size={17} />
             </button>
+            <button
+              type="button"
+              className={`dock-btn ${
+                activePopup === 'metro' || metronomeOn || metronomeOnlyRunning ? 'active' : ''
+              }`}
+              onClick={() => toggleStudioPopup('metro')}
+              title={t(lang, 'dock.metronome')}
+            >
+              <MetronomeSvg size={18} />
+            </button>
+            {musicXmlUrl && (
+              <button
+                type="button"
+                className={`dock-btn ${editorActive ? 'active' : ''}`}
+                onClick={() => {
+                  setActivePopup(null);
+                  setDrawTool('off');
+                  setDisplayMode('score');
+                  setEditorActive((v) => !v);
+                }}
+                title="Noten-Editor (Klassisch & Handschrift)"
+              >
+                <Edit3 size={17} />
+              </button>
+            )}
             {projectId && (
               <button
                 type="button"
                 className={`dock-btn ${activePopup === 'pen' || drawTool !== 'off' ? 'active' : ''}`}
-                onClick={() => toggleStudioPopup('pen')}
+                onClick={() => {
+                  setEditorActive(false);
+                  toggleStudioPopup('pen');
+                }}
                 title={t(lang, 'dock.pen')}
               >
                 <PenTool size={17} />

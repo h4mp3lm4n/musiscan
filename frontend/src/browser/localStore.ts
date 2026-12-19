@@ -140,8 +140,34 @@ function invalidateBlobUrl(blobKey: string): void {
   }
 }
 
+const DEMO_CHOPIN_FIX_FLAG = 'musiscan_demo_chopin_44_v1';
+
 async function ensureDemoSeeded(): Promise<void> {
-  if (localStorage.getItem(SEEDED_FLAG)) return;
+  if (localStorage.getItem(SEEDED_FLAG)) {
+    if (!localStorage.getItem(DEMO_CHOPIN_FIX_FLAG)) {
+      try {
+        const chopin = await idbGet<ProjectInfo>(STORE_PROJECTS, 'demo-chopin-28-4');
+        if (chopin && chopin.pages.length > 0) {
+          const res = await fetch('./demo/chopin_op28_4.musicxml');
+          if (res.ok) {
+            const xmlText = await res.text();
+            const xmlBlob = new Blob([xmlText], {
+              type: 'application/vnd.recordare.musicxml+xml',
+            });
+            const pageId = chopin.pages[0].id;
+            await idbPut(STORE_BLOBS, xmlBlob, `xml:${chopin.id}:${pageId}`);
+            await idbPut(STORE_BLOBS, xmlBlob, `merged_xml:${chopin.id}`);
+            invalidateBlobUrl(`xml:${chopin.id}:${pageId}`);
+            invalidateBlobUrl(`merged_xml:${chopin.id}`);
+          }
+        }
+        localStorage.setItem(DEMO_CHOPIN_FIX_FLAG, '1');
+      } catch {
+        // ignore if offline
+      }
+    }
+    return;
+  }
 
   const demoSpecs: Array<{
     id: string;

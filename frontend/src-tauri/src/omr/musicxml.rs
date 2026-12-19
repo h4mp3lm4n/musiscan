@@ -342,12 +342,52 @@ fn split_mixed_chords(groups: Vec<SymbolChord>) -> Vec<SymbolChord> {
     result
 }
 
-/// On a piano grand staff (2 staves, >= 2 systems), fixes a clipped left margin where a time
-/// signature like `2/4` at the edge of System 1 (or any single system) is misread as a rare
-/// C-clef (`clef_C1..C5`) while the rest of the page consistently starts with `clef_G2` / `clef_F4`.
-fn normalize_grandstaff_clefs(symbols: &mut [EncodedSymbol], has_two_staves: bool) {
+/// Normalizes common-time `C` (`timeSignature/c`) and misread opening `timeSignature/2`
+/// (commonly triggered by common-time `C` or cut-time in romantic piano works like Chopin Op. 28)
+/// to `timeSignature/4` (4/4) when the musical texture clearly moves in quarter/eighth subdivisions.
+fn normalize_common_time_signatures(symbols: &mut [EncodedSymbol]) {
+    let mut quarter_or_shorter = 0usize;
+    let mut half_or_longer = 0usize;
+    for s in symbols.iter_mut() {
+        if s.rhythm == "timeSignature/c" || s.rhythm == "timeSignature/C" {
+            s.rhythm = "timeSignature/4".into();
+        }
+        if s.rhythm.starts_with("note_4")
+            || s.rhythm.starts_with("note_8")
+            || s.rhythm.starts_with("note_16")
+        {
+            quarter_or_shorter += 1;
+        } else if s.rhythm.starts_with("note_1") || s.rhythm.starts_with("note_2") {
+            half_or_longer += 1;
+        }
+    }
+    if quarter_or_shorter >= 8 && quarter_or_shorter >= half_or_longer * 3 {
+        // Convert opening (pre-first-modulation) timeSignature/2 to 4/4
+        for s in symbols.iter_mut() {
+            if s.rhythm == "timeSignature/2" {
+                s.rhythm = "timeSignature/4".into();
+            } else if s.rhythm.starts_with("timeSignature/") {
+                break;
+            }
+        }
+    }
+}
+
+/// On a piano grand staff (2 staves), normalizes spurious Bass-clef variants (`clef_F3`, `clef_F5`
+/// -> `clef_F4`), replaces clipped/outlier system-start clefs (e.g. `clef_C*` from `2/4`, or isolated
+/// single-system clef hallucinations when the page overwhelmingly agrees on `clef_G2`/`clef_F4`),
+/// and strips redundant mid-system clef hallucinations on `staff 2` / `staff 1` (e.g. Takt 16 ledger
+/// lines confusing the Bass clef).
+fn normalize_grandstaff_clefs(symbols: &mut Vec<EncodedSymbol>, has_two_staves: bool) {
     if !has_two_staves {
         return;
+    }
+
+    // Standardize baritone/sub-bass F-clef variants on staff 2 to standard F4 bass clef
+    for s in symbols.iter_mut() {
+        if staff_of(s) == 2 && (s.rhythm == "clef_F3" || s.rhythm == "clef_F5") {
+            s.rhythm = "clef_F4".into();
+        }
     }
 
     // Split symbol indices into systems delimited by `newline`
@@ -364,50 +404,132 @@ fn normalize_grandstaff_clefs(symbols: &mut [EncodedSymbol], has_two_staves: boo
     if start < symbols.len() {
         sys_ranges.push((start, symbols.len()));
     }
-    if sys_ranges.len() < 2 {
+    if sys_ranges.is_empty() {
         return;
     }
 
-    // For each staff (1 = upper, 2 = lower), find the initial clef index in each system
-    // (occurring before the first note/rest in that system).
-    for target_staff in [1u8, 2u8] {
-        let mut initial_clefs: Vec<Option<(usize, String)>> = Vec::with_capacity(sys_ranges.len());
-        let mut non_c_counts: HashMap<String, usize> = HashMap::new();
+    // 1. Align system-start clefs across all systems (>= 2 systems)
+    if sys_ranges.len() >= 2 {
+        for target_staff in [1u8, 2u8] {
+            let mut initial_clefs: Vec<Option<(usize, String)>> =
+                Vec::with_capacity(sys_ranges.len());
+            let mut non_c_counts: HashMap<String, usize> = HashMap::new();
 
-        for &(s0, s1) in &sys_ranges {
-            let mut found: Option<(usize, String)> = None;
-            for idx in s0..s1 {
-                let sym = &symbols[idx];
-                if sym.is_note_or_rest() {
-                    break;
+            for &(s0, s1) in &sys_ranges {
+                let mut found: Option<(usize, String)> = None;
+                for idx in s0..s1 {
+                    let sym = &symbols[idx];
+                    if sym.is_note_or_rest() {
+                        break;
+                    }
+                    if sym.rhythm.starts_with("clef_") && staff_of(sym) == target_staff {
+                        if found.is_none() {
+                            found = Some((idx, sym.rhythm.clone()));
+                            if !sym.rhythm.starts_with("clef_C") {
+                                *non_c_counts.entry(sym.rhythm.clone()).or_insert(0) += 1;
+                            }
+                        }
+                    }
                 }
-                if sym.rhythm.starts_with("clef_") && staff_of(sym) == target_staff {
-                    if found.is_none() {
-                        found = Some((idx, sym.rhythm.clone()));
-                        if !sym.rhythm.starts_with("clef_C") {
-                            *non_c_counts.entry(sym.rhythm.clone()).or_insert(0) += 1;
+                initial_clefs.push(found);
+            }
+
+            let Some((dominant_clef, dom_count)) =
+                non_c_counts.into_iter().max_by_key(|(_, c)| *c)
+            else {
+                continue;
+            };
+
+            // Require clear consensus on the page (>= 2 systems and >= 50% of systems)
+            if dom_count >= 2 && dom_count * 2 >= sys_ranges.len() {
+                for entry in initial_clefs.into_iter().flatten() {
+                    let (idx, clef_name) = entry;
+                    // Fix C-clef misreads on any staff, and also isolated outlier system-start clefs
+                    // (e.g. a lone `clef_G2` on Bass staff 2 when >= 60% of systems start with `clef_F4`)
+                    if clef_name.starts_with("clef_C")
+                        || (target_staff == 2
+                            && clef_name != dominant_clef
+                            && dom_count * 5 >= sys_ranges.len() * 3)
+                    {
+                        symbols[idx].rhythm = dominant_clef.clone();
+                    }
+                }
+            }
+        }
+    }
+
+    // 2. Strip mid-system spurious C-clef flips on grand staff (piano does not switch to C1..C5),
+    //    and drop isolated mid-system bass-clef hallucinations that are NOT paired with a return clef.
+    let mut drop_mask = vec![false; symbols.len()];
+    for &(s0, s1) in &sys_ranges {
+        let mut seen_note_s1 = false;
+        let mut seen_note_s2 = false;
+        let mut active_s2_clef = "clef_F4".to_string();
+        for idx in s0..s1 {
+            let sym = &symbols[idx];
+            let snum = staff_of(sym);
+            if sym.is_note_or_rest() {
+                if snum == 1 {
+                    seen_note_s1 = true;
+                } else {
+                    seen_note_s2 = true;
+                }
+                continue;
+            }
+            if sym.rhythm.starts_with("clef_") {
+                if snum == 1 && seen_note_s1 && sym.rhythm.starts_with("clef_C") {
+                    drop_mask[idx] = true;
+                } else if snum == 2 {
+                    if !seen_note_s2 {
+                        active_s2_clef = sym.rhythm.clone();
+                    } else if sym.rhythm.starts_with("clef_C") || sym.rhythm == active_s2_clef {
+                        // Drop spurious C-clef or redundant repeat of current F4 clef mid-system
+                        drop_mask[idx] = true;
+                    } else {
+                        // Mid-system staff-2 clef switch (e.g. F4 -> G2): only keep if sustained
+                        // (another mid-system clef switches back, or next system also stays G2)
+                        let next_switch = ((idx + 1)..s1)
+                            .any(|k| symbols[k].rhythm.starts_with("clef_") && staff_of(&symbols[k]) == 2);
+                        if !next_switch && sym.rhythm == "clef_G2" {
+                            // Inspect nearby staff-2 pitches after idx; genuine mid-bar treble LH switches
+                            // put notes above E4, whereas high bass ledger-line hallucinations stay in G3..D4.
+                            let mut note_samples = 0usize;
+                            let mut treble_range = 0usize;
+                            for k in (idx + 1)..s1 {
+                                let ns = &symbols[k];
+                                if staff_of(ns) == 2 && ns.is_note_or_rest() {
+                                    if let Some((_, _, oct)) = parse_pitch(&ns.pitch, &ns.lift) {
+                                        note_samples += 1;
+                                        if oct >= 4 {
+                                            treble_range += 1;
+                                        }
+                                        if note_samples >= 4 {
+                                            break;
+                                        }
+                                    }
+                                }
+                            }
+                            if note_samples > 0 && treble_range == 0 {
+                                drop_mask[idx] = true;
+                            } else {
+                                active_s2_clef = sym.rhythm.clone();
+                            }
+                        } else {
+                            active_s2_clef = sym.rhythm.clone();
                         }
                     }
                 }
             }
-            initial_clefs.push(found);
         }
-
-        let Some((dominant_clef, dom_count)) =
-            non_c_counts.into_iter().max_by_key(|(_, c)| *c)
-        else {
-            continue;
-        };
-
-        // Require clear consensus on the page (>= 2 systems and >= 50% of systems)
-        if dom_count >= 2 && dom_count * 2 >= sys_ranges.len() {
-            for entry in initial_clefs.into_iter().flatten() {
-                let (idx, clef_name) = entry;
-                if clef_name.starts_with("clef_C") {
-                    symbols[idx].rhythm = dominant_clef.clone();
-                }
+    }
+    if drop_mask.iter().any(|&d| d) {
+        let mut kept = Vec::with_capacity(symbols.len());
+        for (i, s) in symbols.drain(..).enumerate() {
+            if !drop_mask[i] {
+                kept.push(s);
             }
         }
+        *symbols = kept;
     }
 }
 
@@ -599,12 +721,13 @@ fn fix_spurious_tuplets(groups: &mut [SymbolChord]) {
 fn find_division_and_nominators(
     groups: &[SymbolChord],
     system_bar_counts: &[usize],
-) -> (i64, Vec<Rational>) {
+) -> (i64, Rational, Vec<Rational>) {
     let mut durations: Vec<Rational> = vec![Rational::new(1, 4)];
     let mut clock = GroupClock::new();
     let mut measure_has_notes = false;
     let mut segments: Vec<Vec<Rational>> = vec![Vec::new()];
     let mut has_ts = false;
+    let mut pre_ts_leading = false;
 
     // Also track total musical duration per system (delimited by `newline`) so we can cross-check
     // against visual grand-staff barline counts (`system_bar_counts`) when homr misses barlines!
@@ -678,6 +801,11 @@ fn find_division_and_nominators(
             flush_measure(&mut clock, &mut measure_has_notes, &mut cur_sys_dur, &mut segments);
             if has_ts {
                 segments.push(Vec::new());
+            } else if !segments.last().unwrap().is_empty() {
+                // Measure 1 omitted `timeSignature/*` before this mid-piece meter change:
+                // keep segment[0] for opening meter inference and push segment[1] for this token!
+                pre_ts_leading = true;
+                segments.push(Vec::new());
             }
             has_ts = true;
         } else if chord.is_barline() {
@@ -730,7 +858,8 @@ fn find_division_and_nominators(
         .flat_map(|s| s.iter().copied())
         .collect();
     if all_measures.is_empty() {
-        return (division, vec![Rational::ONE; segments.len()]);
+        let fallback = vec![Rational::ONE; segments.len()];
+        return (division, Rational::ONE, fallback);
     }
     let factor_overlong_measure = |r: Rational| -> Rational {
         // Real musical meters never exceed 6/4 (3/2 whole notes) per measure;
@@ -803,8 +932,14 @@ fn find_division_and_nominators(
         nominators.push(following);
     }
     nominators.reverse();
+    let opening_nom = nominators.first().copied().unwrap_or(Rational::ONE);
+    let ts_nominators = if pre_ts_leading && nominators.len() > 1 {
+        nominators[1..].to_vec()
+    } else {
+        nominators
+    };
 
-    (division, nominators)
+    (division, opening_nom, ts_nominators)
 }
 
 fn build_note_or_rest(
@@ -2450,6 +2585,9 @@ fn build_part_measures(
         .unwrap_or_else(|| normalized_raw.iter().any(|s| is_lower_position(&s.position)));
     // Must run BEFORE remove_duplicated_symbols, which strips repeated clefs on systems 2..N!
     normalize_grandstaff_clefs(&mut normalized_raw, has_two_staves);
+    if forced_meter.is_none() {
+        normalize_common_time_signatures(&mut normalized_raw);
+    }
     if handwriting {
         normalize_handwriting_page_symbols(&mut normalized_raw, has_two_staves);
     }
@@ -2478,19 +2616,22 @@ fn build_part_measures(
         }
     }
 
-    let (division, nominators) = find_division_and_nominators(&groups, system_bar_counts);
+    let (division, opening_nom, nominators) =
+        find_division_and_nominators(&groups, system_bar_counts);
     let round_beats = |nom: Rational, denom: i64| -> i64 {
         ((nom.num * denom + nom.den / 2) / nom.den).max(1)
     };
     let mut nominator = match forced_meter {
         Some((b, bt)) => Rational::new(b, bt as i64),
-        None => nominators.first().copied().unwrap_or(Rational::ONE),
+        None => opening_nom,
     };
     let mut time_sig_idx = 0usize;
-    let mut active_beats: i64 = forced_meter
+    let opening_default_beats: i64 = forced_meter
         .map(|(b, _)| b)
-        .unwrap_or_else(|| round_beats(nominator, 4));
-    let mut active_beat_type: u32 = forced_meter.map(|(_, bt)| bt).unwrap_or(4);
+        .unwrap_or_else(|| round_beats(opening_nom, 4));
+    let opening_default_beat_type: u32 = forced_meter.map(|(_, bt)| bt).unwrap_or(4);
+    let mut active_beats: i64 = opening_default_beats;
+    let mut active_beat_type: u32 = opening_default_beat_type;
     let mut default_beats: i64 =
         active_beats * (division / (active_beat_type as i64).max(1)).max(1);
     let mut first_time_sig: Option<(i64, u32)> = forced_meter;
@@ -2516,7 +2657,7 @@ fn build_part_measures(
     }));
     let mut last_attr_idx: Option<usize> = Some(0);
 
-    let mut has_any_time = false;
+    let mut _has_any_time = false;
     let mut has_upper_clef = false;
     let mut has_lower_clef = false;
 
@@ -2753,7 +2894,7 @@ fn build_part_measures(
                 active_beats = beats;
                 active_beat_type = use_denom;
                 default_beats = beats * (division / (use_denom as i64).max(1)).max(1);
-                if first_time_sig.is_none() {
+                if measures.is_empty() && first_time_sig.is_none() {
                     first_time_sig = Some((beats, use_denom));
                 }
                 let idx = match prev_attr {
@@ -2765,7 +2906,7 @@ fn build_part_measures(
                 };
                 if let MeasureItem::Attributes(ref mut a) = cur[idx] {
                     a.time = Some((beats, use_denom));
-                    has_any_time = true;
+                    _has_any_time = true;
                 }
                 last_attr_idx = Some(idx);
             }
@@ -2956,8 +3097,10 @@ fn build_part_measures(
         );
     }
 
-    // Ensure measure 1 exists and has valid time & clef defaults
-    let (final_beats, final_beat_type) = first_time_sig.unwrap_or((active_beats, active_beat_type));
+    // Ensure measure 1 exists and ALWAYS has valid initial time & clef defaults
+    // (even if mid-piece meter changes occurred later via `has_any_time`).
+    let (final_beats, final_beat_type) =
+        first_time_sig.unwrap_or((opening_default_beats, opening_default_beat_type));
     if measures.is_empty() {
         measures.push(vec![MeasureItem::Attributes(AttributesBlock {
             divisions: Some((division / 4).max(1)),
@@ -2973,7 +3116,7 @@ fn build_part_measures(
     } else {
         for item in measures[0].iter_mut() {
             if let MeasureItem::Attributes(ref mut first_attr) = item {
-                if !has_any_time && first_attr.time.is_none() {
+                if first_attr.time.is_none() {
                     first_attr.time = Some((final_beats, final_beat_type));
                 }
                 if !has_upper_clef && !first_attr.clefs.iter().any(|&(sn, _, _)| sn == 1) {

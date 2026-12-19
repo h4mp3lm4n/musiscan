@@ -20,6 +20,8 @@ pub struct DetectedSystem {
     pub is_grandstaff: bool,
     pub bbox: [f32; 4], // normalized [x0, y0, x1, y1] in 0.0..=1.0 on deskewed page
     pub visual_bar_count: usize, // tilt-tolerant visual barlines detected across this system
+    pub visual_barline_xs: Vec<f32>, // sorted visual barline x coordinates normalized in 0.0..=1.0
+    pub header_end_x: f32, // normalized x coordinate where left clef/key header ends (start of measure 1)
     pub system_group: usize, // 0-based page system (row) index; simultaneous parts share system_group
     pub part_slot: usize,    // 0-based vertical part index within the system (e.g. 0=Vocal, 1=Piano)
     pub chunk_idx: usize,    // 0-based horizontal split chunk within a wide handwritten system
@@ -1472,7 +1474,7 @@ pub fn extract_systems_from_segnet_with_mode(
         // which signals the Transformer decoder to lock onto the part's established clef!
         let sy0_rel = y_top.saturating_sub(cy0).min((crop_h as usize).saturating_sub(1));
         let sy1_rel = y_bot.saturating_sub(cy0).min((crop_h as usize).saturating_sub(1));
-        let (has_left_clef, _left_header_w) = detect_left_clef_header(
+        let (has_left_clef, left_header_w) = detect_left_clef_header(
             &clefs_mask,
             &notehead_mask,
             w,
@@ -1486,12 +1488,20 @@ pub fn extract_systems_from_segnet_with_mode(
 
         let wf = w.max(1) as f32;
         let hf = h.max(1) as f32;
-        let visual_bar_count = if is_grandstaff {
-            count_visual_grandstaff_barlines(&work_gray, &conn_mask, y_top, y_bot, x_min, x_max)
-        } else if handwriting {
-            count_visual_single_staff_barlines(&work_gray, &conn_mask, y_top, y_bot, x_min, x_max)
+        let visual_barline_xs = if is_grandstaff {
+            detect_visual_grandstaff_barlines(&work_gray, &conn_mask, y_top, y_bot, x_min, x_max)
+        } else {
+            detect_visual_single_staff_barlines(&work_gray, &conn_mask, y_top, y_bot, x_min, x_max)
+        };
+        let visual_bar_count = if is_grandstaff || handwriting {
+            visual_barline_xs.len()
         } else {
             0
+        };
+        let header_end_x = if left_header_w > 0 {
+            ((cx0 + left_header_w) as f32 / wf).clamp(cx0 as f32 / wf, (cx1 as f32 / wf) - 0.04)
+        } else {
+            (cx0 as f32 / wf + 0.03).min((cx1 as f32 / wf) - 0.04)
         };
 
         let canvas = fit_on_tromr_canvas(&cropped);
@@ -1505,6 +1515,8 @@ pub fn extract_systems_from_segnet_with_mode(
                 cy1 as f32 / hf,
             ],
             visual_bar_count,
+            visual_barline_xs,
+            header_end_x,
             system_group,
             part_slot,
             chunk_idx: 0,
@@ -1540,17 +1552,17 @@ pub fn extract_systems_from_segnet_with_mode(
     })
 }
 
-/// Counts continuous full-height barlines spanning both staves of a piano grand staff,
+/// Detects continuous full-height barlines spanning both staves of a piano grand staff,
 /// fusing Segnet's stems/symbols mask (`conn_mask`) with tilt/curve-tolerant grayscale tracing
-/// so even slightly curved or antialiased smartphone photos report their true measure count.
-fn count_visual_grandstaff_barlines(
+/// so even slightly curved or antialiased smartphone photos report exact barline x coordinates.
+fn detect_visual_grandstaff_barlines(
     gray: &GrayImage,
     conn_mask: &[u8],
     y_top: usize,
     y_bot: usize,
     x_min: usize,
     x_max: usize,
-) -> usize {
+) -> Vec<f32> {
     let (w, h) = gray.dimensions();
     let wi = w as usize;
     let hi = h as usize;
@@ -1559,7 +1571,7 @@ fn count_visual_grandstaff_barlines(
     let x0 = x_min.min(wi.saturating_sub(1));
     let x1 = (x_max + 4).min(wi.saturating_sub(1));
     if y1 <= y0 + 24 || x1 <= x0 + 60 {
-        return 0;
+        return Vec::new();
     }
 
     let span_w = x1 - x0;
@@ -1599,22 +1611,34 @@ fn count_visual_grandstaff_barlines(
         }
     }
 
-    // Cluster adjacent hit columns (at least 4% of system width apart) into distinct barlines
+    // Cluster adjacent hit columns (at least 4% of system width apart) into distinct barline centers
     let min_gap = (span_w / 24).max(24);
-    let mut clusters: usize = 0;
+    let wf = w.max(1) as f32;
+    let mut barlines: Vec<f32> = Vec::new();
     let mut last_x: Option<usize> = None;
+    let mut cur_sum = 0usize;
+    let mut cur_cnt = 0usize;
     for dx in hits {
-        if last_x.map(|lx| dx > lx + min_gap).unwrap_or(true) {
-            clusters += 1;
+        if last_x.map(|lx| dx > lx + min_gap).unwrap_or(false) && cur_cnt > 0 {
+            let center_x = x0 + (cur_sum / cur_cnt);
+            barlines.push((center_x as f32 / wf).clamp(0.0, 1.0));
+            cur_sum = 0;
+            cur_cnt = 0;
         }
+        cur_sum += dx;
+        cur_cnt += 1;
         last_x = Some(dx);
+    }
+    if cur_cnt > 0 {
+        let center_x = x0 + (cur_sum / cur_cnt);
+        barlines.push((center_x as f32 / wf).clamp(0.0, 1.0));
     }
 
     // Sanity cap (a single piano system has between 1 and 12 measures)
-    if (1..=12).contains(&clusters) {
-        clusters
+    if (1..=12).contains(&barlines.len()) {
+        barlines
     } else {
-        0
+        Vec::new()
     }
 }
 
@@ -2101,15 +2125,15 @@ fn detect_left_clef_header(
     (has_clef, header_end)
 }
 
-/// Counts interior vertical barlines on a single handwritten staff for rhythm/meter guidance.
-fn count_visual_single_staff_barlines(
+/// Detects interior vertical barlines on a single staff and returns normalized x coordinates.
+fn detect_visual_single_staff_barlines(
     gray: &GrayImage,
     conn_mask: &[u8],
     y_top: usize,
     y_bot: usize,
     x_min: usize,
     x_max: usize,
-) -> usize {
+) -> Vec<f32> {
     let (w, h) = gray.dimensions();
     let wi = w as usize;
     let hi = h as usize;
@@ -2118,7 +2142,7 @@ fn count_visual_single_staff_barlines(
     let x0 = x_min.min(wi.saturating_sub(1));
     let x1 = (x_max + 4).min(wi.saturating_sub(1));
     if y1 <= y0 + 16 || x1 <= x0 + 80 {
-        return 0;
+        return Vec::new();
     }
     let span_w = x1 - x0;
     let staff_h = y1 - y0;
@@ -2164,17 +2188,29 @@ fn count_visual_single_staff_barlines(
     }
 
     let min_gap = (span_w / 26).max(24);
-    let mut clusters = 0usize;
+    let wf = w.max(1) as f32;
+    let mut barlines: Vec<f32> = Vec::new();
     let mut last_x: Option<usize> = None;
+    let mut cur_sum = 0usize;
+    let mut cur_cnt = 0usize;
     for dx in hits {
-        if last_x.map(|lx| dx > lx + min_gap).unwrap_or(true) {
-            clusters += 1;
+        if last_x.map(|lx| dx > lx + min_gap).unwrap_or(false) && cur_cnt > 0 {
+            let center_x = x0 + (cur_sum / cur_cnt);
+            barlines.push((center_x as f32 / wf).clamp(0.0, 1.0));
+            cur_sum = 0;
+            cur_cnt = 0;
         }
+        cur_sum += dx;
+        cur_cnt += 1;
         last_x = Some(dx);
     }
-    if (1..=18).contains(&clusters) {
-        clusters
+    if cur_cnt > 0 {
+        let center_x = x0 + (cur_sum / cur_cnt);
+        barlines.push((center_x as f32 / wf).clamp(0.0, 1.0));
+    }
+    if (1..=18).contains(&barlines.len()) {
+        barlines
     } else {
-        0
+        Vec::new()
     }
 }

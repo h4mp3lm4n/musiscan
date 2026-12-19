@@ -683,11 +683,15 @@ fn remove_redundant_signatures(chords: Vec<Vec<EncodedSymbol>>) -> Vec<Vec<Encod
     let mut clef_lower = String::new();
     let mut key = String::new();
     let mut time = String::new();
+    let mut saw_note_since_time = false;
     let mut out = Vec::with_capacity(chords.len());
 
     for chord in chords {
         let mut next = Vec::new();
         for sym in chord {
+            if sym.is_note_or_rest() {
+                saw_note_since_time = true;
+            }
             if sym.rhythm.starts_with("clef") {
                 if !is_lower_position(&sym.position) {
                     if sym.rhythm != clef_upper {
@@ -704,8 +708,11 @@ fn remove_redundant_signatures(chords: Vec<Vec<EncodedSymbol>>) -> Vec<Vec<Encod
                     next.push(sym);
                 }
             } else if sym.rhythm.starts_with("timeSignature") {
-                if sym.rhythm != time {
+                // Keep genuine mid-piece meter changes even when the denominator is unchanged
+                // (e.g. 4/4 -> 3/4 both use token `timeSignature/4`!).
+                if sym.rhythm != time || saw_note_since_time {
                     time = sym.rhythm.clone();
+                    saw_note_since_time = false;
                     next.push(sym);
                 }
             } else {

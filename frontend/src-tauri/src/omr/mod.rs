@@ -403,7 +403,7 @@ where
                     .iter()
                     .map(|evs| evs.iter().map(|e| e.measure_idx + 1).max().unwrap_or(1))
                     .collect();
-                let measure_boxes = compute_measure_boxes(&xml, &tab_bboxes, &tab_bars);
+                let measure_boxes = compute_measure_boxes(&xml, &tab_bboxes, &tab_bars, &[], &[]);
                 return Ok((xml, tele.shadow_normalized, measure_boxes));
             }
             return Err(err);
@@ -440,7 +440,7 @@ where
                 .iter()
                 .map(|evs| evs.iter().map(|e| e.measure_idx + 1).max().unwrap_or(1))
                 .collect();
-            let measure_boxes = compute_measure_boxes(&xml, &tab_bboxes, &tab_bars);
+            let measure_boxes = compute_measure_boxes(&xml, &tab_bboxes, &tab_bars, &[], &[]);
             return Ok((xml, tele.shadow_normalized, measure_boxes));
         }
     }
@@ -514,9 +514,11 @@ where
         .max()
         .unwrap_or(1);
 
-    // Aggregate visual bar counts per logical system (summing across horizontal split chunks)
+    // Aggregate visual bar counts, clef/key header end, and barline x positions per logical system
     let mut system_bar_counts: Vec<usize> = vec![0usize; num_groups];
     let mut group_bboxes: Vec<[f32; 4]> = vec![[1.0, 1.0, 0.0, 0.0]; num_groups];
+    let mut group_barlines: Vec<Vec<f32>> = vec![Vec::new(); num_groups];
+    let mut group_header_xs: Vec<f32> = vec![1.0f32; num_groups];
     for s in &systems {
         if s.system_group < num_groups {
             let gb = &mut group_bboxes[s.system_group];
@@ -524,6 +526,13 @@ where
             gb[1] = gb[1].min(s.bbox[1]);
             gb[2] = gb[2].max(s.bbox[2]);
             gb[3] = gb[3].max(s.bbox[3]);
+            if s.chunk_idx == 0 && s.header_end_x > 0.0 {
+                group_header_xs[s.system_group] =
+                    group_header_xs[s.system_group].min(s.header_end_x);
+            }
+            if s.part_slot == 0 {
+                group_barlines[s.system_group].extend(s.visual_barline_xs.iter().copied());
+            }
             if num_parts == 1 {
                 system_bar_counts[s.system_group] += s.visual_bar_count;
             }
@@ -760,7 +769,13 @@ where
     {
         xml = tablature::append_tab_part_to_musicxml(&xml, &tab_staves, &tab_events);
     }
-    let measure_boxes = compute_measure_boxes(&xml, &group_bboxes, &group_decoded_bars);
+    let measure_boxes = compute_measure_boxes(
+        &xml,
+        &group_bboxes,
+        &group_decoded_bars,
+        &group_header_xs,
+        &group_barlines,
+    );
     Ok((xml, tele.shadow_normalized, measure_boxes))
 }
 
@@ -768,6 +783,8 @@ fn compute_measure_boxes(
     xml: &str,
     group_bboxes: &[[f32; 4]],
     group_decoded_bars: &[usize],
+    group_header_xs: &[f32],
+    group_barlines: &[Vec<f32>],
 ) -> Vec<MeasureBox> {
     let xml_measures = xml
         .split("</part>")
@@ -812,16 +829,54 @@ fn compute_measure_boxes(
         let x1 = gx1.clamp(x0 + 0.02, 1.0);
         let y1 = gy1.clamp(y0 + 0.02, 1.0);
         let cnt = counts[g].max(1);
-        let step = (x1 - x0) / cnt as f32;
+        let hdr_raw = group_header_xs.get(g).copied().unwrap_or(1.0);
+        let left0 = if hdr_raw < x1 - 0.04 && hdr_raw > x0 {
+            hdr_raw
+        } else {
+            (x0 + 0.035).min(x1 - 0.03)
+        };
+
+        let mut bars: Vec<f32> = group_barlines
+            .get(g)
+            .cloned()
+            .unwrap_or_default()
+            .into_iter()
+            .filter(|&bx| bx > left0 + 0.025 && bx <= x1 + 0.01)
+            .collect();
+        bars.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+        let mut dedup: Vec<f32> = Vec::with_capacity(bars.len());
+        for bx in bars {
+            if dedup.last().map(|&lx| bx - lx >= 0.025).unwrap_or(true) {
+                dedup.push(bx.min(x1));
+            }
+        }
+
+        let mut cuts: Vec<f32> = Vec::with_capacity(cnt + 1);
+        if dedup.len() == cnt {
+            cuts.push(left0);
+            cuts.extend_from_slice(&dedup);
+        } else if dedup.len() + 1 == cnt {
+            cuts.push(left0);
+            cuts.extend_from_slice(&dedup);
+            cuts.push(x1);
+        } else {
+            let step = (x1 - left0) / cnt as f32;
+            for c in 0..=cnt {
+                cuts.push(left0 + c as f32 * step);
+            }
+        }
+
         for c in 0..cnt {
             if m_num > xml_measures {
                 break;
             }
+            let mx0 = cuts[c];
+            let mx1 = cuts[c + 1].max(mx0 + 0.01);
             out.push(MeasureBox {
                 measure: m_num,
-                x0: x0 + c as f32 * step,
+                x0: mx0,
                 y0,
-                x1: x0 + (c + 1) as f32 * step,
+                x1: mx1,
                 y1,
             });
             m_num += 1;
@@ -1790,5 +1845,124 @@ mod tests {
         let tie_stops = xml.matches("<tie type=\"stop\"/>").count();
         assert_eq!(tie_starts, 2, "Expected 2 rescued tie starts in XML:\n{xml}");
         assert_eq!(tie_stops, 2, "Expected 2 rescued tie stops in XML:\n{xml}");
+    }
+
+    #[test]
+    fn preserves_initial_time_sig_before_mid_piece_meter_change_and_normalizes_common_time() {
+        let mk = |rhythm: &str, pitch: &str, pos: &str| EncodedSymbol {
+            rhythm: rhythm.into(),
+            pitch: pitch.into(),
+            lift: "empty".into(),
+            articulation: "empty".into(),
+            slur: "empty".into(),
+            position: pos.into(),
+        };
+        let mut syms = vec![
+            mk("clef_G2", ".", "upper"),
+            mk("clef_F4", ".", "lower"),
+            mk("timeSignature/c", ".", "upper"),
+        ];
+        // 2 bars of 4/4 eighth notes, no explicit bar1/bar2 meter change yet
+        for _ in 0..8 {
+            syms.push(mk("note_8", "B4", "upper"));
+        }
+        syms.push(EncodedSymbol::control("barline"));
+        for _ in 0..8 {
+            syms.push(mk("note_8", "A4", "upper"));
+        }
+        syms.push(EncodedSymbol::control("barline"));
+        // Mid-piece meter change to 3/4
+        syms.push(mk("timeSignature/4", ".", "upper"));
+        syms.push(mk("note_4", "G4", "upper"));
+        syms.push(mk("note_4", "E4", "upper"));
+        syms.push(mk("note_4", "D4", "upper"));
+        syms.push(EncodedSymbol::control("barline"));
+
+        let xml = super::musicxml::generate_musicxml_with_mode(&syms, "Chopin C", None, &[], false);
+        assert!(
+            xml.contains("<measure number=\"1\">") && xml.contains("<beats>4</beats><beat-type>4</beat-type>"),
+            "Expected initial 4/4 in measure 1:\n{xml}"
+        );
+        assert!(
+            xml.contains("<beats>3</beats><beat-type>4</beat-type>"),
+            "Expected mid-piece 3/4 change:\n{xml}"
+        );
+    }
+
+    #[test]
+    fn restores_missing_opening_time_sig_when_mid_piece_change_occurs() {
+        let mk = |rhythm: &str, pitch: &str, pos: &str| EncodedSymbol {
+            rhythm: rhythm.into(),
+            pitch: pitch.into(),
+            lift: "empty".into(),
+            articulation: "empty".into(),
+            slur: "empty".into(),
+            position: pos.into(),
+        };
+        let syms = vec![
+            mk("clef_G2", ".", "upper"),
+            // Intentionally NO initial timeSignature token
+            mk("note_4", "C5", "upper"),
+            mk("note_4", "D5", "upper"),
+            mk("note_4", "E5", "upper"),
+            mk("note_4", "F5", "upper"),
+            EncodedSymbol::control("barline"),
+            mk("timeSignature/4", ".", "upper"),
+            mk("note_4", "G5", "upper"),
+            mk("note_4", "E5", "upper"),
+            mk("note_4", "C5", "upper"),
+            EncodedSymbol::control("barline"),
+        ];
+        let xml = super::musicxml::generate_musicxml_with_mode(&syms, "Missing Init TS", None, &[], false);
+        let m1 = xml
+            .split("<measure number=\"1\">")
+            .nth(1)
+            .and_then(|s| s.split("</measure>").next())
+            .unwrap_or("");
+        assert!(
+            m1.contains("<time><beats>4</beats><beat-type>4</beat-type></time>"),
+            "Measure 1 must keep opening 4/4 even with mid-piece 3/4 change:\n{m1}"
+        );
+    }
+
+    #[test]
+    fn fixes_spurious_grandstaff_bass_clef_variants_and_uses_visual_barlines() {
+        let mk = |rhythm: &str, pitch: &str, pos: &str| EncodedSymbol {
+            rhythm: rhythm.into(),
+            pitch: pitch.into(),
+            lift: "empty".into(),
+            articulation: "empty".into(),
+            slur: "empty".into(),
+            position: pos.into(),
+        };
+        let syms = vec![
+            mk("clef_G2", ".", "upper"),
+            mk("clef_F3", ".", "lower"), // misread baritone F3 clef at start -> F4
+            mk("timeSignature/4", ".", "upper"),
+            mk("note_2", "E4", "upper"),
+            mk("note_2", "E3", "lower"),
+            EncodedSymbol::control("barline"),
+            EncodedSymbol::control("newline"),
+            mk("clef_G2", ".", "upper"),
+            mk("clef_F5", ".", "lower"), // sub-bass F5 misread -> F4
+            mk("note_2", "B4", "upper"),
+            mk("clef_G2", ".", "lower"), // spurious mid-system bass flip before low E3 note
+            mk("note_2", "E3", "lower"),
+            EncodedSymbol::control("barline"),
+        ];
+        let xml = super::musicxml::generate_musicxml_with_mode(&syms, "Bass Recovery", None, &[], false);
+        assert!(!xml.contains("<line>3</line>"), "clef_F3 must normalize to F4:\n{xml}");
+        assert!(!xml.contains("<line>5</line>"), "clef_F5 must normalize to F4:\n{xml}");
+
+        let boxes = super::compute_measure_boxes(
+            &xml,
+            &[[0.05, 0.1, 0.95, 0.4], [0.05, 0.5, 0.95, 0.8]],
+            &[1, 1],
+            &[0.18, 0.15],
+            &[vec![0.92], vec![0.92]],
+        );
+        assert_eq!(boxes.len(), 2);
+        assert!((boxes[0].x0 - 0.18).abs() < 1e-4, "Measure 1 should start after header_end_x");
+        assert!((boxes[0].x1 - 0.92).abs() < 1e-4, "Measure 1 should end at visual barline x");
     }
 }

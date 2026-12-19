@@ -68,6 +68,7 @@ import {
 } from './browser/scoreTools';
 import { isTauriNative, type OmrCvProgress } from './native/tauriBridge';
 import { CameraModal } from './components/CameraModal';
+import { ProcreateColorWheel } from './components/ProcreateColorWheel';
 import {
   ImageCropEnhanceEditor,
   type ImageCropEnhanceState,
@@ -171,11 +172,8 @@ const ScanBracketCameraSvg: React.FC<{ size?: number }> = ({ size = 16 }) => (
     strokeLinejoin="round"
     aria-hidden="true"
   >
-    <path d="M7 3H4a1 1 0 0 0-1 1v3" />
-    <path d="M17 3h3a1 1 0 0 1 1 1v3" />
-    <path d="M7 21H4a1 1 0 0 1-1-1v-3" />
-    <rect x="6" y="8" width="10" height="8" rx="2" />
-    <circle cx="11" cy="12" r="1.8" />
+    <path d="M13 18H4a2 2 0 0 1-2-2V9a2 2 0 0 1 2-2h2.2l1.4-2h5.8l1.4 2H17a2 2 0 0 1 2 2v3" />
+    <circle cx="10.5" cy="12.5" r="3" />
     <path d="M19 15v6" />
     <path d="M16 18h6" />
   </svg>
@@ -3735,46 +3733,10 @@ export const App: React.FC = () => {
                   </div>
                 </div>
 
-                {/* Akzentfarbe per Farbkreis in Echtzeit + Presets */}
-                <div style={{ display: 'flex', flexDirection: 'column', gap: '0.4rem' }}>
-                  <span className="tiny muted">{t(uiPrefs.lang, 'sys.accentLabel')} (Echtzeit-Farbrad):</span>
-                  <div className="row gap-2 wrap">
-                    <div className="color-wheel-wrap" title="Akzentfarbe frei per Farbrad wählen">
-                      <input
-                        type="color"
-                        className="color-wheel-input"
-                        value={uiPrefs.accentHex || getThemeMeta(uiPrefs.theme).defaultAccentHex}
-                        onChange={(e) =>
-                          setUiPrefs((p) => ({ ...p, accentHex: e.target.value }))
-                        }
-                        aria-label="Akzentfarbe wählen"
-                      />
-                    </div>
-                    {ACCENT_PRESETS.map((ac) => {
-                      const acLabel = uiPrefs.lang === 'en' ? ac.labelEn : ac.labelDe;
-                      return (
-                        <button
-                          key={ac.id}
-                          type="button"
-                          title={acLabel}
-                          onClick={() =>
-                            setUiPrefs((p) => ({ ...p, accent: ac.id as UiAccentId, accentHex: ac.hex }))
-                          }
-                          style={{
-                            width: 24,
-                            height: 24,
-                            borderRadius: '50%',
-                            backgroundColor: ac.hex,
-                            border:
-                              (uiPrefs.accentHex || '').toLowerCase() === ac.hex.toLowerCase()
-                                ? '2.5px solid #fff'
-                                : '1px solid rgba(148,163,184,0.45)',
-                            cursor: 'pointer',
-                          }}
-                          aria-label={acLabel}
-                        />
-                      );
-                    })}
+                {/* Akzentfarbe per Procreate-Farbrad in Echtzeit */}
+                <div className="studio-popup-section">
+                  <div className="row between wrap gap-1">
+                    <span className="popup-section-label">{t(uiPrefs.lang, 'sys.accentLabel')}</span>
                     <button
                       type="button"
                       className="ab-btn"
@@ -3789,6 +3751,12 @@ export const App: React.FC = () => {
                       Standard
                     </button>
                   </div>
+                  <ProcreateColorWheel
+                    size={150}
+                    value={uiPrefs.accentHex || getThemeMeta(uiPrefs.theme).defaultAccentHex}
+                    onChange={(hex) => setUiPrefs((p) => ({ ...p, accentHex: hex }))}
+                    presets={ACCENT_PRESETS.map((ac) => ac.hex)}
+                  />
                 </div>
 
                 {/* MIDI Geräte & Blättern */}

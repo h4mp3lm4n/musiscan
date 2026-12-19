@@ -2692,13 +2692,13 @@ h1, h2, h3, p {
 
 /* Voice Mixer Instrument & Volume Controls */
 .voice-inst-select {
-  background: rgba(15, 23, 42, 0.75);
+  background: var(--surface-2);
   color: var(--text);
-  border: 1px solid rgba(148, 163, 184, 0.28);
-  border-radius: 6px;
-  padding: 0.16rem 0.35rem;
-  font-size: 0.72rem;
-  max-width: 118px;
+  border: 1px solid var(--border);
+  border-radius: 7px;
+  padding: 0.22rem 0.42rem;
+  font-size: 0.74rem;
+  max-width: 128px;
 }
 
 .voice-vol-slider {
@@ -2711,13 +2711,13 @@ h1, h2, h3, p {
 .stamp-palette {
   display: flex;
   flex-wrap: wrap;
-  gap: 0.25rem;
+  gap: 0.3rem;
 }
 
 .stamp-text-input {
-  background: rgba(15, 23, 42, 0.8);
+  background: var(--surface-2);
   color: var(--text);
-  border: 1px solid rgba(148, 163, 184, 0.32);
+  border: 1px solid var(--border);
   border-radius: 6px;
   padding: 0.2rem 0.45rem;
   font-size: 0.76rem;
@@ -2807,24 +2807,26 @@ h1, h2, h3, p {
 .layer-panel {
   display: flex;
   flex-direction: column;
-  gap: 0.35rem;
-  padding: 0.5rem 0.65rem;
-  border-top: 1px solid rgba(148, 163, 184, 0.18);
-  background: rgba(15, 23, 42, 0.55);
+  gap: 0.42rem;
+  padding: 0.62rem 0.72rem;
+  border: 1px solid var(--border);
+  border-radius: 12px;
+  background: var(--surface-2);
 }
 
 .layer-row {
   display: flex;
   align-items: center;
-  gap: 0.4rem;
-  padding: 0.18rem 0.3rem;
-  border-radius: 8px;
+  gap: 0.42rem;
+  padding: 0.24rem 0.38rem;
+  border-radius: 9px;
   border: 1px solid transparent;
+  background: color-mix(in srgb, var(--surface) 70%, transparent);
 }
 
 .layer-row.is-active {
-  border-color: rgba(56, 189, 248, 0.55);
-  background: rgba(56, 189, 248, 0.08);
+  border-color: var(--sky);
+  background: var(--accent-soft);
 }
 
 .layer-name-btn {
@@ -2835,6 +2837,7 @@ h1, h2, h3, p {
   border: none;
   color: var(--text);
   font-size: 0.8rem;
+  font-weight: 500;
   padding: 0.2rem 0.3rem;
   cursor: pointer;
   overflow: hidden;
@@ -2845,11 +2848,11 @@ h1, h2, h3, p {
 .layer-name-input {
   flex: 1 1 auto;
   min-width: 0;
-  background: rgba(15, 23, 42, 0.85);
+  background: var(--surface);
   color: var(--text);
-  border: 1px solid rgba(56, 189, 248, 0.45);
+  border: 1px solid var(--sky);
   border-radius: 6px;
-  padding: 0.2rem 0.4rem;
+  padding: 0.22rem 0.42rem;
   font-size: 0.8rem;
   font-weight: 600;
 }
@@ -3079,10 +3082,12 @@ h1, h2, h3, p {
   display: flex;
   align-items: center;
   justify-content: space-between;
-  gap: 0.65rem;
-  padding: 0.32rem 0.65rem;
-  background: rgba(15, 23, 42, 0.92);
-  border-top: 1px solid rgba(56, 189, 248, 0.25);
+  flex-wrap: wrap;
+  gap: 0.55rem;
+  padding: 0.42rem 0.72rem;
+  background: color-mix(in srgb, var(--surface) 95%, transparent);
+  color: var(--text);
+  border-top: 1px solid var(--border);
 }
 
 .pitch-cent-meter {
@@ -3590,18 +3595,19 @@ html[data-theme-tone='light'] .fs-hamburger-btn {
   bottom: calc(4.95rem + var(--safe-bottom));
   transform: translateX(-50%);
   width: min(650px, calc(100vw - 1.1rem));
-  max-height: min(56dvh, 450px);
+  max-height: min(62dvh, 520px);
   overflow-y: auto;
   z-index: 36;
-  background: rgba(15, 17, 22, 0.94);
+  background: color-mix(in srgb, var(--surface) 96%, transparent);
+  color: var(--text);
   backdrop-filter: blur(18px);
-  border: 1px solid rgba(255, 255, 255, 0.14);
-  border-radius: 16px;
-  padding: 0.72rem 0.82rem;
-  box-shadow: 0 18px 42px rgba(0, 0, 0, 0.52);
+  border: 1px solid var(--border);
+  border-radius: 18px;
+  padding: 0.92rem 1rem;
+  box-shadow: 0 18px 42px rgba(0, 0, 0, 0.42);
   display: flex;
   flex-direction: column;
-  gap: 0.55rem;
+  gap: 0.78rem;
 }
 
 .studio-popup-card.is-has-inverted-tabs {
@@ -4064,4 +4070,385 @@ html[data-theme-tone='light'] .studio-sheet-modal {
   height: 100%;
   background: var(--sky);
   transition: width 0.06s linear;
+}
+
+/* ==================== V0.9.0 POLISH, COLOR WHEEL, METRONOME DIAL, SINGSTAR & EDITOR ==================== */
+.studio-popup-section {
+  display: flex;
+  flex-direction: column;
+  gap: 0.55rem;
+  padding: 0.65rem 0.75rem;
+  border-radius: 12px;
+  background: var(--surface-2);
+  border: 1px solid var(--border);
+}
+
+.popup-section-label {
+  font-size: 0.72rem;
+  font-weight: 700;
+  letter-spacing: 0.04em;
+  text-transform: uppercase;
+  color: var(--muted);
+}
+
+.studio-popup-row-spaced {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0.55rem;
+}
+
+/* Voice track pills adapt cleanly across Light, Pastel, Royal, Concert, and Obsidian themes */
+.voice-pill {
+  background: var(--surface-2) !important;
+  color: var(--text) !important;
+  border: 1px solid var(--border) !important;
+}
+
+/* Draggable compact floating Marker overlay */
+.floating-marker-overlay {
+  position: fixed;
+  left: 0.75rem;
+  bottom: calc(5.25rem + var(--safe-bottom));
+  z-index: 44;
+  width: min(355px, calc(100vw - 1.5rem));
+  max-height: min(64dvh, 470px);
+  display: flex;
+  flex-direction: column;
+  background: color-mix(in srgb, var(--surface) 97%, transparent);
+  color: var(--text);
+  backdrop-filter: blur(18px);
+  border: 1px solid var(--border);
+  border-radius: 16px;
+  box-shadow: 0 18px 42px rgba(0, 0, 0, 0.34);
+  overflow: hidden;
+}
+
+.floating-drag-handle {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.5rem;
+  padding: 0.5rem 0.75rem;
+  background: var(--surface-2);
+  border-bottom: 1px solid var(--border);
+  cursor: grab;
+  touch-action: none;
+  user-select: none;
+}
+
+.floating-drag-handle:active {
+  cursor: grabbing;
+}
+
+.floating-marker-body {
+  padding: 0.65rem 0.75rem 0.8rem;
+  overflow-y: auto;
+  display: flex;
+  flex-direction: column;
+  gap: 0.65rem;
+}
+
+/* Procreate-style Color Wheel */
+.procreate-wheel-wrap {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 0.5rem;
+  padding: 0.55rem;
+  border-radius: 12px;
+  background: var(--surface-2);
+  border: 1px solid var(--border);
+}
+
+.procreate-wheel-header {
+  width: 100%;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.5rem;
+  font-size: 0.76rem;
+}
+
+.procreate-wheel-label {
+  font-weight: 600;
+  color: var(--muted);
+}
+
+.procreate-wheel-hex {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.35rem;
+  font-family: ui-monospace, SFMono-Regular, monospace;
+  font-size: 0.74rem;
+  font-weight: 700;
+  color: var(--text);
+}
+
+.procreate-hex-swatch {
+  display: inline-block;
+  width: 13px;
+  height: 13px;
+  border-radius: 999px;
+  border: 1px solid rgba(255, 255, 255, 0.35);
+}
+
+.procreate-wheel-canvas {
+  display: block;
+  border-radius: 999px;
+  cursor: crosshair;
+}
+
+.procreate-swatch-row {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: center;
+  gap: 0.38rem;
+}
+
+.procreate-swatch-btn {
+  width: 22px;
+  height: 22px;
+  border-radius: 999px;
+  border: 2px solid transparent;
+  cursor: pointer;
+  transition: transform 0.12s ease;
+}
+
+.procreate-swatch-btn.active {
+  border-color: #ffffff;
+  box-shadow: 0 0 0 2px var(--sky);
+  transform: scale(1.1);
+}
+
+/* Circular BPM Dial + Classical Tempo Name + Centered TAP */
+.metro-rotary-wrap {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: center;
+  gap: 1rem;
+  padding: 0.45rem 0.25rem;
+}
+
+.metro-dial-box {
+  position: relative;
+  width: 174px;
+  height: 174px;
+  flex-shrink: 0;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+}
+
+.metro-dial-svg {
+  width: 100%;
+  height: 100%;
+  touch-action: none;
+  cursor: grab;
+  user-select: none;
+}
+
+.metro-dial-svg:active {
+  cursor: grabbing;
+}
+
+.metro-tap-center {
+  position: absolute;
+  width: 90px;
+  height: 90px;
+  border-radius: 999px;
+  border: 2px solid var(--sky);
+  background: var(--surface);
+  color: var(--text);
+  box-shadow: 0 8px 22px rgba(0, 0, 0, 0.22);
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 0.08rem;
+  cursor: pointer;
+  user-select: none;
+  transition: transform 0.1s ease, background 0.15s ease;
+}
+
+.metro-tap-center:active {
+  transform: scale(0.95);
+  background: var(--accent-soft);
+}
+
+.metro-tap-bpm {
+  font-size: 1.35rem;
+  font-weight: 800;
+  line-height: 1;
+  font-variant-numeric: tabular-nums;
+}
+
+.metro-tap-sub {
+  font-size: 0.65rem;
+  font-weight: 700;
+  letter-spacing: 0.08em;
+  color: var(--sky);
+  text-transform: uppercase;
+}
+
+.metro-tempo-meta {
+  display: flex;
+  flex-direction: column;
+  gap: 0.45rem;
+  min-width: 145px;
+  flex: 1 1 150px;
+}
+
+.metro-tempo-term {
+  font-size: 1.05rem;
+  font-weight: 800;
+  font-style: italic;
+  color: var(--sky);
+}
+
+/* SingStar-style persistent note pitch bars over MusicXML */
+.singstar-overlay-layer {
+  position: absolute;
+  inset: 0;
+  pointer-events: none;
+  z-index: 5;
+}
+
+.singstar-timeline-bar {
+  position: absolute;
+  height: 6px;
+  border-radius: 999px;
+  transform: translate(-50%, -100%);
+  box-shadow: 0 1px 4px rgba(0, 0, 0, 0.35);
+  opacity: 0.92;
+}
+
+.singstar-timeline-bar.is-in-tune {
+  background: #22c55e;
+}
+
+.singstar-timeline-bar.is-near {
+  background: #f59e0b;
+}
+
+.singstar-timeline-bar.is-off {
+  background: #ef4444;
+}
+
+/* Score Editor v1 */
+.editor-dock-bar {
+  position: relative;
+  z-index: 12;
+  display: flex;
+  flex-direction: column;
+  gap: 0.42rem;
+  padding: 0.48rem 0.65rem;
+  background: color-mix(in srgb, var(--surface) 96%, transparent);
+  border-bottom: 1px solid var(--border);
+  backdrop-filter: blur(14px);
+}
+
+.editor-bar-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.38rem;
+}
+
+.editor-tool-group {
+  display: inline-flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0.25rem;
+}
+
+.editor-pitch-preview {
+  position: fixed;
+  z-index: 55;
+  transform: translate(-50%, -120%);
+  padding: 0.28rem 0.65rem;
+  border-radius: 999px;
+  background: var(--sky);
+  color: #ffffff;
+  font-size: 0.82rem;
+  font-weight: 800;
+  box-shadow: 0 8px 20px rgba(0, 0, 0, 0.38);
+  pointer-events: none;
+  white-space: nowrap;
+}
+
+.editor-hw-pad-wrap {
+  display: flex;
+  flex-direction: column;
+  gap: 0.35rem;
+  padding: 0.45rem 0.55rem;
+  border-radius: 10px;
+  background: var(--surface-2);
+  border: 1px solid var(--border);
+}
+
+.editor-hw-canvas {
+  width: 100%;
+  height: 112px;
+  border-radius: 8px;
+  background: #ffffff;
+  border: 1px dashed var(--sky);
+  touch-action: none;
+  cursor: crosshair;
+}
+
+@media (max-width: 480px) {
+  .studio-floating-dock {
+    max-width: calc(100vw - 0.7rem);
+    padding: 0.26rem 0.42rem;
+    gap: 0.16rem;
+  }
+
+  .dock-btn {
+    width: 36px;
+    height: 36px;
+  }
+
+  .dock-btn.play-center {
+    width: 42px;
+    height: 42px;
+  }
+
+  .studio-popup-card {
+    width: calc(100vw - 0.7rem);
+    padding: 0.75rem 0.78rem;
+    gap: 0.65rem;
+  }
+
+  .studio-popup-section {
+    padding: 0.55rem 0.6rem;
+    gap: 0.48rem;
+  }
+
+  .ab-loop-group {
+    flex-wrap: wrap;
+    width: 100%;
+    justify-content: center;
+  }
+
+  .voice-pill {
+    flex-wrap: wrap;
+    row-gap: 0.38rem;
+  }
+
+  .voice-inst-select {
+    max-width: 100%;
+    flex: 1 1 130px;
+  }
+
+  .pitch-tracker-bar {
+    flex-direction: column;
+    align-items: stretch;
+  }
+
+  .pitch-cent-meter {
+    max-width: none;
+  }
 }
