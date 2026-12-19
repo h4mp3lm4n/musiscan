@@ -31,7 +31,8 @@ const DICT = {
     'playback.reset': 'Anfang',
     'playback.tempo': 'Tempo',
     'playback.sound': 'Klangfarbe',
-    'playback.keyboard': 'Klaviatur',
+    'playback.keyboard': 'Piano Roll einblenden',
+    'playback.keyboardHide': 'Piano Roll ausblenden',
     'playback.fullscreen': 'Vollbild',
     'playback.noVoices': 'Noch keine Stimmen geladen.',
 
@@ -39,7 +40,7 @@ const DICT = {
     'metro.title': 'Metronom',
     'metro.tempo': 'Tempo',
     'metro.onPlay': 'Beim Play',
-    'metro.solo': 'Solo-Klick',
+    'metro.solo': 'Ein / Aus',
     'metro.flash': 'Blitz',
     'metro.countIn': 'Vorzähler',
 
@@ -153,14 +154,15 @@ const DICT = {
     'playback.reset': 'Reset',
     'playback.tempo': 'Tempo',
     'playback.sound': 'Instrument',
-    'playback.keyboard': 'Keyboard',
+    'playback.keyboard': 'Show Piano Roll',
+    'playback.keyboardHide': 'Hide Piano Roll',
     'playback.fullscreen': 'Fullscreen',
     'playback.noVoices': 'No voices loaded yet.',
 
     'metro.title': 'Metronome',
     'metro.tempo': 'Tempo',
     'metro.onPlay': 'On Play',
-    'metro.solo': 'Solo Click',
+    'metro.solo': 'On / Off',
     'metro.flash': 'Flash',
     'metro.countIn': 'Count-In',
 

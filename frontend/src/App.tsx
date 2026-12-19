@@ -51,6 +51,8 @@ import {
   Moon,
   Sun,
   Cable,
+  Copy,
+  Share2,
 } from 'lucide-react';
 import { api, getBackendOrigin, setBackendOrigin } from './api';
 import { localStore } from './browser/localStore';
@@ -68,7 +70,7 @@ import {
 } from './browser/scoreTools';
 import { isTauriNative, type OmrCvProgress } from './native/tauriBridge';
 import { CameraModal } from './components/CameraModal';
-import { ProcreateColorWheel } from './components/ProcreateColorWheel';
+import { ColorDotPickerButton } from './components/ProcreateColorWheel';
 import {
   ImageCropEnhanceEditor,
   type ImageCropEnhanceState,
@@ -244,6 +246,15 @@ export const App: React.FC = () => {
   const [dragSetlistItem, setDragSetlistItem] = useState<{ setlistId: string; index: number } | null>(null);
   const [deleteConfirmProject, setDeleteConfirmProject] = useState<ProjectInfo | null>(null);
   const [isDeletingProject, setIsDeletingProject] = useState(false);
+  const [shareModalProject, setShareModalProject] = useState<ProjectInfo | null>(null);
+  const [shareFormat, setShareFormat] = useState<'musiscan' | 'musicxml' | 'midi' | 'print'>('musiscan');
+  const [shareOpts, setShareOpts] = useState({
+    includePages: true,
+    includeXml: true,
+    includeAnnotations: true,
+    includeBookmarks: true,
+  });
+  const [isSharingProject, setIsSharingProject] = useState(false);
 
   // Dedicated New-Scan multi-page staging queue (never mutates existing project or blocks between pages!)
   const [newScanTitle, setNewScanTitle] = useState('');
@@ -1390,6 +1401,210 @@ export const App: React.FC = () => {
       setErrorBanner(err instanceof Error ? err.message : 'Projekt-Export fehlgeschlagen.');
     } finally {
       setBusyMessage(null);
+    }
+  };
+
+  const handleDuplicateAsTemplate = async (proj: ProjectInfo) => {
+    setErrorBanner(null);
+    setBusyMessage(`Erstelle Vorlagen-Kopie von „${proj.name}“…`);
+    try {
+      const musicxml = backendConnected
+        ? proj.has_merged_musicxml
+          ? await api.fetchText(api.mergedMusicXmlUrl(proj.id)).catch(() => null)
+          : null
+        : await localStore.getMergedMusicXmlText(proj.id);
+
+      const pageFiles: File[] = [];
+      const archivedPages: Array<{ filename: string; dataUrl: string }> = [];
+      for (const p of proj.pages) {
+        try {
+          const blob = backendConnected
+            ? await fetch(api.pageImageUrl(proj.id, p.id)).then((r) => r.blob())
+            : await localStore.getPageImageBlob(proj.id, p.id);
+          if (blob) {
+            pageFiles.push(new File([blob], p.filename || 'Seite.jpg', { type: blob.type || 'image/jpeg' }));
+            const dataUrl = await blobToDataUrl(blob);
+            if (dataUrl) archivedPages.push({ filename: p.filename, dataUrl });
+          }
+        } catch {
+          // skip unreadable page
+        }
+      }
+
+      const templateName = `${proj.name} (Vorlage)`;
+      const baseCreate = {
+        artist: proj.artist,
+        genre: proj.genre,
+        tags: [...proj.tags],
+        source_type: proj.source_type,
+      };
+      let created = backendConnected
+        ? await api.createProject(templateName, baseCreate)
+        : await localStore.createProject(templateName, baseCreate);
+
+      if (proj.musical_key || proj.difficulty || proj.notes || proj.voice_label) {
+        forscoreStore.saveProjectMeta(created.id, {
+          musical_key: proj.musical_key,
+          difficulty: proj.difficulty,
+          notes: proj.notes,
+          voice_label: proj.voice_label,
+        });
+      }
+
+      if (backendConnected) {
+        if (pageFiles.length > 0) {
+          created = await api.uploadPages(created.id, pageFiles);
+        }
+        if (musicxml) {
+          const xmlFile = new File([musicxml], `${proj.name.replace(/[^\w\d_-]+/g, '_')}.musicxml`, {
+            type: 'application/vnd.recordare.musicxml+xml',
+          });
+          created = await api.importScore(created.id, xmlFile);
+        }
+      } else {
+        if (archivedPages.length > 0) {
+          created = await localStore.importProjectPagesFromDataUrls(created.id, archivedPages);
+        }
+        if (musicxml) {
+          created = await localStore.updateProjectMusicXml(created.id, musicxml);
+        }
+      }
+
+      const boxes = forscoreStore.getMeasureBoxes(proj.id);
+      if (boxes.length > 0) {
+        forscoreStore.saveMeasureBoxes(created.id, boxes);
+      }
+      forscoreStore.saveLayers(created.id, forscoreStore.getLayers(proj.id));
+      forscoreStore.saveAnnotations(created.id, forscoreStore.getAnnotations(proj.id));
+      forscoreStore.saveStamps(created.id, forscoreStore.getStamps(proj.id));
+      forscoreStore.saveBookmarks(created.id, forscoreStore.getBookmarks(proj.id));
+      forscoreStore.saveJumpLinks(created.id, forscoreStore.getJumpLinks(proj.id));
+
+      syncProject(created);
+      openProjectOverlay(created, 'detail');
+    } catch (err) {
+      setErrorBanner(err instanceof Error ? err.message : 'Vorlage konnte nicht kopiert werden.');
+    } finally {
+      setBusyMessage(null);
+    }
+  };
+
+  const deliverFileViaShareOrDownload = async (file: File, shareTitle: string) => {
+    const navAny = navigator as Navigator & {
+      canShare?: (data?: ShareData) => boolean;
+    };
+    if (typeof navAny.share === 'function' && navAny.canShare?.({ files: [file] })) {
+      try {
+        await navAny.share({ files: [file], title: shareTitle });
+        return;
+      } catch (err) {
+        if ((err as { name?: string })?.name === 'AbortError') return;
+      }
+    }
+    const url = URL.createObjectURL(file);
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = file.name;
+    document.body.appendChild(a);
+    a.click();
+    a.remove();
+    window.setTimeout(() => URL.revokeObjectURL(url), 1000);
+  };
+
+  const handleConfirmShareProject = async () => {
+    const proj = shareModalProject;
+    if (!proj) return;
+    setIsSharingProject(true);
+    setErrorBanner(null);
+    const safeName = proj.name.replace(/[^\w\däöüÄÖÜß-]+/g, '_');
+    try {
+      if (shareFormat === 'print') {
+        setShareModalProject(null);
+        await handlePrintAnnotatedProject(proj);
+        return;
+      }
+
+      if (shareFormat === 'musicxml') {
+        const musicxml = backendConnected
+          ? proj.has_merged_musicxml
+            ? await api.fetchText(api.mergedMusicXmlUrl(proj.id))
+            : null
+          : await localStore.getMergedMusicXmlText(proj.id);
+        if (!musicxml) throw new Error('Dieses Projekt enthält keine MusicXML-Daten.');
+        const file = new File([musicxml], `${safeName}.musicxml`, {
+          type: 'application/vnd.recordare.musicxml+xml',
+        });
+        await deliverFileViaShareOrDownload(file, proj.name);
+        setShareModalProject(null);
+        return;
+      }
+
+      if (shareFormat === 'midi') {
+        const midUrl = backendConnected
+          ? api.mergedMidiUrl(proj.id)
+          : await localStore.getMergedMidiUrl(proj.id);
+        if (!midUrl) throw new Error('Dieses Projekt enthält keine MIDI-Spur.');
+        const midBlob = await fetch(midUrl).then((r) => r.blob());
+        const file = new File([midBlob], `${safeName}.mid`, { type: 'audio/midi' });
+        await deliverFileViaShareOrDownload(file, proj.name);
+        setShareModalProject(null);
+        return;
+      }
+
+      // Selective MusiScan package (.musiscan.json) respecting scope checkboxes
+      const musicxml =
+        shareOpts.includeXml && (proj.has_merged_musicxml || !backendConnected)
+          ? backendConnected
+            ? await api.fetchText(api.mergedMusicXmlUrl(proj.id)).catch(() => null)
+            : await localStore.getMergedMusicXmlText(proj.id)
+          : null;
+
+      const pages: Array<{ filename: string; dataUrl: string }> = [];
+      if (shareOpts.includePages) {
+        for (const p of proj.pages) {
+          try {
+            const blob = backendConnected
+              ? await fetch(api.pageImageUrl(proj.id, p.id)).then((r) => r.blob())
+              : await localStore.getPageImageBlob(proj.id, p.id);
+            if (blob) {
+              const dataUrl = await blobToDataUrl(blob);
+              if (dataUrl) pages.push({ filename: p.filename, dataUrl });
+            }
+          } catch {
+            // skip unreadable page
+          }
+        }
+      }
+
+      const json = serializeProjectArchive({
+        format: 'musiscan-project',
+        version: 1,
+        exported_at: new Date().toISOString(),
+        project: {
+          name: proj.name,
+          artist: proj.artist,
+          genre: proj.genre,
+          tags: proj.tags,
+          musical_key: proj.musical_key,
+          difficulty: proj.difficulty,
+          notes: proj.notes,
+          voice_label: proj.voice_label,
+          annotations: shareOpts.includeAnnotations ? forscoreStore.getAnnotations(proj.id) : [],
+          stamps: shareOpts.includeAnnotations ? forscoreStore.getStamps(proj.id) : [],
+          layers: shareOpts.includeAnnotations ? forscoreStore.getLayers(proj.id) : [],
+          jumpLinks: shareOpts.includeAnnotations ? forscoreStore.getJumpLinks(proj.id) : [],
+          bookmarks: shareOpts.includeBookmarks ? forscoreStore.getBookmarks(proj.id) : [],
+          musicxml,
+          pages,
+        },
+      });
+      const file = new File([json], `${safeName}.musiscan.json`, { type: 'application/json' });
+      await deliverFileViaShareOrDownload(file, proj.name);
+      setShareModalProject(null);
+    } catch (err) {
+      setErrorBanner(err instanceof Error ? err.message : 'Teilen fehlgeschlagen.');
+    } finally {
+      setIsSharingProject(false);
     }
   };
 
@@ -2741,6 +2956,15 @@ export const App: React.FC = () => {
                                       type="button"
                                       onClick={() => {
                                         setOpenProjMenuId(null);
+                                        void handleDuplicateAsTemplate(proj);
+                                      }}
+                                    >
+                                      <Copy size={14} /> Kopieren (als Vorlage)
+                                    </button>
+                                    <button
+                                      type="button"
+                                      onClick={() => {
+                                        setOpenProjMenuId(null);
                                         setSetlistModalProjectId(proj.id);
                                       }}
                                     >
@@ -2750,10 +2974,20 @@ export const App: React.FC = () => {
                                       type="button"
                                       onClick={() => {
                                         setOpenProjMenuId(null);
+                                        setShareFormat('musiscan');
+                                        setShareModalProject(proj);
+                                      }}
+                                    >
+                                      <Share2 size={14} /> Teilen…
+                                    </button>
+                                    <button
+                                      type="button"
+                                      onClick={() => {
+                                        setOpenProjMenuId(null);
                                         void handleExportProjectArchive(proj);
                                       }}
                                     >
-                                      <Download size={14} /> Exportieren
+                                      <Download size={14} /> Schnell-Export
                                     </button>
                                     <button
                                       type="button"
@@ -3733,29 +3967,32 @@ export const App: React.FC = () => {
                   </div>
                 </div>
 
-                {/* Akzentfarbe per Procreate-Farbrad in Echtzeit */}
+                {/* Akzentfarbe als Punkt-Icon -> Farbrad-Overlay in Echtzeit + Presets */}
                 <div className="studio-popup-section">
                   <div className="row between wrap gap-1">
                     <span className="popup-section-label">{t(uiPrefs.lang, 'sys.accentLabel')}</span>
-                    <button
-                      type="button"
-                      className="ab-btn"
-                      onClick={() =>
-                        setUiPrefs((p) => ({
-                          ...p,
-                          accentHex: getThemeMeta(p.theme).defaultAccentHex,
-                        }))
-                      }
-                      title="Design-Standardfarbe wiederherstellen"
-                    >
-                      Standard
-                    </button>
                   </div>
-                  <ProcreateColorWheel
-                    size={150}
+                  <ColorDotPickerButton
+                    wheelSize={156}
                     value={uiPrefs.accentHex || getThemeMeta(uiPrefs.theme).defaultAccentHex}
                     onChange={(hex) => setUiPrefs((p) => ({ ...p, accentHex: hex }))}
                     presets={ACCENT_PRESETS.map((ac) => ac.hex)}
+                    title="Akzentfarbe per Farbrad wählen"
+                    extraRight={
+                      <button
+                        type="button"
+                        className="ab-btn"
+                        onClick={() =>
+                          setUiPrefs((p) => ({
+                            ...p,
+                            accentHex: getThemeMeta(p.theme).defaultAccentHex,
+                          }))
+                        }
+                        title="Design-Standardfarbe wiederherstellen"
+                      >
+                        Standard
+                      </button>
+                    }
                   />
                 </div>
 
@@ -4124,6 +4361,130 @@ export const App: React.FC = () => {
                   );
                 })
               )}
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* forScore-Style Selective Project Share Scope Modal */}
+      {shareModalProject && (
+        <div
+          className="modal-backdrop"
+          onClick={() => !isSharingProject && setShareModalProject(null)}
+        >
+          <div className="modal-card delete-confirm-modal" onClick={(e) => e.stopPropagation()}>
+            <div className="modal-header">
+              <div className="row gap-2">
+                <Share2 size={18} className="text-sky" />
+                <strong>Projekt teilen · {shareModalProject.name}</strong>
+              </div>
+              <button
+                type="button"
+                className="btn-icon"
+                onClick={() => !isSharingProject && setShareModalProject(null)}
+                disabled={isSharingProject}
+              >
+                <X size={18} />
+              </button>
+            </div>
+            <div className="delete-confirm-body" style={{ display: 'flex', flexDirection: 'column', gap: '0.75rem' }}>
+              <div className="studio-popup-section">
+                <span className="popup-section-label">Format auswählen</span>
+                <div className="segmented" style={{ width: '100%' }}>
+                  <button
+                    type="button"
+                    className={shareFormat === 'musiscan' ? 'active' : ''}
+                    onClick={() => setShareFormat('musiscan')}
+                  >
+                    MusiScan
+                  </button>
+                  <button
+                    type="button"
+                    className={shareFormat === 'musicxml' ? 'active' : ''}
+                    onClick={() => setShareFormat('musicxml')}
+                    disabled={!shareModalProject.has_merged_musicxml}
+                  >
+                    MusicXML
+                  </button>
+                  <button
+                    type="button"
+                    className={shareFormat === 'midi' ? 'active' : ''}
+                    onClick={() => setShareFormat('midi')}
+                    disabled={!shareModalProject.has_merged_midi && !shareModalProject.has_merged_musicxml}
+                  >
+                    MIDI
+                  </button>
+                  <button
+                    type="button"
+                    className={shareFormat === 'print' ? 'active' : ''}
+                    onClick={() => setShareFormat('print')}
+                    disabled={shareModalProject.pages.length === 0}
+                  >
+                    PDF / Druck
+                  </button>
+                </div>
+              </div>
+
+              {shareFormat === 'musiscan' && (
+                <div className="studio-popup-section">
+                  <span className="popup-section-label">Umfang des geteilten Projekts</span>
+                  <label className="row gap-2 small">
+                    <input
+                      type="checkbox"
+                      checked={shareOpts.includePages}
+                      onChange={(e) => setShareOpts((o) => ({ ...o, includePages: e.target.checked }))}
+                    />
+                    Vorlagenbilder / PDF-Seiten ({shareModalProject.pages.length})
+                  </label>
+                  <label className="row gap-2 small">
+                    <input
+                      type="checkbox"
+                      checked={shareOpts.includeXml}
+                      onChange={(e) => setShareOpts((o) => ({ ...o, includeXml: e.target.checked }))}
+                    />
+                    Erkannte Noten (MusicXML)
+                  </label>
+                  <label className="row gap-2 small">
+                    <input
+                      type="checkbox"
+                      checked={shareOpts.includeAnnotations}
+                      onChange={(e) =>
+                        setShareOpts((o) => ({ ...o, includeAnnotations: e.target.checked }))
+                      }
+                    />
+                    Notizen, Marker &amp; Ebenen
+                  </label>
+                  <label className="row gap-2 small">
+                    <input
+                      type="checkbox"
+                      checked={shareOpts.includeBookmarks}
+                      onChange={(e) =>
+                        setShareOpts((o) => ({ ...o, includeBookmarks: e.target.checked }))
+                      }
+                    />
+                    Lesezeichen / Heft-Einträge
+                  </label>
+                </div>
+              )}
+
+              <div className="row gap-2" style={{ justifyContent: 'flex-end' }}>
+                <button
+                  type="button"
+                  className="btn btn-secondary btn-sm"
+                  onClick={() => setShareModalProject(null)}
+                  disabled={isSharingProject}
+                >
+                  Abbrechen
+                </button>
+                <button
+                  type="button"
+                  className="btn btn-primary btn-sm"
+                  onClick={() => void handleConfirmShareProject()}
+                  disabled={isSharingProject}
+                >
+                  <Share2 size={14} /> {isSharingProject ? 'Teile…' : 'Jetzt teilen'}
+                </button>
+              </div>
             </div>
           </div>
         </div>

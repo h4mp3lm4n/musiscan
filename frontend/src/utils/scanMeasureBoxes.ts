@@ -16,12 +16,13 @@ interface StaffBand {
 /**
  * Pure-Canvas visual detector that locates staff systems, left clef/key margins,
  * and vertical barlines directly from a sheet-music image so playback highlighting
- * tracks the actual printed/scanned geometry with zero linear-interpolation offset.
+ * tracks the actual printed/scanned geometry cleanly (even with pickup measures like Chopin Op. 28).
  */
 export async function detectVisualMeasureBoxesFromImage(
   imgUrl: string,
   totalMeasures: number,
-  systemBreakMeasures?: number[]
+  systemBreakMeasures?: number[],
+  measureWeights?: number[]
 ): Promise<VisualMeasureBox[]> {
   if (!imgUrl || totalMeasures <= 0) return [];
 
@@ -55,8 +56,8 @@ export async function detectVisualMeasureBoxesFromImage(
   }
 
   // 1. Find horizontal staff lines via dark pixel row projection
-  const xStart = Math.floor(w * 0.04);
-  const xEnd = Math.ceil(w * 0.96);
+  const xStart = Math.floor(w * 0.05);
+  const xEnd = Math.ceil(w * 0.95);
   const span = Math.max(1, xEnd - xStart);
   const rowDarkRatio = new Float32Array(h);
   for (let y = 0; y < h; y++) {
@@ -68,11 +69,11 @@ export async function detectVisualMeasureBoxesFromImage(
     rowDarkRatio[y] = dark / span;
   }
 
-  // Collect peak rows representing horizontal staff lines
+  // Collect peak rows representing horizontal staff lines (stricter ratio filters out titles/text)
   const peakYs: number[] = [];
   for (let y = 2; y < h - 2; y++) {
     const r = rowDarkRatio[y];
-    if (r >= 0.28 && r >= rowDarkRatio[y - 1] && r >= rowDarkRatio[y + 1]) {
+    if (r >= 0.34 && r >= rowDarkRatio[y - 1] && r >= rowDarkRatio[y + 1]) {
       if (peakYs.length === 0 || y - peakYs[peakYs.length - 1] >= 3) {
         peakYs.push(y);
       }
@@ -90,13 +91,19 @@ export async function detectVisualMeasureBoxesFromImage(
     }
     gaps.sort((a, b) => a - b);
     const estLineGap = gaps.length > 0 ? gaps[Math.floor(gaps.length * 0.45)] : 7;
-    const maxStaffInternalGap = Math.max(10, Math.round(estLineGap * 2.2));
+    const maxStaffInternalGap = Math.max(10, Math.round(estLineGap * 2.1));
 
     const flushStaff = (pts: number[]) => {
-      if (pts.length >= 3) {
-        const y0 = Math.max(0, pts[0] - Math.round(estLineGap * 1.4));
-        const y1 = Math.min(h - 1, pts[pts.length - 1] + Math.round(estLineGap * 1.4));
-        // Find active horizontal extent of staff
+      if (pts.length >= 4 && pts.length <= 7) {
+        // Check spacing uniformity so multi-line titles never masquerade as a 5-line staff
+        const lineGaps: number[] = [];
+        for (let k = 1; k < pts.length; k++) lineGaps.push(pts[k] - pts[k - 1]);
+        const minG = Math.min(...lineGaps);
+        const maxG = Math.max(...lineGaps);
+        if (maxG > minG * 2.4) return;
+
+        const y0 = Math.max(0, pts[0] - Math.round(estLineGap * 1.35));
+        const y1 = Math.min(h - 1, pts[pts.length - 1] + Math.round(estLineGap * 1.35));
         let sx0 = w - 1;
         let sx1 = 0;
         const midY = Math.round((pts[0] + pts[pts.length - 1]) / 2);
@@ -113,7 +120,7 @@ export async function detectVisualMeasureBoxesFromImage(
             if (x > sx1) sx1 = x;
           }
         }
-        if (sx1 > sx0 + w * 0.25) {
+        if (sx1 - sx0 >= w * 0.5) {
           singleStaves.push({ y0, y1, x0: sx0, x1: sx1 });
         }
       }
@@ -130,7 +137,7 @@ export async function detectVisualMeasureBoxesFromImage(
     flushStaff(curGroup);
   }
 
-  // Merge vertically paired staves (e.g. piano grand staff) unless count matches single-staff
+  // Merge vertically paired staves (e.g. piano grand staff) cleanly matching expected MusicXML systems
   const expectedSystems =
     systemBreakMeasures && systemBreakMeasures.length > 0 ? systemBreakMeasures.length : 0;
 
@@ -157,7 +164,6 @@ export async function detectVisualMeasureBoxesFromImage(
         );
       }
     } else {
-      // Distance heuristic: merge pairs closer than average inter-system gap
       const avgStaffH =
         singleStaves.reduce((acc, s) => acc + (s.y1 - s.y0), 0) / singleStaves.length;
       let i = 0;
@@ -182,7 +188,6 @@ export async function detectVisualMeasureBoxesFromImage(
     systems = singleStaves;
   }
 
-  // Fallback if sheet couldn't be segmented cleanly into systems
   if (systems.length === 0) {
     const numRows = expectedSystems > 0 ? expectedSystems : Math.max(1, Math.ceil(totalMeasures / 4));
     for (let r = 0; r < numRows; r++) {
@@ -195,7 +200,7 @@ export async function detectVisualMeasureBoxesFromImage(
     }
   }
 
-  // 2. Compute measures per system row using MusicXML breaks if known, or visual barline counts
+  // 2. Compute exact measure counts per system using MusicXML breaks if system count aligns
   const ng = systems.length;
   const sysCounts: number[] = new Array(ng).fill(1);
   if (expectedSystems > 0 && expectedSystems === ng && systemBreakMeasures) {
@@ -215,7 +220,7 @@ export async function detectVisualMeasureBoxesFromImage(
     }
   }
 
-  // 3. Inside each system band, detect left clef/key header end AND interior vertical barlines!
+  // 3. Inside each system band, find left clef/key header end AND interior vertical barlines
   const boxes: VisualMeasureBox[] = [];
   let mNum = 1;
 
@@ -227,9 +232,9 @@ export async function detectVisualMeasureBoxesFromImage(
     const sysH = Math.max(8, sy1 - sy0 + 1);
     const sysW = Math.max(40, sys.x1 - sys.x0);
 
-    // Find vertical barline hits across [y0..y1] (tilt-tolerant +-3px window)
+    // Find vertical barlines across [y0..y1] (tilt-tolerant +-3px window)
     const win = Math.max(2, Math.round(w * 0.004));
-    const startX = sys.x0 + Math.round(sysW * 0.06);
+    const startX = sys.x0 + Math.round(sysW * 0.05);
     const hits: number[] = [];
     for (let x = startX; x <= sys.x1; x++) {
       let covered = 0;
@@ -253,8 +258,8 @@ export async function detectVisualMeasureBoxesFromImage(
       }
     }
 
-    // Cluster hit columns into discrete vertical barlines
-    const minGap = Math.max(18, Math.round(sysW / (cnt * 2.4)));
+    // Small minimum gap preserves narrow pickup measures (e.g. Chopin Op. 28 m.1 Auftakt!)
+    const minGap = Math.max(12, Math.round(sysW * 0.032));
     const barsPx: number[] = [];
     let lastX = -9999;
     let sumX = 0;
@@ -271,24 +276,53 @@ export async function detectVisualMeasureBoxesFromImage(
     }
     if (sumC > 0) barsPx.push(sumX / sumC);
 
-    // Estimate left clef/key/time header width from first measure gap & symbol density
-    // On System 0 (clef + key + time), header is typically ~13-17% of width;
-    // on continuation systems, ~8-12% of width unless a barline tells us exactly where m1 ends!
-    const headerFrac = s === 0 ? 0.125 : 0.085;
+    // Compute normalized weights for this system's measures (supports narrow pickups)
+    const localWeights: number[] = [];
+    for (let c = 0; c < cnt; c++) {
+      const mw = measureWeights?.[mNum - 1 + c];
+      localWeights.push(mw && mw > 0 ? mw : 1);
+    }
+    const localSum = localWeights.reduce((a, b) => a + b, 0) || cnt;
+
+    const headerFrac = s === 0 ? 0.115 : 0.075;
     const defaultLeft0Px = Math.min(sys.x1 - 30, sys.x0 + Math.round(sysW * headerFrac));
-    const filteredBars = barsPx.filter((bx) => bx > defaultLeft0Px + minGap * 0.45);
+    const filteredBars = barsPx.filter((bx) => bx > defaultLeft0Px + Math.max(8, sysW * 0.025));
+
+    // Weighted target cuts for smart nearest barline matching when extra vertical lines exist
+    const weightedCuts: number[] = [defaultLeft0Px];
+    let accW = 0;
+    for (let c = 0; c < cnt; c++) {
+      accW += localWeights[c];
+      weightedCuts.push(defaultLeft0Px + (accW / localSum) * (sys.x1 - defaultLeft0Px));
+    }
 
     let cutsPx: number[] = [];
     if (filteredBars.length === cnt) {
       cutsPx = [defaultLeft0Px, ...filteredBars];
     } else if (filteredBars.length + 1 === cnt) {
       cutsPx = [defaultLeft0Px, ...filteredBars, sys.x1];
-    } else {
-      // Smooth division across actual active music area (right of left clef/key margin)
-      const step = (sys.x1 - defaultLeft0Px) / cnt;
-      for (let i = 0; i <= cnt; i++) {
-        cutsPx.push(defaultLeft0Px + i * step);
+    } else if (filteredBars.length > cnt) {
+      // Pick the subset of detected barlines closest to expected weighted barline positions
+      const picked: number[] = [];
+      let searchStart = 0;
+      for (let c = 1; c < cnt; c++) {
+        const targetX = weightedCuts[c];
+        let bestIdx = searchStart;
+        let bestDist = Infinity;
+        for (let k = searchStart; k <= filteredBars.length - (cnt - c); k++) {
+          const d = Math.abs(filteredBars[k] - targetX);
+          if (d < bestDist) {
+            bestDist = d;
+            bestIdx = k;
+          }
+        }
+        picked.push(filteredBars[bestIdx]);
+        searchStart = bestIdx + 1;
       }
+      const endBar = filteredBars[filteredBars.length - 1];
+      cutsPx = [defaultLeft0Px, ...picked, endBar > (picked[picked.length - 1] ?? defaultLeft0Px) ? endBar : sys.x1];
+    } else {
+      cutsPx = weightedCuts;
     }
 
     const padY = Math.round(sysH * 0.06);

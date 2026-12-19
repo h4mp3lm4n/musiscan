@@ -140,12 +140,13 @@ function invalidateBlobUrl(blobKey: string): void {
   }
 }
 
-const DEMO_CHOPIN_FIX_FLAG = 'musiscan_demo_chopin_44_v1';
+const DEMO_CHOPIN_FIX_FLAG = 'musiscan_demo_chopin_44_v2';
 
 async function ensureDemoSeeded(): Promise<void> {
   if (localStorage.getItem(SEEDED_FLAG)) {
     if (!localStorage.getItem(DEMO_CHOPIN_FIX_FLAG)) {
       try {
+        localStorage.removeItem('musiscan_measure_boxes:demo-chopin-28-4');
         const chopin = await idbGet<ProjectInfo>(STORE_PROJECTS, 'demo-chopin-28-4');
         if (chopin && chopin.pages.length > 0) {
           const res = await fetch('./demo/chopin_op28_4.musicxml');

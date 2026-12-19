@@ -292,3 +292,110 @@ export const ProcreateColorWheel: React.FC<ProcreateColorWheelProps> = ({
     </div>
   );
 };
+
+interface ColorDotPickerButtonProps {
+  value: string;
+  onChange: (hex: string) => void;
+  presets?: string[];
+  label?: string;
+  wheelSize?: number;
+  title?: string;
+  extraRight?: React.ReactNode;
+}
+
+/**
+ * Compact circular color dot + optional inline preset dots.
+ * Clicking the dot opens the interactive ProcreateColorWheel in a non-clipped floating overlay.
+ */
+export const ColorDotPickerButton: React.FC<ColorDotPickerButtonProps> = ({
+  value,
+  onChange,
+  presets = [],
+  label,
+  wheelSize = 158,
+  title = 'Farbrad öffnen',
+  extraRight,
+}) => {
+  const [open, setOpen] = useState(false);
+  const [pos, setPos] = useState<{ left: number; top: number }>({ left: 16, top: 80 });
+  const btnRef = useRef<HTMLButtonElement | null>(null);
+
+  const openOverlay = () => {
+    if (btnRef.current) {
+      const rect = btnRef.current.getBoundingClientRect();
+      const cardW = wheelSize + 44;
+      const cardH = wheelSize + 100;
+      const left = Math.max(10, Math.min(window.innerWidth - cardW - 10, rect.left - cardW / 3));
+      const preferAbove = rect.bottom + cardH > window.innerHeight - 16;
+      const top = preferAbove
+        ? Math.max(12, rect.top - cardH - 8)
+        : Math.min(window.innerHeight - cardH - 12, rect.bottom + 8);
+      setPos({ left, top });
+    }
+    setOpen((v) => !v);
+  };
+
+  return (
+    <div className="color-dot-inline-row">
+      {label && <span className="tiny muted">{label}</span>}
+      <button
+        ref={btnRef}
+        type="button"
+        className={`color-wheel-dot-btn ${open ? 'open' : ''}`}
+        style={{ backgroundColor: value }}
+        onClick={openOverlay}
+        title={title}
+        aria-label={title}
+      >
+        <span className="color-dot-ring" />
+      </button>
+      {presets.map((hex) => (
+        <button
+          key={hex}
+          type="button"
+          className={`procreate-swatch-btn ${
+            value.toLowerCase() === hex.toLowerCase() ? 'active' : ''
+          }`}
+          style={{ backgroundColor: hex }}
+          onClick={() => onChange(hex)}
+          aria-label={`Farbe ${hex}`}
+          title={hex}
+        />
+      ))}
+      {extraRight}
+      {open && (
+        <>
+          <div
+            className="color-wheel-popover-backdrop"
+            onClick={() => setOpen(false)}
+          />
+          <div
+            className="color-wheel-popover-card"
+            style={{ left: pos.left, top: pos.top }}
+            onClick={(e) => e.stopPropagation()}
+          >
+            <div className="row between" style={{ width: '100%', marginBottom: '0.25rem' }}>
+              <span className="tiny" style={{ fontWeight: 700 }}>
+                {label || 'Farbrad'}
+              </span>
+              <button
+                type="button"
+                className="btn-icon"
+                onClick={() => setOpen(false)}
+                title="Schließen"
+              >
+                ✕
+              </button>
+            </div>
+            <ProcreateColorWheel
+              value={value}
+              onChange={onChange}
+              size={wheelSize}
+              presets={presets}
+            />
+          </div>
+        </>
+      )}
+    </div>
+  );
+};
