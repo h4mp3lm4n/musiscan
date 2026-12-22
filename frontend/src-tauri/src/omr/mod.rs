@@ -123,16 +123,13 @@ fn ensure_ort_initialized() -> Result<(), String> {
     res.clone()
 }
 
-fn find_audiveris_exe() -> Option<PathBuf> {
-    #[cfg(target_os = "windows")]
-    {
-        let candidates = [
-            PathBuf::from(r"C:\Program Files\Audiveris\Audiveris.exe"),
-            PathBuf::from(r"C:\Program Files (x86)\Audiveris\Audiveris.exe"),
-        ];
-        for c in candidates {
-            if c.exists() {
-                return Some(c);
+fn find_precision_omr_exe() -> Option<PathBuf> {
+    if let Ok(env_path) = std::env::var("MUSISCAN_PRECISION_OMR_BIN") {
+        let trimmed = env_path.trim();
+        if !trimmed.is_empty() {
+            let p = PathBuf::from(trimmed);
+            if p.exists() {
+                return Some(p);
             }
         }
     }
@@ -144,7 +141,7 @@ pub fn detect_capabilities() -> NativeCapabilities {
 }
 
 pub fn detect_capabilities_with_dir(data_dir: Option<&Path>) -> NativeCapabilities {
-    let has_audiveris = find_audiveris_exe().is_some();
+    let has_precision = find_precision_omr_exe().is_some();
     let has_hw_v4 = data_dir.map(models::has_handwriting_v4_weights).unwrap_or(false);
     let os_name = std::env::consts::OS;
 
@@ -173,15 +170,15 @@ pub fn detect_capabilities_with_dir(data_dir: Option<&Path>) -> NativeCapabiliti
         },
     ];
 
-    if has_audiveris {
+    if has_precision {
         engines.push(NativeEngineInfo {
-            id: "audiveris".into(),
-            name: "Audiveris Präzision (Desktop)".into(),
-            short_label: "Audiveris".into(),
+            id: "precision".into(),
+            name: "Optische Präzision (Desktop)".into(),
+            short_label: "Präzision".into(),
             description: "Klassische Hochpräzisions-OMR für komplexe mehrstimmige Druck-Partituren & Chornoten.".into(),
             available: true,
             recommended_for: "Mehrstimmige Druck-Partituren & Chornoten".into(),
-            status_message: Some(format!("Audiveris bereit ({os_name})")),
+            status_message: Some(format!("Präzision bereit ({os_name})")),
         });
     }
 
@@ -215,9 +212,9 @@ pub fn recognize_image_native(
         .decode(clean_b64.trim())
         .map_err(|e| format!("Ungültige Bilddaten: {e}"))?;
 
-    // Optional Desktop Audiveris path (Windows only)
-    if engine == "audiveris" {
-        return run_audiveris_cli(app, &raw_bytes);
+    // Optional Desktop precision engine path
+    if engine == "precision" {
+        return run_precision_cli(app, &raw_bytes);
     }
 
     // Native Pure-Rust + ONNX Runtime (homr) Pipeline (Windows, Android, iOS)
@@ -1053,20 +1050,21 @@ fn score_handwriting_system(
     (score, needs_retry)
 }
 
-fn run_audiveris_cli(
+fn run_precision_cli(
     app: &AppHandle,
     raw_bytes: &[u8],
 ) -> Result<NativeRecognizeResult, String> {
-    let exe = find_audiveris_exe().ok_or("Audiveris ist auf diesem Gerät nicht installiert.")?;
+    let exe = find_precision_omr_exe()
+        .ok_or("Die optionale Desktop-Präzisions-Engine ist auf diesem Gerät nicht konfiguriert.")?;
     let tmp_dir = tempfile::tempdir().map_err(|e| format!("Temp-Ordner Fehler: {e}"))?;
     let cleaned_path = tmp_dir.path().join("input.png");
 
     emit_progress(app, 20, "Schattenkorrektur & Kontrastoptimierung…");
     let tele = preprocess::preprocess_sheet_bytes(raw_bytes, &cleaned_path)?;
 
-    let out_dir = tmp_dir.path().join("aud_out");
+    let out_dir = tmp_dir.path().join("precision_out");
     std::fs::create_dir_all(&out_dir).map_err(|e| e.to_string())?;
-    emit_progress(app, 45, "Partitur wird mit Audiveris erkannt…");
+    emit_progress(app, 45, "Partitur wird mit Präzisions-Engine erkannt…");
 
     let status = Command::new(exe)
         .args([
@@ -1077,24 +1075,24 @@ fn run_audiveris_cli(
             cleaned_path.to_str().unwrap_or("input.png"),
         ])
         .output()
-        .map_err(|e| format!("Audiveris Startfehler: {e}"))?;
+        .map_err(|e| format!("Präzisions-Engine Startfehler: {e}"))?;
 
     if !status.status.success() {
         return Err(format!(
-            "Audiveris fehlgeschlagen: {}",
+            "Präzisions-Engine fehlgeschlagen: {}",
             String::from_utf8_lossy(&status.stderr)
         ));
     }
 
     let xml_text = find_first_xml_recursive(&out_dir)
-        .ok_or("Audiveris hat keine MusicXML-Datei erzeugt.")?;
+        .ok_or("Die Präzisions-Engine hat keine MusicXML-Datei erzeugt.")?;
     emit_progress(app, 100, "Notensatz fertig!");
     Ok(NativeRecognizeResult {
         musicxml: xml_text,
-        engine_used: "audiveris".into(),
+        engine_used: "precision".into(),
         shadow_normalized: tele.shadow_normalized,
         measure_boxes: Vec::new(),
-        model_variant: Some("audiveris".into()),
+        model_variant: Some("precision-desktop".into()),
     })
 }
 

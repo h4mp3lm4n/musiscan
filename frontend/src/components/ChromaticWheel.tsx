@@ -1,7 +1,7 @@
 import React, { useEffect, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
 
-interface ProcreateColorWheelProps {
+export interface ChromaticWheelProps {
   value: string;
   onChange: (hex: string) => void;
   size?: number;
@@ -87,7 +87,7 @@ const DEFAULT_PRESETS = [
   '#1e293b',
 ];
 
-export const ProcreateColorWheel: React.FC<ProcreateColorWheelProps> = ({
+export const ChromaticWheel: React.FC<ChromaticWheelProps> = ({
   value,
   onChange,
   size = 152,
@@ -243,19 +243,19 @@ export const ProcreateColorWheel: React.FC<ProcreateColorWheelProps> = ({
   };
 
   return (
-    <div className="procreate-wheel-wrap">
+    <div className="chromatic-wheel-wrap">
       {label && (
-        <div className="procreate-wheel-header">
-          <span className="procreate-wheel-label">{label}</span>
-          <span className="procreate-wheel-hex">
-            <i className="procreate-hex-swatch" style={{ background: value }} />
+        <div className="chromatic-wheel-header">
+          <span className="chromatic-wheel-label">{label}</span>
+          <span className="chromatic-wheel-hex">
+            <i className="chromatic-hex-swatch" style={{ background: value }} />
             {value.toUpperCase()}
           </span>
         </div>
       )}
       <canvas
         ref={canvasRef}
-        className="procreate-wheel-canvas"
+        className="chromatic-wheel-canvas"
         style={{ width: size, height: size, touchAction: 'none' }}
         onPointerDown={(e) => {
           e.preventDefault();
@@ -275,12 +275,12 @@ export const ProcreateColorWheel: React.FC<ProcreateColorWheelProps> = ({
         }}
       />
       {presets.length > 0 && (
-        <div className="procreate-swatch-row">
+        <div className="chromatic-swatch-row">
           {presets.map((hex) => (
             <button
               key={hex}
               type="button"
-              className={`procreate-swatch-btn ${
+              className={`chromatic-swatch-btn ${
                 value.toLowerCase() === hex.toLowerCase() ? 'active' : ''
               }`}
               style={{ background: hex }}
@@ -306,7 +306,7 @@ interface ColorDotPickerButtonProps {
 
 /**
  * Compact circular color dot trigger.
- * Only renders the current active color dot inline; clicking opens ProcreateColorWheel
+ * Only renders the current active color dot inline; clicking opens ChromaticWheel
  * inside a `document.body` Portal (with presets underneath) so transformed/clipped floating panels
  * never hide or trap the wheel overlay.
  */
@@ -384,7 +384,7 @@ export const ColorDotPickerButton: React.FC<ColorDotPickerButtonProps> = ({
                   </button>
                 </div>
               </div>
-              <ProcreateColorWheel
+              <ChromaticWheel
                 value={value}
                 onChange={onChange}
                 size={wheelSize}

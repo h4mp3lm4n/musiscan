@@ -56,7 +56,7 @@ import {
 } from 'lucide-react';
 import { api, getBackendOrigin, setBackendOrigin } from './api';
 import { localStore } from './browser/localStore';
-import { forscoreStore } from './browser/forscoreStore';
+import { scoreLibraryStore } from './browser/scoreLibraryStore';
 import {
   exportBookmarksCsv,
   exportSetlistCsv,
@@ -70,7 +70,7 @@ import {
 } from './browser/scoreTools';
 import { isTauriNative, type OmrCvProgress } from './native/tauriBridge';
 import { CameraModal } from './components/CameraModal';
-import { ColorDotPickerButton } from './components/ProcreateColorWheel';
+import { ColorDotPickerButton } from './components/ChromaticWheel';
 import {
   ImageCropEnhanceEditor,
   type ImageCropEnhanceState,
@@ -240,12 +240,12 @@ export const App: React.FC = () => {
     pageMidi: string | null;
   }>({ mergedXml: null, mergedMidi: null, pageXml: null, pageMidi: null });
 
-  // Library filtering, forScore Setlists & view mode
+  // Library filtering, Setlists & view mode
   const [groupBy, setGroupBy] = useState<GroupByMode>('none');
   const [libraryLayout, setLibraryLayout] = useState<'list' | 'grid'>('list');
   const [searchQuery, setSearchQuery] = useState('');
   const [newProjectName, setNewProjectName] = useState('');
-  const [setlists, setSetlists] = useState<SetlistInfo[]>(() => forscoreStore.listSetlists());
+  const [setlists, setSetlists] = useState<SetlistInfo[]>(() => scoreLibraryStore.listSetlists());
   const [newSetlistName, setNewSetlistName] = useState('');
   const [activeSetlistId, setActiveSetlistId] = useState<string | null>(null);
   const [setlistModalProjectId, setSetlistModalProjectId] = useState<string | null>(null);
@@ -608,7 +608,7 @@ export const App: React.FC = () => {
           api.listProjects(),
           api.getTaxonomy(),
         ]);
-        const enriched = forscoreStore.enrichProjects(list);
+        const enriched = scoreLibraryStore.enrichProjects(list);
         setBackendConnected(true);
         setCapabilities(caps);
         setSelectedEngine(caps.recommended_engine);
@@ -628,7 +628,7 @@ export const App: React.FC = () => {
       localStore.listProjects(),
       localStore.getTaxonomy(),
     ]);
-    const enriched = forscoreStore.enrichProjects(list);
+    const enriched = scoreLibraryStore.enrichProjects(list);
     setCapabilities(localCaps);
     setSelectedEngine(localCaps.recommended_engine);
     setProjects(enriched);
@@ -645,7 +645,7 @@ export const App: React.FC = () => {
     activeProject?.pages.find((p) => p.id === selectedPageId) ?? activeProject?.pages[0] ?? null;
 
   useEffect(() => {
-    setBookmarks(activeProject ? forscoreStore.getBookmarks(activeProject.id) : []);
+    setBookmarks(activeProject ? scoreLibraryStore.getBookmarks(activeProject.id) : []);
     setNewBookmarkTitle('');
     setNewBookmarkPage(1);
     setSelectingPages(false);
@@ -719,7 +719,7 @@ export const App: React.FC = () => {
   };
 
   const syncProject = (raw: ProjectInfo) => {
-    const updated = forscoreStore.enrichProjects([raw])[0];
+    const updated = scoreLibraryStore.enrichProjects([raw])[0];
     setActiveProject(updated);
     setProjects((prev) => {
       const exists = prev.some((p) => p.id === updated.id);
@@ -730,7 +730,7 @@ export const App: React.FC = () => {
 
   const toggleFavorite = (proj: ProjectInfo) => {
     const nextFav = !proj.favorite;
-    forscoreStore.saveProjectMeta(proj.id, { favorite: nextFav });
+    scoreLibraryStore.saveProjectMeta(proj.id, { favorite: nextFav });
     setProjects((prev) => prev.map((p) => (p.id === proj.id ? { ...p, favorite: nextFav } : p)));
     if (activeProject?.id === proj.id) {
       setActiveProject((prev) => (prev ? { ...prev, favorite: nextFav } : null));
@@ -740,7 +740,7 @@ export const App: React.FC = () => {
   const handleCreateSetlist = (e: React.FormEvent) => {
     e.preventDefault();
     if (!newSetlistName.trim()) return;
-    setSetlists(forscoreStore.createSetlist(newSetlistName));
+    setSetlists(scoreLibraryStore.createSetlist(newSetlistName));
     setNewSetlistName('');
   };
 
@@ -805,7 +805,7 @@ export const App: React.FC = () => {
       if (origBlob) {
         setEditingPage((prev) => (prev ? { ...prev, blob: origBlob } : null));
       }
-      forscoreStore.savePageTransform(editingPage.projectId, editingPage.page.id, null);
+      scoreLibraryStore.savePageTransform(editingPage.projectId, editingPage.page.id, null);
       setEditingPageHasBackup(false);
       setPageEditorState({
         cropMode: 'none',
@@ -850,7 +850,7 @@ export const App: React.FC = () => {
         nextBlob
       );
       syncProject(updated);
-      forscoreStore.savePageTransform(editingPage.projectId, editingPage.page.id, {
+      scoreLibraryStore.savePageTransform(editingPage.projectId, editingPage.page.id, {
         cropMode: pageEditorState.cropMode,
         ...(pageEditorState.cropMode === 'rect' ? { rect: pageEditorState.rect } : {}),
         ...(pageEditorState.cropMode === 'quad' ? { quad: pageEditorState.quad } : {}),
@@ -1041,7 +1041,7 @@ export const App: React.FC = () => {
             difficulty: p.difficulty,
             notes: p.notes,
             voice_label: p.voice_label,
-            annotations: forscoreStore.getAnnotations(p.id),
+            annotations: scoreLibraryStore.getAnnotations(p.id),
             musicxml,
           };
         })
@@ -1092,21 +1092,21 @@ export const App: React.FC = () => {
           targetId = created.id;
         }
         if (targetId) {
-          forscoreStore.saveProjectMeta(targetId, {
+          scoreLibraryStore.saveProjectMeta(targetId, {
             musical_key: item.musical_key,
             difficulty: item.difficulty,
             notes: item.notes,
             voice_label: item.voice_label,
           });
           if (Array.isArray(item.annotations) && item.annotations.length > 0) {
-            forscoreStore.saveAnnotations(targetId, item.annotations);
+            scoreLibraryStore.saveAnnotations(targetId, item.annotations);
           }
           importedIds.push(targetId);
         }
       }
-      setSetlists(forscoreStore.upsertSetlist(bundle.setlist_name, importedIds));
+      setSetlists(scoreLibraryStore.upsertSetlist(bundle.setlist_name, importedIds));
       const all = await localStore.listProjects();
-      setProjects(forscoreStore.enrichProjects(all));
+      setProjects(scoreLibraryStore.enrichProjects(all));
       setGroupBy('setlist');
       void refreshTaxonomy(backendConnected);
     } catch (err) {
@@ -1225,7 +1225,7 @@ export const App: React.FC = () => {
             difficulty: p.difficulty,
             notes: p.notes,
             voice_label: p.voice_label,
-            annotations: forscoreStore.getAnnotations(p.id),
+            annotations: scoreLibraryStore.getAnnotations(p.id),
             musicxml,
           };
         })
@@ -1262,7 +1262,7 @@ export const App: React.FC = () => {
       for (const id of batchSelectedIds) {
         if (backendConnected) await api.deleteProject(id);
         else await localStore.deleteProject(id);
-        setSetlists(forscoreStore.removeProjectReferences(id));
+        setSetlists(scoreLibraryStore.removeProjectReferences(id));
       }
       const deletedSet = new Set(batchSelectedIds);
       const remaining = projects.filter((p) => !deletedSet.has(p.id));
@@ -1293,7 +1293,7 @@ export const App: React.FC = () => {
     try {
       if (backendConnected) await api.deleteProject(projectId);
       else await localStore.deleteProject(projectId);
-      setSetlists(forscoreStore.removeProjectReferences(projectId));
+      setSetlists(scoreLibraryStore.removeProjectReferences(projectId));
       const remaining = projects.filter((p) => p.id !== projectId);
       setProjects(remaining);
       if (activeProject?.id === projectId) {
@@ -1542,11 +1542,11 @@ export const App: React.FC = () => {
           difficulty: proj.difficulty,
           notes: proj.notes,
           voice_label: proj.voice_label,
-          annotations: forscoreStore.getAnnotations(proj.id),
-          stamps: forscoreStore.getStamps(proj.id),
-          layers: forscoreStore.getLayers(proj.id),
-          jumpLinks: forscoreStore.getJumpLinks(proj.id),
-          bookmarks: forscoreStore.getBookmarks(proj.id),
+          annotations: scoreLibraryStore.getAnnotations(proj.id),
+          stamps: scoreLibraryStore.getStamps(proj.id),
+          layers: scoreLibraryStore.getLayers(proj.id),
+          jumpLinks: scoreLibraryStore.getJumpLinks(proj.id),
+          bookmarks: scoreLibraryStore.getBookmarks(proj.id),
           musicxml,
           pages,
         },
@@ -1606,7 +1606,7 @@ export const App: React.FC = () => {
         : await localStore.createProject(templateName, baseCreate);
 
       if (proj.musical_key || proj.difficulty || proj.notes || proj.voice_label) {
-        forscoreStore.saveProjectMeta(created.id, {
+        scoreLibraryStore.saveProjectMeta(created.id, {
           musical_key: proj.musical_key,
           difficulty: proj.difficulty,
           notes: proj.notes,
@@ -1633,15 +1633,15 @@ export const App: React.FC = () => {
         }
       }
 
-      const boxes = forscoreStore.getMeasureBoxes(proj.id);
+      const boxes = scoreLibraryStore.getMeasureBoxes(proj.id);
       if (boxes.length > 0) {
-        forscoreStore.saveMeasureBoxes(created.id, boxes);
+        scoreLibraryStore.saveMeasureBoxes(created.id, boxes);
       }
-      forscoreStore.saveLayers(created.id, forscoreStore.getLayers(proj.id));
-      forscoreStore.saveAnnotations(created.id, forscoreStore.getAnnotations(proj.id));
-      forscoreStore.saveStamps(created.id, forscoreStore.getStamps(proj.id));
-      forscoreStore.saveBookmarks(created.id, forscoreStore.getBookmarks(proj.id));
-      forscoreStore.saveJumpLinks(created.id, forscoreStore.getJumpLinks(proj.id));
+      scoreLibraryStore.saveLayers(created.id, scoreLibraryStore.getLayers(proj.id));
+      scoreLibraryStore.saveAnnotations(created.id, scoreLibraryStore.getAnnotations(proj.id));
+      scoreLibraryStore.saveStamps(created.id, scoreLibraryStore.getStamps(proj.id));
+      scoreLibraryStore.saveBookmarks(created.id, scoreLibraryStore.getBookmarks(proj.id));
+      scoreLibraryStore.saveJumpLinks(created.id, scoreLibraryStore.getJumpLinks(proj.id));
 
       syncProject(created);
       openProjectOverlay(created, 'detail');
@@ -1752,11 +1752,11 @@ export const App: React.FC = () => {
           difficulty: proj.difficulty,
           notes: proj.notes,
           voice_label: proj.voice_label,
-          annotations: shareOpts.includeAnnotations ? forscoreStore.getAnnotations(proj.id) : [],
-          stamps: shareOpts.includeAnnotations ? forscoreStore.getStamps(proj.id) : [],
-          layers: shareOpts.includeAnnotations ? forscoreStore.getLayers(proj.id) : [],
-          jumpLinks: shareOpts.includeAnnotations ? forscoreStore.getJumpLinks(proj.id) : [],
-          bookmarks: shareOpts.includeBookmarks ? forscoreStore.getBookmarks(proj.id) : [],
+          annotations: shareOpts.includeAnnotations ? scoreLibraryStore.getAnnotations(proj.id) : [],
+          stamps: shareOpts.includeAnnotations ? scoreLibraryStore.getStamps(proj.id) : [],
+          layers: shareOpts.includeAnnotations ? scoreLibraryStore.getLayers(proj.id) : [],
+          jumpLinks: shareOpts.includeAnnotations ? scoreLibraryStore.getJumpLinks(proj.id) : [],
+          bookmarks: shareOpts.includeBookmarks ? scoreLibraryStore.getBookmarks(proj.id) : [],
           musicxml,
           pages,
         },
@@ -1788,14 +1788,14 @@ export const App: React.FC = () => {
       if (urls.length === 0) {
         throw new Error('Keine Vorlagen-Seiten zum Drucken gefunden.');
       }
-      const printLayers = forscoreStore.getLayers(proj.id);
+      const printLayers = scoreLibraryStore.getLayers(proj.id);
       const layerVisible = (id?: number) =>
         printLayers.find((l) => l.id === (id ?? 1))?.visible ?? true;
       openAnnotatedPrintWindow(
         proj.name,
         urls,
-        forscoreStore.getAnnotations(proj.id).filter((a) => layerVisible(a.layer)),
-        forscoreStore.getStamps(proj.id).filter((s) => layerVisible(s.layer))
+        scoreLibraryStore.getAnnotations(proj.id).filter((a) => layerVisible(a.layer)),
+        scoreLibraryStore.getStamps(proj.id).filter((s) => layerVisible(s.layer))
       );
     } catch (err) {
       setErrorBanner(err instanceof Error ? err.message : 'Druckvorschau fehlgeschlagen.');
@@ -1817,7 +1817,7 @@ export const App: React.FC = () => {
         startPage,
       },
     ].sort((a, b) => a.startPage - b.startPage);
-    forscoreStore.saveBookmarks(activeProject.id, next);
+    scoreLibraryStore.saveBookmarks(activeProject.id, next);
     setBookmarks(next);
     setNewBookmarkTitle('');
   };
@@ -1825,7 +1825,7 @@ export const App: React.FC = () => {
   const handleDeleteBookmark = (bookmarkId: string) => {
     if (!activeProject) return;
     const next = bookmarks.filter((b) => b.id !== bookmarkId);
-    forscoreStore.saveBookmarks(activeProject.id, next);
+    scoreLibraryStore.saveBookmarks(activeProject.id, next);
     setBookmarks(next);
   };
 
@@ -1859,7 +1859,7 @@ export const App: React.FC = () => {
         startPage: Math.max(1, Math.min(maxPage, bm.startPage)),
       }));
       const merged = [...bookmarks, ...clamped].sort((a, b) => a.startPage - b.startPage);
-      forscoreStore.saveBookmarks(activeProject.id, merged);
+      scoreLibraryStore.saveBookmarks(activeProject.id, merged);
       setBookmarks(merged);
     } catch (err) {
       setErrorBanner(err instanceof Error ? err.message : 'CSV-Import fehlgeschlagen.');
@@ -1883,7 +1883,7 @@ export const App: React.FC = () => {
         if (rect.x <= 0.005 && rect.y <= 0.005 && rect.w >= 0.99 && rect.h >= 0.99) continue;
         const cropped = await cropRectBlob(blob, rect);
         latest = await localStore.replacePageImage(latest.id, p.id, cropped);
-        forscoreStore.savePageTransform(latest.id, p.id, {
+        scoreLibraryStore.savePageTransform(latest.id, p.id, {
           cropMode: 'rect',
           rect,
           autoCropped: true,
@@ -1931,13 +1931,13 @@ export const App: React.FC = () => {
     const lowerName = file.name.toLowerCase();
     if (lowerName.endsWith('.4ss') || lowerName.endsWith('.4sc')) {
       setErrorBanner(null);
-      setBusyMessage(`Importiere forScore-Datei „${file.name}“…`);
+      setBusyMessage(`Importiere Setlist-/Archivdatei „${file.name}“…`);
       try {
         const buf = await file.arrayBuffer();
         const bytes = new Uint8Array(buf);
         const rawText = new TextDecoder('utf-8', { fatal: false }).decode(bytes);
         if (lowerName.endsWith('.4ss')) {
-          let slName = file.name.replace(/\.4ss$/i, '').trim() || 'forScore Setlist';
+          let slName = file.name.replace(/\.4ss$/i, '').trim() || 'Importierte Setlist';
           const itemTitles: string[] = [];
           try {
             const parsedJson = JSON.parse(rawText) as {
@@ -1964,12 +1964,12 @@ export const App: React.FC = () => {
               projects.find((p) => p.name.toLowerCase().includes(tName.toLowerCase()))?.id
             )
             .filter((id): id is string => !!id);
-          setSetlists(forscoreStore.upsertSetlist(slName, matchedIds));
+          setSetlists(scoreLibraryStore.upsertSetlist(slName, matchedIds));
           setGroupBy('setlist');
           setActiveOverlay('library');
           if (matchedIds.length === 0) {
             setErrorBanner(
-              `forScore Setlist „${slName}“ angelegt. Passende PDFs/Noten bitte ggf. einzeln importieren.`
+              `Setlist „${slName}“ angelegt. Passende PDFs/Noten bitte ggf. einzeln importieren.`
             );
           }
           return;
@@ -1986,10 +1986,10 @@ export const App: React.FC = () => {
           return;
         }
         throw new Error(
-          'Komprimiertes oder geschütztes .4sc-Paket: Bitte direkt als PDF oder MusicXML aus forScore exportieren.'
+          'Komprimiertes oder geschütztes Archivpaket: Bitte direkt als PDF oder MusicXML exportieren.'
         );
       } catch (err) {
-        setErrorBanner(err instanceof Error ? err.message : 'forScore-Import fehlgeschlagen.');
+        setErrorBanner(err instanceof Error ? err.message : 'Archiv-Import fehlgeschlagen.');
       } finally {
         setBusyMessage(null);
       }
@@ -2053,26 +2053,26 @@ export const App: React.FC = () => {
           }
         }
 
-        forscoreStore.saveProjectMeta(updated.id, {
+        scoreLibraryStore.saveProjectMeta(updated.id, {
           musical_key: ap.musical_key,
           difficulty: ap.difficulty,
           notes: ap.notes,
           voice_label: ap.voice_label,
         });
         if (ap.annotations && ap.annotations.length > 0) {
-          forscoreStore.saveAnnotations(updated.id, ap.annotations);
+          scoreLibraryStore.saveAnnotations(updated.id, ap.annotations);
         }
         if (ap.stamps && ap.stamps.length > 0) {
-          forscoreStore.saveStamps(updated.id, ap.stamps);
+          scoreLibraryStore.saveStamps(updated.id, ap.stamps);
         }
         if (ap.layers && ap.layers.length > 0) {
-          forscoreStore.saveLayers(updated.id, ap.layers);
+          scoreLibraryStore.saveLayers(updated.id, ap.layers);
         }
         if (ap.jumpLinks && ap.jumpLinks.length > 0) {
-          forscoreStore.saveJumpLinks(updated.id, ap.jumpLinks);
+          scoreLibraryStore.saveJumpLinks(updated.id, ap.jumpLinks);
         }
         if (ap.bookmarks && ap.bookmarks.length > 0) {
-          forscoreStore.saveBookmarks(updated.id, ap.bookmarks);
+          scoreLibraryStore.saveBookmarks(updated.id, ap.bookmarks);
         }
         syncProject(updated);
         setPracticeStartPageIdx(0);
@@ -3055,7 +3055,7 @@ export const App: React.FC = () => {
                             </button>
                             <button
                               className="btn-icon danger-hover"
-                              onClick={() => setSetlists(forscoreStore.deleteSetlist(sl.id))}
+                              onClick={() => setSetlists(scoreLibraryStore.deleteSetlist(sl.id))}
                               title="Setlist löschen"
                             >
                               <Trash2 size={14} />
@@ -3068,11 +3068,11 @@ export const App: React.FC = () => {
                             Noch leer – nutze das Setlist-Symbol bei einem Stück oder wähle unten.
                           </p>
                         ) : (
-                          <div className="forscore-list">
+                          <div className="library-list">
                             {slProjs.map((sp, sIdx) => (
                               <div
                                 key={sp.id}
-                                className="forscore-row"
+                                className="library-row"
                                 draggable
                                 onDragStart={() =>
                                   setDragSetlistItem({ setlistId: sl.id, index: sIdx })
@@ -3090,7 +3090,7 @@ export const App: React.FC = () => {
                                     dragSetlistItem.index !== sIdx
                                   ) {
                                     setSetlists(
-                                      forscoreStore.reorderProjectInSetlist(
+                                      scoreLibraryStore.reorderProjectInSetlist(
                                         sl.id,
                                         dragSetlistItem.index,
                                         sIdx
@@ -3112,7 +3112,7 @@ export const App: React.FC = () => {
                                   {sIdx + 1}.
                                 </span>
                                 <div
-                                  className="forscore-row-main"
+                                  className="library-row-main"
                                   onClick={() => startSetlistPractice(sl, sp.id)}
                                 >
                                   <strong className="truncate">{sp.name}</strong>
@@ -3127,7 +3127,7 @@ export const App: React.FC = () => {
                                     className="btn-icon"
                                     disabled={sIdx === 0}
                                     onClick={() =>
-                                      setSetlists(forscoreStore.moveProjectInSetlist(sl.id, sIdx, -1))
+                                      setSetlists(scoreLibraryStore.moveProjectInSetlist(sl.id, sIdx, -1))
                                     }
                                     title="Nach oben"
                                   >
@@ -3138,7 +3138,7 @@ export const App: React.FC = () => {
                                     className="btn-icon"
                                     disabled={sIdx === slProjs.length - 1}
                                     onClick={() =>
-                                      setSetlists(forscoreStore.moveProjectInSetlist(sl.id, sIdx, 1))
+                                      setSetlists(scoreLibraryStore.moveProjectInSetlist(sl.id, sIdx, 1))
                                     }
                                     title="Nach unten"
                                   >
@@ -3148,7 +3148,7 @@ export const App: React.FC = () => {
                                     type="button"
                                     className="btn-icon danger-hover"
                                     onClick={() =>
-                                      setSetlists(forscoreStore.toggleProjectInSetlist(sl.id, sp.id))
+                                      setSetlists(scoreLibraryStore.toggleProjectInSetlist(sl.id, sp.id))
                                     }
                                     title="Aus Setlist entfernen"
                                   >
@@ -3167,7 +3167,7 @@ export const App: React.FC = () => {
                             onChange={(e) => {
                               if (e.target.value) {
                                 setSetlists(
-                                  forscoreStore.toggleProjectInSetlist(sl.id, e.target.value)
+                                  scoreLibraryStore.toggleProjectInSetlist(sl.id, e.target.value)
                                 );
                               }
                             }}
@@ -3220,13 +3220,13 @@ export const App: React.FC = () => {
                         Keine Stücke in dieser Ansicht gefunden.
                       </p>
                     ) : libraryLayout === 'list' ? (
-                      <div className="forscore-list-card">
+                      <div className="library-list-card">
                         {group.items.map((proj) => {
                           const isSelected = activeProject?.id === proj.id;
                           return (
                             <div
                               key={`${group.label}-${proj.id}`}
-                              className={`forscore-row ${isSelected ? 'selected' : ''}`}
+                              className={`library-row ${isSelected ? 'selected' : ''}`}
                             >
                               {batchMode && (
                                 <input
@@ -3250,7 +3250,7 @@ export const App: React.FC = () => {
                               </button>
 
                               <div
-                                className="forscore-row-main"
+                                className="library-row-main"
                                 onClick={() => {
                                   if (batchMode) {
                                     toggleBatchSelect(proj.id);
@@ -3564,7 +3564,7 @@ export const App: React.FC = () => {
                     className="btn btn-secondary btn-xs"
                     onClick={() => importInputRef.current?.click()}
                   >
-                    <Download size={13} /> MusicXML / Archiv / .4ss importieren
+                    <Download size={13} /> MusicXML / Archiv / Setlist importieren
                   </button>
                 </div>
               </div>
@@ -4047,7 +4047,7 @@ export const App: React.FC = () => {
                     taxonomy={taxonomy}
                     onSave={async (patch) => {
                       const { musical_key, difficulty, notes, voice_label, ...basePatch } = patch;
-                      forscoreStore.saveProjectMeta(activeProject.id, {
+                      scoreLibraryStore.saveProjectMeta(activeProject.id, {
                         musical_key,
                         difficulty,
                         notes,
@@ -4634,7 +4634,7 @@ export const App: React.FC = () => {
         </div>
       )}
 
-      {/* Setlist Quick-Assign Modal (forScore style + inline create) */}
+      {/* Setlist Quick-Assign Modal (inline create) */}
       {setlistModalProjectId && (
         <div
           className="modal-backdrop"
@@ -4677,7 +4677,7 @@ export const App: React.FC = () => {
                   e.preventDefault();
                   const clean = setlistQuickName.trim();
                   if (!clean) return;
-                  setSetlists(forscoreStore.upsertSetlist(clean, [setlistModalProjectId]));
+                  setSetlists(scoreLibraryStore.upsertSetlist(clean, [setlistModalProjectId]));
                   setSetlistQuickName('');
                   setShowSetlistQuickCreate(false);
                 }}
@@ -4709,7 +4709,7 @@ export const App: React.FC = () => {
                       className={`picker-item ${included ? 'active' : ''}`}
                       onClick={() =>
                         setSetlists(
-                          forscoreStore.toggleProjectInSetlist(sl.id, setlistModalProjectId)
+                          scoreLibraryStore.toggleProjectInSetlist(sl.id, setlistModalProjectId)
                         )
                       }
                     >
@@ -4728,7 +4728,7 @@ export const App: React.FC = () => {
         </div>
       )}
 
-      {/* forScore-Style Selective Project Share Scope Modal */}
+      {/* Selective Project Share Scope Modal */}
       {shareModalProject && (
         <div
           className="modal-backdrop"

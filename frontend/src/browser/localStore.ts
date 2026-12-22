@@ -19,7 +19,7 @@ import {
   type OmrCvProgress,
 } from '../native/tauriBridge';
 import { splitPdfInBrowser } from './pdfSplit';
-import { forscoreStore } from './forscoreStore';
+import { scoreLibraryStore } from './scoreLibraryStore';
 
 const DB_NAME = 'musiscan_local_v1';
 const DB_VERSION = 1;
@@ -691,7 +691,7 @@ export const localStore = {
           const offset = project.pages
             .slice(0, pageIdx)
             .reduce((acc, p) => acc + (p.measure_count || 0), 0);
-          const existing = forscoreStore.getMeasureBoxes(projectId).filter((b) => b.pageIdx !== pageIdx);
+          const existing = scoreLibraryStore.getMeasureBoxes(projectId).filter((b) => b.pageIdx !== pageIdx);
           const nextBoxes = [
             ...existing,
             ...res.measureBoxes.map((b) => ({
@@ -703,7 +703,7 @@ export const localStore = {
               y1: b.y1,
             })),
           ];
-          forscoreStore.saveMeasureBoxes(projectId, nextBoxes);
+          scoreLibraryStore.saveMeasureBoxes(projectId, nextBoxes);
         }
       } else {
         const res = await recognizeImageInBrowser(imgBlob, (msg) => {

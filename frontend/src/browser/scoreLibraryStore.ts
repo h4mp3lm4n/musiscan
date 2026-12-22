@@ -11,7 +11,7 @@ import type {
 } from '../types';
 
 const SETLISTS_KEY = 'musiscan_setlists_v1';
-const EXTRAS_KEY = 'musiscan_forscore_meta_v1';
+const EXTRAS_KEY = 'musiscan_library_meta_v1';
 const ANNOTATIONS_KEY = 'musiscan_annotations_v1';
 const STAMPS_KEY = 'musiscan_stamps_v1';
 const LINKS_KEY = 'musiscan_links_v1';
@@ -27,7 +27,7 @@ export const DEFAULT_ANNOTATION_LAYERS: AnnotationLayer[] = [
   { id: 2, name: 'Ebene 2', visible: true },
 ];
 
-export interface ProjectForScoreMeta {
+export interface ProjectLibraryMeta {
   favorite?: boolean;
   musical_key?: string;
   difficulty?: number;
@@ -53,10 +53,10 @@ function writeJson<T>(key: string, val: T): void {
   }
 }
 
-export const forscoreStore = {
-  // ---- Project musical extras (Favorite, Key, Difficulty, Notes) ----
-  getAllMeta(): Record<string, ProjectForScoreMeta> {
-    return readJson<Record<string, ProjectForScoreMeta>>(EXTRAS_KEY, {});
+export const scoreLibraryStore = {
+  // ---- Project musical metadata (Favorite, Key, Difficulty, Notes) ----
+  getAllMeta(): Record<string, ProjectLibraryMeta> {
+    return readJson<Record<string, ProjectLibraryMeta>>(EXTRAS_KEY, {});
   },
 
   enrichProjects(projects: ProjectInfo[]): ProjectInfo[] {
@@ -75,15 +75,15 @@ export const forscoreStore = {
     });
   },
 
-  saveProjectMeta(projectId: string, patch: ProjectForScoreMeta): ProjectForScoreMeta {
+  saveProjectMeta(projectId: string, patch: ProjectLibraryMeta): ProjectLibraryMeta {
     const all = this.getAllMeta();
-    const merged: ProjectForScoreMeta = { ...(all[projectId] || {}), ...patch };
+    const merged: ProjectLibraryMeta = { ...(all[projectId] || {}), ...patch };
     all[projectId] = merged;
     writeJson(EXTRAS_KEY, all);
     return merged;
   },
 
-  // ---- Setlists (forScore-style concert / practice playlists) ----
+  // ---- Setlists (concert / practice playlists) ----
   listSetlists(): SetlistInfo[] {
     const list = readJson<SetlistInfo[]>(SETLISTS_KEY, []);
     if (list.length === 0) {
@@ -278,7 +278,7 @@ export const forscoreStore = {
     writeJson(BOOKMARKS_KEY, all);
   },
 
-  // ---- Named annotation layers (forScore-style: e.g. "Dirigent", "Probe", "Fingersätze") ----
+  // ---- Named annotation layers (e.g. "Dirigent", "Probe", "Fingersätze") ----
   getLayers(projectId: string): AnnotationLayer[] {
     const all = readJson<Record<string, AnnotationLayer[]>>(LAYERS_KEY, {});
     const list = all[projectId];

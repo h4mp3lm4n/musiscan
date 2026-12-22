@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import os
 import shutil
 import subprocess
 import tempfile
@@ -10,30 +11,28 @@ from PIL import Image, ImageOps
 from app.engines.base import OMREngine, ProgressCallback
 
 
-class AudiverisEngine(OMREngine):
-    id = "audiveris"
-    name = "Präzision / Druck (Audiveris)"
-    short_label = "Präzision (Audiveris)"
+class PrecisionEngine(OMREngine):
+    id = "precision"
+    name = "Optische Präzision (Desktop)"
+    short_label = "Präzision"
     description = (
-        "Hochpräzise Open-Source-OMR-Engine (Audiveris). Deutlich höhere Tonhöhen-, Takt- und "
+        "Hochpräzise Desktop-OMR-Engine mit hoher Tonhöhen-, Takt- und "
         "Vorzeichen-Genauigkeit bei gedruckten Noten, Scans und PDFs (auch mehrstimmig)."
     )
     supports_handwriting = False
     recommended_for = "Gedruckte Noten, PDFs & mehrstimmige Partituren (höchste Genauigkeit)"
 
     def _find_executable(self) -> Path | None:
-        which = shutil.which("Audiveris") or shutil.which("audiveris")
+        env_override = os.environ.get("MUSISCAN_PRECISION_OMR_BIN", "").strip()
+        if env_override:
+            candidate = Path(env_override)
+            if candidate.exists():
+                return candidate
+
+        which = shutil.which("precision-omr")
         if which:
             return Path(which)
-        candidates = [
-            Path(r"C:\Program Files\Audiveris\Audiveris.exe"),
-            Path(r"C:\Program Files\Audiveris\bin\Audiveris.bat"),
-            Path(r"C:\Program Files (x86)\Audiveris\Audiveris.exe"),
-            Path.home() / "AppData" / "Local" / "Programs" / "Audiveris" / "Audiveris.exe",
-        ]
-        for c in candidates:
-            if c.exists():
-                return c
+
         return None
 
     def is_available(self) -> tuple[bool, str]:
@@ -42,7 +41,7 @@ class AudiverisEngine(OMREngine):
             return True, f"Bereit ({exe.name})"
         return (
             False,
-            "Audiveris nicht installiert (installierbar per 'winget install audiveris.org.Audiveris')",
+            "Optionale Desktop-Präzisions-Engine nicht konfiguriert (Umgebungsvariable MUSISCAN_PRECISION_OMR_BIN).",
         )
 
     def _prepare_image(self, src_path: Path, work_dir: Path) -> Path:
@@ -66,7 +65,7 @@ class AudiverisEngine(OMREngine):
                 if n.lower().endswith((".xml", ".musicxml")) and not n.startswith("META-INF/")
             ]
             if not xml_names:
-                raise RuntimeError("Audiveris .mxl Archiv enthält keine MusicXML-Datei.")
+                raise RuntimeError("Das .mxl-Archiv enthält keine MusicXML-Datei.")
             data = zf.read(xml_names[0])
             output_musicxml_path.parent.mkdir(parents=True, exist_ok=True)
             output_musicxml_path.write_bytes(data)
@@ -80,18 +79,18 @@ class AudiverisEngine(OMREngine):
     ) -> Path:
         exe = self._find_executable()
         if not exe:
-            raise RuntimeError("Audiveris ist nicht installiert.")
+            raise RuntimeError("Die optionale Desktop-Präzisions-Engine ist nicht installiert.")
 
-        with tempfile.TemporaryDirectory(prefix="musiscan_audiveris_") as tmp:
+        with tempfile.TemporaryDirectory(prefix="musiscan_precision_") as tmp:
             work_dir = Path(tmp)
             if progress_cb:
-                progress_cb(15, "Vorlage wird für Audiveris vorbereitet…")
+                progress_cb(15, "Vorlage wird für die Präzisions-Erkennung vorbereitet…")
             in_img = self._prepare_image(image_path, work_dir)
             out_dir = work_dir / "out"
             out_dir.mkdir(parents=True, exist_ok=True)
 
             if progress_cb:
-                progress_cb(30, "Partitur-Layout, Stimmen & Symbole werden erkannt (Audiveris)…")
+                progress_cb(30, "Partitur-Layout, Stimmen & Symbole werden erkannt (Präzision)…")
             cmd = [
                 str(exe),
                 "-batch",
@@ -122,5 +121,5 @@ class AudiverisEngine(OMREngine):
 
             err_tail = (proc.stderr or proc.stdout or "").strip()[-1200:]
             raise RuntimeError(
-                f"Audiveris hat keine MusicXML-Datei erzeugt (Exit {proc.returncode}): {err_tail}"
+                f"Präzisions-Engine hat keine MusicXML-Datei erzeugt (Exit {proc.returncode}): {err_tail}"
             )

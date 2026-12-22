@@ -4,7 +4,7 @@ from datetime import datetime
 from typing import Literal, Optional
 from pydantic import BaseModel, Field
 
-EngineMode = Literal["hybrid", "audiveris", "standard", "pro"]
+EngineMode = Literal["hybrid", "precision", "standard", "pro"]
 PageStatus = Literal["pending", "processing", "done", "error"]
 SourceType = Literal["scan", "import"]
 

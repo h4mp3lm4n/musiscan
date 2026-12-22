@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import shutil
 import subprocess
-from app.engines.audiveris_engine import AudiverisEngine
+from app.engines.precision_engine import PrecisionEngine
 from app.engines.base import OMREngine
 from app.engines.homr_engine import HomrEngine
 from app.engines.hybrid_engine import HybridEngine
@@ -13,11 +13,11 @@ from app.models import EngineInfo, EngineMode, SystemCapabilities
 class EngineRegistry:
     def __init__(self) -> None:
         homr = HomrEngine()
-        audiveris = AudiverisEngine()
+        precision = PrecisionEngine()
         self._engines: dict[EngineMode, OMREngine] = {
-            "hybrid": HybridEngine(homr=homr, audiveris=audiveris),
+            "hybrid": HybridEngine(homr=homr, precision=precision),
             "standard": homr,
-            "audiveris": audiveris,
+            "precision": precision,
             "pro": SmtEngine(),
         }
 
@@ -48,7 +48,7 @@ class EngineRegistry:
     def get_capabilities(self) -> SystemCapabilities:
         has_gpu, gpu_name = self.detect_gpu()
         infos: list[EngineInfo] = []
-        for mode in ("hybrid", "standard", "audiveris", "pro"):
+        for mode in ("hybrid", "standard", "precision", "pro"):
             eng = self._engines[mode]
             avail, status_msg = eng.is_available()
             infos.append(

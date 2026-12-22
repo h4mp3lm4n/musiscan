@@ -67,13 +67,13 @@ export async function getTauriCapabilities(): Promise<SystemCapabilities | null>
       .map((e) => ({
         id: (e.id === 'handwriting'
           ? 'handwriting'
-          : e.id === 'audiveris'
-            ? 'audiveris'
+          : e.id === 'precision'
+            ? 'precision'
             : 'hybrid') as EngineMode,
         name: e.name,
         short_label: e.short_label,
         description: e.description,
-        supports_handwriting: e.id !== 'audiveris',
+        supports_handwriting: e.id !== 'precision',
         available: e.available,
         status_message: e.status_message || `Nativ bereit (${res.platform})`,
         recommended_for: e.recommended_for,
@@ -120,8 +120,8 @@ export async function recognizeViaTauriNative(
       musicxml: res.musicxml,
       engineUsed: (res.engine_used === 'handwriting'
         ? 'handwriting'
-        : res.engine_used === 'audiveris'
-          ? 'audiveris'
+        : res.engine_used === 'precision'
+          ? 'precision'
           : 'hybrid') as EngineMode,
       measureBoxes: Array.isArray(res.measure_boxes) ? res.measure_boxes : [],
     };

@@ -1,4 +1,4 @@
-export type EngineMode = 'hybrid' | 'handwriting' | 'audiveris' | 'standard' | 'pro';
+export type EngineMode = 'hybrid' | 'handwriting' | 'precision' | 'standard' | 'pro';
 export type PageStatus = 'pending' | 'processing' | 'done' | 'error';
 export type SourceType = 'scan' | 'import';
 export type GroupByMode = 'none' | 'setlist' | 'favorites' | 'artist' | 'genre' | 'tag';
@@ -66,7 +66,7 @@ export interface ProjectInfo {
   has_merged_midi: boolean;
   total_measures: number;
   total_notes: number;
-  // forScore-inspired optional musical metadata
+  // Optional musical metadata
   favorite?: boolean;
   musical_key?: string;
   difficulty?: number; // 0 = unset, 1..5

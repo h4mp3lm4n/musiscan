@@ -51,40 +51,35 @@ import {
   Italic,
   GripHorizontal,
   Edit3,
-  Save,
-  ArrowUp,
-  ArrowDown,
 } from 'lucide-react';
 import { api } from '../api';
-import { DEFAULT_ANNOTATION_LAYERS, MAX_ANNOTATION_LAYERS, forscoreStore } from '../browser/forscoreStore';
+import { DEFAULT_ANNOTATION_LAYERS, MAX_ANNOTATION_LAYERS, scoreLibraryStore } from '../browser/scoreLibraryStore';
 import { t } from '../utils/i18n';
 import { detectVisualMeasureBoxesFromImage } from '../utils/scanMeasureBoxes';
 import {
   deleteMeasureFromScore,
-  deleteNoteFromMeasure,
   insertBlankMeasureAfter,
   insertMeasureDirection,
   insertMultiMeasureHairpin,
-  insertNoteInMeasure,
-  listMeasureNotes,
-  modifyNoteInMeasure,
-  recognizeHandwrittenStroke,
   setMeasureBarlineRepeat,
   setMeasureClef,
   setMeasureKeySignature,
   setMeasureTimeSignature,
-  toggleNoteArticulation,
+  batchApplyArticulation,
   toggleNoteSlur,
   toggleNoteTie,
-  yRatioToPitch,
+  type ChordPlacementMode,
   type EditorAccidental,
   type EditorDots,
   type EditorDuration,
-  type EditorNoteInfo,
+  type NotationInputMode,
+  type NoteTarget,
 } from '../utils/musicXmlEditor';
 import type { UiLanguage } from '../utils/uiTheme';
 import { KeyboardRoll, type PlaybackKeyHighlight } from './KeyboardRoll';
-import { ColorDotPickerButton } from './ProcreateColorWheel';
+import { ColorDotPickerButton } from './ChromaticWheel';
+import { NotationEditorBar } from './NotationEditorBar';
+import { ScoreEditorCanvasOverlay } from './ScoreEditorCanvasOverlay';
 import {
   GM_PROGRAM_BY_INSTRUMENT,
   loadMidiBindings,
@@ -193,7 +188,7 @@ const INSTRUMENT_GROUPS: { group: string; items: { id: InstrumentId; label: stri
       { id: 'electric_piano_1', label: 'E-Piano' },
       { id: 'church_organ', label: 'Kirchenorgel' },
       { id: 'reed_organ', label: 'Holzpfeifenorgel' },
-      { id: 'drawbar_organ', label: 'Hammond Orgel' },
+      { id: 'drawbar_organ', label: 'Zugriegelorgel' },
       { id: 'accordion', label: 'Akkordeon' },
     ],
   },
@@ -712,17 +707,10 @@ export const ScorePreview: React.FC<ScorePreviewProps> = ({
     origX: number;
     origY: number;
   } | null>(null);
-  const [editorPalettePos, setEditorPalettePos] = useState<{ x: number; y: number }>({ x: 0, y: 0 });
-  const editorPaletteDragRef = useRef<{
-    startClientX: number;
-    startClientY: number;
-    origX: number;
-    origY: number;
-  } | null>(null);
   const [playerSubTab, setPlayerSubTab] = useState<'playback' | 'mixer'>('playback');
   const [showPitchPipe, setShowPitchPipe] = useState(false);
 
-  // SingStar-style persistent note pitch evaluation bars on MusicXML notes
+  // Persistent note pitch evaluation bars on MusicXML notes
   const [pitchEvalHistory, setPitchEvalHistory] = useState<
     Array<{
       stepIndex: number;
@@ -740,8 +728,9 @@ export const ScorePreview: React.FC<ScorePreviewProps> = ({
     >
   >(new Map());
 
-  // Score Editor v1.5 states (Classic MuseScore + Handwriting + Movable Category Palettes)
+  // Dockable Notation Editor states (Manual + Direct Handwriting + Select/Marquee)
   const [editorActive, setEditorActive] = useState(initialOpenEditor);
+  const [scoreRenderVersion, setScoreRenderVersion] = useState(0);
   useEffect(() => {
     if (initialOpenEditor) {
       setDisplayMode('score');
@@ -767,20 +756,15 @@ export const ScorePreview: React.FC<ScorePreviewProps> = ({
     origScaleX: number;
     origScaleY: number;
   } | null>(null);
-  const [editorMode, setEditorMode] = useState<'classic' | 'handwriting'>('classic');
-  const [editorSubMode, setEditorSubMode] = useState<'input' | 'select'>('input');
-  const [editorToolbarCollapsed, setEditorToolbarCollapsed] = useState(false);
-  const [editorCategory, setEditorCategory] = useState<
-    null | 'notes' | 'articulation' | 'dynamics' | 'meter' | 'repeats'
-  >(null);
+  const [editorMode, setEditorMode] = useState<NotationInputMode>('manual');
+  const [editorChordMode, setEditorChordMode] = useState<ChordPlacementMode>('auto');
   const [editorDur, setEditorDur] = useState<EditorDuration>('quarter');
   const [editorDots, setEditorDots] = useState<EditorDots>(0);
-  const [editorDotted, setEditorDotted] = useState(false);
   const [editorIsRest, setEditorIsRest] = useState(false);
-  const [editorChordMode, setEditorChordMode] = useState(false);
   const [editorTripletMode, setEditorTripletMode] = useState(false);
   const [editorAccidental, setEditorAccidental] = useState<EditorAccidental>(null);
   const [editorTargetStaff, setEditorTargetStaff] = useState<number>(1);
+  const [editorTargetMeasure, setEditorTargetMeasure] = useState<number>(1);
   const [editorKeyFifths, setEditorKeyFifths] = useState<number>(0);
   const [editorTempoVal, setEditorTempoVal] = useState<number>(120);
   const [editedXml, setEditedXml] = useState<string | null>(null);
@@ -788,23 +772,7 @@ export const ScorePreview: React.FC<ScorePreviewProps> = ({
   const [editorRedoStack, setEditorRedoStack] = useState<string[]>([]);
   const [editorDirty, setEditorDirty] = useState(false);
   const [editorSaving, setEditorSaving] = useState(false);
-  const [selectedEditNote, setSelectedEditNote] = useState<EditorNoteInfo | null>(null);
-  const [dragPreview, setDragPreview] = useState<{
-    clientX: number;
-    clientY: number;
-    measureNum: number;
-    staff: number;
-    step: string;
-    octave: number;
-    atNoteIndex?: number;
-  } | null>(null);
-  const editorDragRef = useRef<typeof dragPreview>(null);
-  const hwCanvasRef = useRef<HTMLCanvasElement | null>(null);
-  const hwStrokesRef = useRef<Array<Array<{ x: number; y: number }>>>([]);
-  const hwDrawingRef = useRef(false);
-  const [hwMeasureNum, setHwMeasureNum] = useState(1);
-  const [hwStaff, setHwStaff] = useState(1);
-  const [hwHasInk, setHwHasInk] = useState(false);
+  const [selectedNoteTargets, setSelectedNoteTargets] = useState<NoteTarget[]>([]);
   const [practiceInputMode, setPracticeInputMode] = useState<'off' | 'mic' | 'midi'>('off');
   const [showKeyboardRoll, setShowKeyboardRoll] = useState(false);
   const [staffTracks, setStaffTracks] = useState<StaffTrackInfo[]>([]);
@@ -849,9 +817,9 @@ export const ScorePreview: React.FC<ScorePreviewProps> = ({
   const [practiceTargetStaffKey, setPracticeTargetStaffKey] = useState<number | null>(null);
   const practiceTargetStaffKeyRef = useRef<number | null>(null);
 
-  // Measure Boxes for scan-mode PlayScore2 playhead
+  // Measure Boxes for scan-mode synchronized playhead
   const [measureBoxes, setMeasureBoxes] = useState<ScoreMeasureBox[]>(() =>
-    projectId ? forscoreStore.getMeasureBoxes(projectId) : []
+    projectId ? scoreLibraryStore.getMeasureBoxes(projectId) : []
   );
 
   // Live Microphone Pitch Tracker
@@ -890,7 +858,7 @@ export const ScorePreview: React.FC<ScorePreviewProps> = ({
   const dragAnnOriginRef = useRef<[number, number] | null>(null);
   const [layers, setLayers] = useState<AnnotationLayer[]>(() =>
     projectId
-      ? forscoreStore.getLayers(projectId)
+      ? scoreLibraryStore.getLayers(projectId)
       : DEFAULT_ANNOTATION_LAYERS.map((l) => ({ ...l }))
   );
   const [activeLayer, setActiveLayer] = useState<number>(1);
@@ -930,13 +898,13 @@ export const ScorePreview: React.FC<ScorePreviewProps> = ({
     rebindKey: `${displayMode}-${hasOriginal}-${scanPageIdx}`,
   });
   const [annotations, setAnnotations] = useState<AnnotationStroke[]>(() =>
-    projectId ? forscoreStore.getAnnotations(projectId) : []
+    projectId ? scoreLibraryStore.getAnnotations(projectId) : []
   );
   const [stamps, setStamps] = useState<AnnotationStamp[]>(() =>
-    projectId ? forscoreStore.getStamps(projectId) : []
+    projectId ? scoreLibraryStore.getStamps(projectId) : []
   );
   const [jumpLinks, setJumpLinks] = useState<ScoreJumpLink[]>(() =>
-    projectId ? forscoreStore.getJumpLinks(projectId) : []
+    projectId ? scoreLibraryStore.getJumpLinks(projectId) : []
   );
   const [activeStroke, setActiveStroke] = useState<AnnotationStroke | null>(null);
   const drawingPointerIdRef = useRef<number | null>(null);
@@ -991,7 +959,7 @@ export const ScorePreview: React.FC<ScorePreviewProps> = ({
   }, [practiceTargetStaffKey]);
 
   useEffect(() => {
-    setMeasureBoxes(projectId ? forscoreStore.getMeasureBoxes(projectId) : []);
+    setMeasureBoxes(projectId ? scoreLibraryStore.getMeasureBoxes(projectId) : []);
   }, [projectId, cacheKey]);
 
   // Automatically compute & repair visual barline measureBoxes when missing OR stale (e.g. Chopin Row 1 mismatch)
@@ -1072,7 +1040,7 @@ export const ScorePreview: React.FC<ScorePreviewProps> = ({
         if (!cancelled && allBoxes.length > 0) {
           setMeasureBoxes(allBoxes);
           if (projectId) {
-            forscoreStore.saveMeasureBoxes(projectId, allBoxes);
+            scoreLibraryStore.saveMeasureBoxes(projectId, allBoxes);
           }
         }
       } catch {
@@ -1116,23 +1084,23 @@ export const ScorePreview: React.FC<ScorePreviewProps> = ({
     setEditorRedoStack([]);
     setEditorDirty(false);
     onDirtyChange?.(false);
-    setSelectedEditNote(null);
+    setSelectedNoteTargets([]);
     setEditorActive(false);
     pitchEvalMapRef.current.clear();
     stepPosCacheRef.current.clear();
     setPitchEvalHistory([]);
     {
       const nextLayers = projectId
-        ? forscoreStore.getLayers(projectId)
+        ? scoreLibraryStore.getLayers(projectId)
         : DEFAULT_ANNOTATION_LAYERS.map((l) => ({ ...l }));
       setLayers(nextLayers);
       setActiveLayer(nextLayers[0]?.id ?? 1);
       setPendingDeleteLayerId(null);
       undoStackRef.current = [];
     }
-    setAnnotations(projectId ? forscoreStore.getAnnotations(projectId) : []);
-    setStamps(projectId ? forscoreStore.getStamps(projectId) : []);
-    setJumpLinks(projectId ? forscoreStore.getJumpLinks(projectId) : []);
+    setAnnotations(projectId ? scoreLibraryStore.getAnnotations(projectId) : []);
+    setStamps(projectId ? scoreLibraryStore.getStamps(projectId) : []);
+    setJumpLinks(projectId ? scoreLibraryStore.getJumpLinks(projectId) : []);
   }, [projectId]);
 
   useEffect(() => {
@@ -1641,8 +1609,12 @@ export const ScorePreview: React.FC<ScorePreviewProps> = ({
 
     if (!containerRef.current) return;
 
-    setLoading(true);
+    if (editedXml === null || !osmdRef.current) {
+      setLoading(true);
+    }
     setError(null);
+    const savedScrollTop = scoreScrollRef.current?.scrollTop ?? 0;
+    const savedScrollLeft = scoreScrollRef.current?.scrollLeft ?? 0;
 
     const renderScore = async () => {
       try {
@@ -1720,6 +1692,11 @@ export const ScorePreview: React.FC<ScorePreviewProps> = ({
         }
         osmd.zoom = zoom;
         osmd.render();
+        setScoreRenderVersion((v) => v + 1);
+        if (editedXml !== null && scoreScrollRef.current) {
+          scoreScrollRef.current.scrollTop = savedScrollTop;
+          scoreScrollRef.current.scrollLeft = savedScrollLeft;
+        }
 
         // Auto-apply tempo from MusicXML `<sound tempo="..."/>`, `<per-minute>`, or OSMD sheet tempo
         const xmlTempoMatch =
@@ -1827,6 +1804,7 @@ export const ScorePreview: React.FC<ScorePreviewProps> = ({
         if (wasPlaying) stopPlayback(false);
         osmdRef.current.zoom = zoom;
         osmdRef.current.render();
+        setScoreRenderVersion((v) => v + 1);
         moveOsmdCursorToStep(curIdx);
       } catch {
         // ignore
@@ -2064,6 +2042,7 @@ export const ScorePreview: React.FC<ScorePreviewProps> = ({
       osmd.Sheet.Transpose = clamped;
       osmd.updateGraphic();
       osmd.render();
+      setScoreRenderVersion((v) => v + 1);
 
       const { steps, maxBeats, maxMeasure } = extractStepsFromOsmd(osmd);
       stepsRef.current = steps;
@@ -2124,6 +2103,7 @@ export const ScorePreview: React.FC<ScorePreviewProps> = ({
 
     try {
       osmd.render();
+      setScoreRenderVersion((v) => v + 1);
       const { steps, maxBeats, maxMeasure } = extractStepsFromOsmd(osmd);
       stepsRef.current = steps;
       totalBeatsRef.current = maxBeats;
@@ -2789,7 +2769,7 @@ export const ScorePreview: React.FC<ScorePreviewProps> = ({
 
   const persistLayers = (next: AnnotationLayer[]) => {
     setLayers(next);
-    if (projectId) forscoreStore.saveLayers(projectId, next);
+    if (projectId) scoreLibraryStore.saveLayers(projectId, next);
   };
 
   const handleToggleLayerVisible = (layerId: number) => {
@@ -2828,8 +2808,8 @@ export const ScorePreview: React.FC<ScorePreviewProps> = ({
     setAnnotations(nextStrokes);
     setStamps(nextStamps);
     if (projectId) {
-      forscoreStore.saveAnnotations(projectId, nextStrokes);
-      forscoreStore.saveStamps(projectId, nextStamps);
+      scoreLibraryStore.saveAnnotations(projectId, nextStrokes);
+      scoreLibraryStore.saveStamps(projectId, nextStamps);
     }
     if (activeLayer === layerId) setActiveLayer(nextLayers[0]?.id ?? 1);
     setPendingDeleteLayerId(null);
@@ -2853,7 +2833,7 @@ export const ScorePreview: React.FC<ScorePreviewProps> = ({
     if (!selectedAnn || selectedAnn.kind !== 'stamp') return;
     setStamps((prev) => {
       const next = prev.map((s) => (s.id === selectedAnn.id ? { ...s, ...patch } : s));
-      if (projectId) forscoreStore.saveStamps(projectId, next);
+      if (projectId) scoreLibraryStore.saveStamps(projectId, next);
       return next;
     });
   };
@@ -2862,7 +2842,7 @@ export const ScorePreview: React.FC<ScorePreviewProps> = ({
     if (!selectedAnn || selectedAnn.kind !== 'stroke') return;
     setAnnotations((prev) => {
       const next = prev.map((st) => (st.id === selectedAnn.id ? { ...st, ...patch } : st));
-      if (projectId) forscoreStore.saveAnnotations(projectId, next);
+      if (projectId) scoreLibraryStore.saveAnnotations(projectId, next);
       return next;
     });
   };
@@ -2872,13 +2852,13 @@ export const ScorePreview: React.FC<ScorePreviewProps> = ({
     if (selectedAnn.kind === 'stamp') {
       setStamps((prev) => {
         const next = prev.filter((s) => s.id !== selectedAnn.id);
-        if (projectId) forscoreStore.saveStamps(projectId, next);
+        if (projectId) scoreLibraryStore.saveStamps(projectId, next);
         return next;
       });
     } else {
       setAnnotations((prev) => {
         const next = prev.filter((st) => st.id !== selectedAnn.id);
-        if (projectId) forscoreStore.saveAnnotations(projectId, next);
+        if (projectId) scoreLibraryStore.saveAnnotations(projectId, next);
         return next;
       });
     }
@@ -2895,7 +2875,7 @@ export const ScorePreview: React.FC<ScorePreviewProps> = ({
           !st.points.some(([x, y]) => Math.hypot(x - px, y - py) < 26)
       );
       if (next.length !== prev.length && projectId) {
-        forscoreStore.saveAnnotations(projectId, next);
+        scoreLibraryStore.saveAnnotations(projectId, next);
       }
       return next;
     });
@@ -2907,7 +2887,7 @@ export const ScorePreview: React.FC<ScorePreviewProps> = ({
           Math.hypot(sm.x - px, sm.y - py) >= 34
       );
       if (next.length !== prev.length && projectId) {
-        forscoreStore.saveStamps(projectId, next);
+        scoreLibraryStore.saveStamps(projectId, next);
       }
       return next;
     });
@@ -2917,7 +2897,7 @@ export const ScorePreview: React.FC<ScorePreviewProps> = ({
           (lnk) => lnk.fromPage !== scanPageIdx || Math.hypot(lnk.x - px, lnk.y - py) >= 34
         );
         if (next.length !== prev.length && projectId) {
-          forscoreStore.saveJumpLinks(projectId, next);
+          scoreLibraryStore.saveJumpLinks(projectId, next);
         }
         return next;
       });
@@ -2996,7 +2976,7 @@ export const ScorePreview: React.FC<ScorePreviewProps> = ({
       };
       setStamps((prev) => {
         const next = [...prev, nextStamp];
-        if (projectId) forscoreStore.saveStamps(projectId, next);
+        if (projectId) scoreLibraryStore.saveStamps(projectId, next);
         return next;
       });
       setSelectedAnn({ kind: 'stamp', id: nextStamp.id });
@@ -3018,7 +2998,7 @@ export const ScorePreview: React.FC<ScorePreviewProps> = ({
       };
       setJumpLinks((prev) => {
         const next = [...prev, nextLink];
-        if (projectId) forscoreStore.saveJumpLinks(projectId, next);
+        if (projectId) scoreLibraryStore.saveJumpLinks(projectId, next);
         return next;
       });
       undoStackRef.current.push({ kind: 'link', id: nextLink.id });
@@ -3132,8 +3112,8 @@ export const ScorePreview: React.FC<ScorePreviewProps> = ({
       // ignore
     }
     if (drawTool === 'select' && selectedAnn && projectId) {
-      forscoreStore.saveStamps(projectId, stamps);
-      forscoreStore.saveAnnotations(projectId, annotations);
+      scoreLibraryStore.saveStamps(projectId, stamps);
+      scoreLibraryStore.saveAnnotations(projectId, annotations);
       return;
     }
     if (activeStroke) {
@@ -3143,7 +3123,7 @@ export const ScorePreview: React.FC<ScorePreviewProps> = ({
         undoStackRef.current.push({ kind: 'stroke', id: finalized.id });
         setAnnotations((prev) => {
           const next = [...prev, finalized];
-          if (projectId) forscoreStore.saveAnnotations(projectId, next);
+          if (projectId) scoreLibraryStore.saveAnnotations(projectId, next);
           return next;
         });
       }
@@ -3293,7 +3273,7 @@ export const ScorePreview: React.FC<ScorePreviewProps> = ({
     return 'off';
   })();
 
-  // Record SingStar-style persistent note pitch bars above played/sung notes in MusicXML view
+  // Record persistent note pitch bars above played/sung notes in MusicXML view
   useEffect(() => {
     if (!activePitchEval || !isPlaying || displayMode === 'scan') return;
     const pos = stepPosCacheRef.current.get(currentStepIdx);
@@ -3325,7 +3305,7 @@ export const ScorePreview: React.FC<ScorePreviewProps> = ({
     setPitchEvalHistory(Array.from(pitchEvalMapRef.current.values()));
   }, [activePitchEval, currentStepIdx, displayMode, isPlaying]);
 
-  // Score Editor v1 XML mutation & touch-drag-release pitch placement
+  // Score Editor XML mutation & undo/redo/save
   const applyXmlEdit = useCallback(
     (nextXml: string) => {
       const current = editedXml ?? rawXmlRef.current;
@@ -3395,200 +3375,8 @@ export const ScorePreview: React.FC<ScorePreviewProps> = ({
       setEditorUndoStack([]);
       setEditorRedoStack([]);
     }
-    setSelectedEditNote(null);
+    setSelectedNoteTargets([]);
     setEditorActive(false);
-  };
-
-  const hitTestEditorMeasure = (
-    clientX: number,
-    clientY: number
-  ): { measureNum: number; staff: number; yFrac: number; xFrac: number } | null => {
-    const osmd = osmdRef.current;
-    const container = containerRef.current;
-    if (!osmd || !container) return null;
-    const svg = container.querySelector('svg');
-    if (!svg) return null;
-    const svgRect = svg.getBoundingClientRect();
-    const clickX = clientX - svgRect.left;
-    const clickY = clientY - svgRect.top;
-    const unitPx = 10 * osmd.zoom;
-    const measureList = osmd.GraphicSheet?.MeasureList;
-    if (!measureList || measureList.length === 0) return null;
-
-    let bestM = -1;
-    let bestStaff = editorTargetStaff;
-    let bestDist = Infinity;
-    let bestYFrac = 0.5;
-    let bestXFrac = 0.5;
-
-    for (let mIdx = 0; mIdx < measureList.length; mIdx++) {
-      const staffMeasures = measureList[mIdx];
-      if (!staffMeasures) continue;
-      for (let sIdx = 0; sIdx < staffMeasures.length; sIdx++) {
-        const gm = staffMeasures[sIdx];
-        const bb = gm?.PositionAndShape;
-        if (!bb?.AbsolutePosition || !bb?.Size) continue;
-        const x0 = (bb.AbsolutePosition.x + (bb.BorderLeft ?? 0)) * unitPx;
-        const x1 = (bb.AbsolutePosition.x + (bb.BorderRight ?? bb.Size.width)) * unitPx;
-        const y0 = (bb.AbsolutePosition.y + (bb.BorderTop ?? 0)) * unitPx;
-        const y1 = (bb.AbsolutePosition.y + (bb.BorderBottom ?? bb.Size.height)) * unitPx;
-        const dx = clickX < x0 ? x0 - clickX : clickX > x1 ? clickX - x1 : 0;
-        const dy = clickY < y0 ? y0 - clickY : clickY > y1 ? clickY - y1 : 0;
-        const dist = dx + dy * 2;
-        if (dist < bestDist) {
-          bestDist = dist;
-          bestM = mIdx + 1;
-          bestStaff = sIdx + 1;
-          bestYFrac = Math.max(0, Math.min(1, (clickY - (y0 - 12)) / Math.max(24, y1 - y0 + 24)));
-          bestXFrac = computeNoteContentFracX([gm], x0, x1, clickX, unitPx);
-        }
-      }
-    }
-    if (bestM < 1) return null;
-    return { measureNum: bestM, staff: bestStaff, yFrac: bestYFrac, xFrac: bestXFrac };
-  };
-
-  const handleEditorPointerDown = (e: React.PointerEvent<HTMLDivElement>) => {
-    if (!editorActive || editorMode !== 'classic' || displayMode !== 'score') return;
-    if ((e.target as HTMLElement)?.closest('button, input, select')) return;
-    const hit = hitTestEditorMeasure(e.clientX, e.clientY);
-    if (!hit) return;
-    setHwMeasureNum(hit.measureNum);
-
-    const curXml = editedXml ?? rawXmlRef.current;
-    if (!curXml) return;
-    const notesInM = listMeasureNotes(curXml, hit.measureNum);
-    const staffNotes = notesInM.filter((n) => n.staff === hit.staff && !n.isChord);
-
-    if (editorSubMode === 'select') {
-      if (staffNotes.length > 0) {
-        const pick =
-          staffNotes[Math.min(staffNotes.length - 1, Math.floor(hit.xFrac * staffNotes.length))];
-        setSelectedEditNote(pick);
-      } else if (notesInM.length > 0) {
-        const pick = notesInM[Math.min(notesInM.length - 1, Math.floor(hit.xFrac * notesInM.length))];
-        setSelectedEditNote(pick);
-      }
-      return;
-    }
-
-    // Input mode: release commits; dragging lets the user dial the exact pitch smoothly!
-    e.currentTarget.setPointerCapture(e.pointerId);
-    const pitch = yRatioToPitch(hit.yFrac, hit.staff);
-    const atNote =
-      staffNotes.length > 0
-        ? staffNotes[Math.min(staffNotes.length - 1, Math.floor(hit.xFrac * staffNotes.length))]
-        : undefined;
-    const preview = {
-      clientX: e.clientX,
-      clientY: e.clientY,
-      measureNum: hit.measureNum,
-      staff: hit.staff,
-      step: pitch.step,
-      octave: pitch.octave,
-      atNoteIndex: editorChordMode || atNote?.isRest ? atNote?.noteIndex : undefined,
-    };
-    editorDragRef.current = preview;
-    setDragPreview(preview);
-  };
-
-  const handleEditorPointerMove = (e: React.PointerEvent<HTMLDivElement>) => {
-    const active = editorDragRef.current;
-    if (!active) return;
-    const hit = hitTestEditorMeasure(e.clientX, e.clientY);
-    const yFrac = hit && hit.measureNum === active.measureNum ? hit.yFrac : undefined;
-    const deltaOctY = (active.clientY - e.clientY) / 140;
-    const computedFrac = yFrac ?? Math.max(0, Math.min(1, 0.5 - deltaOctY));
-    const pitch = yRatioToPitch(computedFrac, active.staff);
-    const next = {
-      ...active,
-      clientX: e.clientX,
-      clientY: e.clientY,
-      step: pitch.step,
-      octave: pitch.octave,
-    };
-    editorDragRef.current = next;
-    setDragPreview(next);
-  };
-
-  const handleEditorPointerUp = () => {
-    const active = editorDragRef.current;
-    if (!active) return;
-    editorDragRef.current = null;
-    setDragPreview(null);
-    const curXml = editedXml ?? rawXmlRef.current;
-    if (!curXml) return;
-    const nextXml = insertNoteInMeasure(curXml, active.measureNum, {
-      staff: active.staff,
-      step: active.step,
-      octave: active.octave,
-      alter: editorAccidental,
-      durationType: editorDur,
-      dots: editorDots > 0 ? editorDots : editorDotted ? 1 : 0,
-      isRest: editorIsRest,
-      isChord: editorChordMode,
-      isTriplet: editorTripletMode,
-      atNoteIndex: active.atNoteIndex,
-    });
-    applyXmlEdit(nextXml);
-  };
-
-  const drawHwStrokesOnCanvas = () => {
-    const canvas = hwCanvasRef.current;
-    if (!canvas) return;
-    const ctx = canvas.getContext('2d');
-    if (!ctx) return;
-    const w = canvas.width;
-    const h = canvas.height;
-    ctx.clearRect(0, 0, w, h);
-    // Faint 5 staff guide lines
-    ctx.strokeStyle = 'rgba(100, 116, 139, 0.35)';
-    ctx.lineWidth = 1;
-    for (let i = 0; i < 5; i++) {
-      const y = Math.round(h * (0.25 + i * 0.125));
-      ctx.beginPath();
-      ctx.moveTo(8, y);
-      ctx.lineTo(w - 8, y);
-      ctx.stroke();
-    }
-    ctx.strokeStyle = '#0f172a';
-    ctx.lineWidth = 3;
-    ctx.lineCap = 'round';
-    ctx.lineJoin = 'round';
-    for (const st of hwStrokesRef.current) {
-      if (st.length < 2) continue;
-      ctx.beginPath();
-      ctx.moveTo(st[0].x, st[0].y);
-      for (let i = 1; i < st.length; i++) {
-        ctx.lineTo(st[i].x, st[i].y);
-      }
-      ctx.stroke();
-    }
-  };
-
-  const clearHwPad = () => {
-    hwStrokesRef.current = [];
-    setHwHasInk(false);
-    drawHwStrokesOnCanvas();
-  };
-
-  const commitHwInkToScore = () => {
-    const canvas = hwCanvasRef.current;
-    const curXml = editedXml ?? rawXmlRef.current;
-    if (!canvas || !curXml || hwStrokesRef.current.length === 0) return;
-    const res = recognizeHandwrittenStroke(hwStrokesRef.current, canvas.height);
-    const pitch = yRatioToPitch(res.yCenterFrac, hwStaff);
-    const nextXml = insertNoteInMeasure(curXml, Math.max(1, Math.min(totalMeasures || 999, hwMeasureNum)), {
-      staff: hwStaff,
-      step: pitch.step,
-      octave: pitch.octave,
-      alter: editorAccidental,
-      durationType: res.durationType,
-      dotted: res.dotted,
-      isRest: res.isRest,
-    });
-    applyXmlEdit(nextXml);
-    clearHwPad();
   };
 
   const openLibraryAction = onOpenLibrary ?? onOpenProjectPicker;
@@ -3645,8 +3433,8 @@ export const ScorePreview: React.FC<ScorePreviewProps> = ({
     setAnnotations(nextStrokes);
     setStamps(nextStamps);
     if (projectId) {
-      forscoreStore.saveAnnotations(projectId, nextStrokes);
-      forscoreStore.saveStamps(projectId, nextStamps);
+      scoreLibraryStore.saveAnnotations(projectId, nextStrokes);
+      scoreLibraryStore.saveStamps(projectId, nextStamps);
     }
     setLayerMenuOpen(false);
     setDisplayMode(toScope);
@@ -4065,7 +3853,7 @@ export const ScorePreview: React.FC<ScorePreviewProps> = ({
                     pitchEvalMapRef.current.clear();
                     setPitchEvalHistory([]);
                   }}
-                  title="SingStar-Bewertungsbalken löschen"
+                  title="Bewertungsbalken löschen"
                 >
                   <RotateCcw size={11} /> Verlauf
                 </button>
@@ -4073,419 +3861,9 @@ export const ScorePreview: React.FC<ScorePreviewProps> = ({
             </div>
           )}
 
-          {/* Collapsible Score Editor v1 Toolbar (Classic MuseScore Input/Select + Handwriting) */}
-          {editorActive && displayMode === 'score' && musicXmlUrl && (
-            <div className="editor-dock-bar">
-              <div className="editor-bar-row">
-                <div className="editor-tool-group">
-                  <div className="segmented">
-                    <button
-                      type="button"
-                      className={editorMode === 'classic' ? 'active' : ''}
-                      onClick={() => setEditorMode('classic')}
-                    >
-                      Klassisch
-                    </button>
-                    <button
-                      type="button"
-                      className={editorMode === 'handwriting' ? 'active' : ''}
-                      onClick={() => setEditorMode('handwriting')}
-                    >
-                      Handschrift
-                    </button>
-                  </div>
-                  <button
-                    type="button"
-                    className="btn-icon"
-                    onClick={() => setEditorToolbarCollapsed((c) => !c)}
-                    title={editorToolbarCollapsed ? 'Werkzeuge aufklappen' : 'Werkzeuge einklappen'}
-                  >
-                    <ChevronDown
-                      size={14}
-                      style={{
-                        transform: editorToolbarCollapsed ? 'rotate(180deg)' : 'none',
-                        transition: 'transform 0.15s ease',
-                      }}
-                    />
-                  </button>
-                </div>
-
-                <div className="editor-tool-group">
-                  <button
-                    type="button"
-                    className="btn btn-secondary btn-xs"
-                    disabled={editorUndoStack.length === 0}
-                    onClick={handleUndoEditor}
-                    title="Rückgängig"
-                  >
-                    <Undo2 size={13} />
-                  </button>
-                  <button
-                    type="button"
-                    className="btn btn-secondary btn-xs"
-                    disabled={editorRedoStack.length === 0}
-                    onClick={handleRedoEditor}
-                    title="Wiederholen"
-                  >
-                    ↷
-                  </button>
-                  {onSaveMusicXml && (
-                    <button
-                      type="button"
-                      className="btn btn-primary btn-xs"
-                      disabled={!editorDirty || editorSaving}
-                      onClick={() => void handleSaveEditor()}
-                      title="Änderungen speichern"
-                    >
-                      {editorSaving ? <Loader2 size={13} className="spin" /> : <Save size={13} />}{' '}
-                      <span className="hide-xs">Speichern</span>
-                    </button>
-                  )}
-                  <button
-                    type="button"
-                    className="btn-icon"
-                    onClick={handleCloseEditor}
-                    title="Editor schließen"
-                  >
-                    <X size={15} />
-                  </button>
-                </div>
-              </div>
-
-              {!editorToolbarCollapsed && editorMode === 'classic' && (
-                <>
-                  <div className="editor-bar-row">
-                    <div className="editor-tool-group">
-                      <div className="segmented">
-                        <button
-                          type="button"
-                          className={editorSubMode === 'input' ? 'active' : ''}
-                          onClick={() => {
-                            setEditorSubMode('input');
-                            setSelectedEditNote(null);
-                          }}
-                        >
-                          <PenTool size={12} /> Eingabe
-                        </button>
-                        <button
-                          type="button"
-                          className={editorSubMode === 'select' ? 'active' : ''}
-                          onClick={() => setEditorSubMode('select')}
-                        >
-                          <MousePointer2 size={12} /> Auswählen
-                        </button>
-                      </div>
-                      <button
-                        type="button"
-                        className={`ab-btn ${editorIsRest ? 'set' : ''}`}
-                        onClick={() => setEditorIsRest((v) => !v)}
-                        title="Zwischen Note & Pause umschalten"
-                      >
-                        {editorIsRest ? 'Pause' : '♩ Note'}
-                      </button>
-                      <button
-                        type="button"
-                        className={`ab-btn ${editorDotted ? 'set' : ''}`}
-                        onClick={() => {
-                          const next = !editorDotted;
-                          setEditorDotted(next);
-                          setEditorDots(next ? 1 : 0);
-                        }}
-                        title="Punktiert"
-                      >
-                        • Punkt
-                      </button>
-                      <button
-                        type="button"
-                        className={`ab-btn ${editorChordMode ? 'set' : ''}`}
-                        onClick={() => setEditorChordMode((v) => !v)}
-                        title="Akkord-Ton hinzufügen"
-                      >
-                        + Akkord
-                      </button>
-                      <button
-                        type="button"
-                        className={`ab-btn ${editorTripletMode ? 'set' : ''}`}
-                        onClick={() => setEditorTripletMode((v) => !v)}
-                        title="Triole (3:2)"
-                      >
-                        ³ Triole
-                      </button>
-                    </div>
-
-                    <div className="editor-tool-group">
-                      {(
-                        [
-                          { id: 'whole', label: '𝅝', title: 'Ganze Note / Pause' },
-                          { id: 'half', label: '𝅗𝅥', title: 'Halbe Note / Pause' },
-                          { id: 'quarter', label: '𝅘𝅥', title: 'Viertelnote / Pause' },
-                          { id: 'eighth', label: '𝅘𝅥𝅮', title: 'Achtelnote / Pause' },
-                          { id: '16th', label: '𝅘𝅥𝅯', title: 'Sechzehntelnote / Pause' },
-                          { id: '32nd', label: '𝅘𝅥𝅰', title: 'Zweiunddreißigstel' },
-                          { id: '64th', label: '𝅘𝅥𝅱', title: 'Vierundsechzigstel' },
-                        ] as const
-                      ).map((d) => (
-                        <button
-                          key={d.id}
-                          type="button"
-                          className={`ab-btn editor-sym-btn ${editorDur === d.id ? 'loop-on' : ''}`}
-                          onClick={() => setEditorDur(d.id)}
-                          title={d.title}
-                        >
-                          {d.label}
-                        </button>
-                      ))}
-                    </div>
-
-                    {/* MuseScore-Style Collapsible Category Palettes Ribbon */}
-                    <div className="editor-palette-strip">
-                      {(
-                        [
-                          { id: 'notes', label: '♪ Noten & Werte' },
-                          { id: 'articulation', label: '⌒ Vorzeichen & Bögen' },
-                          { id: 'dynamics', label: '𝑓 Dynamik' },
-                          { id: 'meter', label: '𝄞 Takt & Schlüssel' },
-                          { id: 'repeats', label: '𝄇 Wiederh. & Ablauf' },
-                        ] as const
-                      ).map((cat) => (
-                        <button
-                          key={cat.id}
-                          type="button"
-                          className={`ab-btn ${editorCategory === cat.id ? 'loop-on' : ''}`}
-                          onClick={() => setEditorCategory((c) => (c === cat.id ? null : cat.id))}
-                        >
-                          {cat.label}
-                        </button>
-                      ))}
-                    </div>
-                  </div>
-
-                  {editorSubMode === 'select' && selectedEditNote && (
-                    <div className="editor-bar-row" style={{ paddingTop: '0.2rem', borderTop: '1px solid var(--border)' }}>
-                      <span className="tiny">
-                        Auswahl T.{selectedEditNote.measureNumber}:{' '}
-                        <strong>
-                          {selectedEditNote.isRest
-                            ? `Pause (${selectedEditNote.durationType})`
-                            : `${selectedEditNote.step ?? ''}${
-                                selectedEditNote.alter === 1 ? '♯' : selectedEditNote.alter === -1 ? '♭' : ''
-                              }${selectedEditNote.octave ?? ''} · ${selectedEditNote.durationType}${
-                                selectedEditNote.dots === 2 ? '..' : selectedEditNote.dotted ? '.' : ''
-                              }`}
-                        </strong>
-                      </span>
-                      <div className="editor-tool-group">
-                        {!selectedEditNote.isRest && (
-                          <>
-                            <button
-                              type="button"
-                              className="ab-btn set"
-                              onClick={() => {
-                                const cur = editedXml ?? rawXmlRef.current;
-                                if (!cur) return;
-                                const next = modifyNoteInMeasure(
-                                  cur,
-                                  selectedEditNote.measureNumber,
-                                  selectedEditNote.noteIndex,
-                                  { stepDelta: 1 }
-                                );
-                                applyXmlEdit(next);
-                              }}
-                              title="Tonhöhe erhöhen"
-                            >
-                              <ArrowUp size={13} />
-                            </button>
-                            <button
-                              type="button"
-                              className="ab-btn set"
-                              onClick={() => {
-                                const cur = editedXml ?? rawXmlRef.current;
-                                if (!cur) return;
-                                const next = modifyNoteInMeasure(
-                                  cur,
-                                  selectedEditNote.measureNumber,
-                                  selectedEditNote.noteIndex,
-                                  { stepDelta: -1 }
-                                );
-                                applyXmlEdit(next);
-                              }}
-                              title="Tonhöhe verringern"
-                            >
-                              <ArrowDown size={13} />
-                            </button>
-                            <button
-                              type="button"
-                              className={`ab-btn ${selectedEditNote.hasTieStart ? 'loop-on' : ''}`}
-                              onClick={() => {
-                                const cur = editedXml ?? rawXmlRef.current;
-                                if (!cur) return;
-                                applyXmlEdit(
-                                  toggleNoteTie(cur, selectedEditNote.measureNumber, selectedEditNote.noteIndex)
-                                );
-                              }}
-                              title="Haltebogen umschalten"
-                            >
-                              ⌒ Tie
-                            </button>
-                            <button
-                              type="button"
-                              className={`ab-btn ${selectedEditNote.hasSlurStart ? 'loop-on' : ''}`}
-                              onClick={() => {
-                                const cur = editedXml ?? rawXmlRef.current;
-                                if (!cur) return;
-                                applyXmlEdit(
-                                  toggleNoteSlur(cur, selectedEditNote.measureNumber, selectedEditNote.noteIndex)
-                                );
-                              }}
-                              title="Bindebogen umschalten"
-                            >
-                              ⌢ Slur
-                            </button>
-                          </>
-                        )}
-                        <button
-                          type="button"
-                          className="ab-btn"
-                          onClick={() => {
-                            const cur = editedXml ?? rawXmlRef.current;
-                            if (!cur) return;
-                            const nextDots: EditorDots = ((selectedEditNote.dots + 1) % 3) as EditorDots;
-                            applyXmlEdit(
-                              modifyNoteInMeasure(
-                                cur,
-                                selectedEditNote.measureNumber,
-                                selectedEditNote.noteIndex,
-                                { durationType: editorDur, dots: nextDots }
-                              )
-                            );
-                          }}
-                          title="Punktierung zyklisch wechseln (. / ..)"
-                        >
-                          • Punkt
-                        </button>
-                        <button
-                          type="button"
-                          className="ab-btn"
-                          style={{ color: 'var(--red)' }}
-                          onClick={() => {
-                            const cur = editedXml ?? rawXmlRef.current;
-                            if (!cur) return;
-                            const next = deleteNoteFromMeasure(
-                              cur,
-                              selectedEditNote.measureNumber,
-                              selectedEditNote.noteIndex
-                            );
-                            applyXmlEdit(next);
-                            setSelectedEditNote(null);
-                          }}
-                          title="Note in Pause wandeln / löschen"
-                        >
-                          <Trash2 size={13} />
-                        </button>
-                      </div>
-                    </div>
-                  )}
-
-                  {editorSubMode === 'input' && (
-                    <span className="tiny muted">
-                      Tippen &amp; vertikal ziehen platziert Note beim Loslassen · Paletten-Kategorien für Takte, Dynamik, Haltebögen &amp; Ablauf öffnen.
-                    </span>
-                  )}
-                </>
-              )}
-
-              {!editorToolbarCollapsed && editorMode === 'handwriting' && (
-                <div className="editor-hw-pad-wrap">
-                  <div className="editor-bar-row">
-                    <div className="editor-tool-group">
-                      <span className="tiny muted">Ziel-Takt:</span>
-                      <button
-                        type="button"
-                        className="ab-btn"
-                        onClick={() => setHwMeasureNum((m) => Math.max(1, m - 1))}
-                      >
-                        −
-                      </button>
-                      <strong className="tiny">T.{hwMeasureNum}</strong>
-                      <button
-                        type="button"
-                        className="ab-btn"
-                        onClick={() => setHwMeasureNum((m) => Math.min(totalMeasures || 999, m + 1))}
-                      >
-                        +
-                      </button>
-                      {staffTracks.length >= 2 && (
-                        <button
-                          type="button"
-                          className="ab-btn set"
-                          onClick={() => setHwStaff((s) => (s === 1 ? 2 : 1))}
-                        >
-                          System {hwStaff}
-                        </button>
-                      )}
-                    </div>
-                    <div className="editor-tool-group">
-                      <button type="button" className="ab-btn" onClick={clearHwPad}>
-                        Leeren
-                      </button>
-                      <button
-                        type="button"
-                        className="btn btn-primary btn-xs"
-                        disabled={!hwHasInk}
-                        onClick={commitHwInkToScore}
-                      >
-                        <Check size={12} /> Übernehmen
-                      </button>
-                    </div>
-                  </div>
-                  <canvas
-                    ref={hwCanvasRef}
-                    className="editor-hw-canvas"
-                    width={520}
-                    height={112}
-                    onPointerDown={(e) => {
-                      e.preventDefault();
-                      e.currentTarget.setPointerCapture(e.pointerId);
-                      const r = e.currentTarget.getBoundingClientRect();
-                      const x = ((e.clientX - r.left) / r.width) * e.currentTarget.width;
-                      const y = ((e.clientY - r.top) / r.height) * e.currentTarget.height;
-                      hwDrawingRef.current = true;
-                      hwStrokesRef.current.push([{ x, y }]);
-                      setHwHasInk(true);
-                      drawHwStrokesOnCanvas();
-                    }}
-                    onPointerMove={(e) => {
-                      if (!hwDrawingRef.current) return;
-                      const r = e.currentTarget.getBoundingClientRect();
-                      const x = ((e.clientX - r.left) / r.width) * e.currentTarget.width;
-                      const y = ((e.clientY - r.top) / r.height) * e.currentTarget.height;
-                      const cur = hwStrokesRef.current[hwStrokesRef.current.length - 1];
-                      if (cur) cur.push({ x, y });
-                      drawHwStrokesOnCanvas();
-                    }}
-                    onPointerUp={() => {
-                      hwDrawingRef.current = false;
-                    }}
-                    onPointerCancel={() => {
-                      hwDrawingRef.current = false;
-                    }}
-                  />
-                </div>
-              )}
-            </div>
-          )}
         </div>
       )}
 
-      {dragPreview && (
-        <div
-          className="editor-pitch-preview"
-          style={{ left: dragPreview.clientX, top: dragPreview.clientY }}
-        >
-          {editorIsRest ? 'Pause' : `${dragPreview.step}${dragPreview.octave}`} · {editorDur}
-          {editorDotted ? '.' : ''}
-        </div>
-      )}
 
       {/* Main Sheet / Original Canvas */}
       <div
@@ -4758,23 +4136,42 @@ export const ScorePreview: React.FC<ScorePreviewProps> = ({
                 onClick={(e) => {
                   if (!editorActive) handleScoreClick(e);
                 }}
-                onPointerDown={handleEditorPointerDown}
-                onPointerMove={handleEditorPointerMove}
-                onPointerUp={handleEditorPointerUp}
-                onPointerCancel={handleEditorPointerUp}
-                style={editorActive && editorMode === 'classic' ? { touchAction: 'none' } : undefined}
                 title={
                   editorActive
-                    ? 'Tippen & vertikal ziehen zum Platzieren von Noten (Loslassen bestätigt)'
+                    ? undefined
                     : 'Auf eine beliebige Note / Takt tippen, um den Abspielbalken dorthin zu setzen'
                 }
               />
+              {editorActive && displayMode === 'score' && (editedXml ?? rawXmlRef.current) && (
+                <ScoreEditorCanvasOverlay
+                  lang={lang}
+                  containerRef={containerRef}
+                  osmdRef={osmdRef}
+                  xml={(editedXml ?? rawXmlRef.current) as string}
+                  renderVersion={scoreRenderVersion}
+                  zoom={zoom}
+                  liveScale={liveScoreScale}
+                  mode={editorMode}
+                  duration={editorDur}
+                  dots={editorDots}
+                  isRest={editorIsRest}
+                  tripletMode={editorTripletMode}
+                  accidental={editorAccidental}
+                  chordMode={editorChordMode}
+                  selectedTargets={selectedNoteTargets}
+                  onSelectedTargetsChange={setSelectedNoteTargets}
+                  onActiveMeasureChange={setEditorTargetMeasure}
+                  onApplyXml={applyXmlEdit}
+                  onUndo={handleUndoEditor}
+                  onPreviewMidi={playPreviewMidiKey}
+                />
+              )}
               {pitchEvalHistory.length > 0 && (
-                <div className="singstar-overlay-layer" aria-hidden="true">
+                <div className="pitch-trace-overlay-layer" aria-hidden="true">
                   {pitchEvalHistory.map((ev) => (
                     <div
                       key={ev.stepIndex}
-                      className={`singstar-timeline-bar is-${ev.status}`}
+                      className={`pitch-trace-timeline-bar is-${ev.status}`}
                       style={{
                         left: `${ev.xPx}px`,
                         top: `${ev.yPx}px`,
@@ -5928,452 +5325,111 @@ export const ScorePreview: React.FC<ScorePreviewProps> = ({
         </div>
       )}
 
-      {/* Movable MuseScore-Style Floating Notation Category Palette */}
-      {!chromeHidden && editorActive && editorCategory && displayMode === 'score' && (
-        <div
-          className="editor-floating-palette"
-          style={{
-            transform: `translate3d(${editorPalettePos.x}px, ${editorPalettePos.y}px, 0)`,
+      {/* Compact Dockable Flyout-Based Notation Editor Rail */}
+      {!chromeHidden && editorActive && displayMode === 'score' && musicXmlUrl && (
+        <NotationEditorBar
+          lang={lang}
+          mode={editorMode}
+          onModeChange={setEditorMode}
+          duration={editorDur}
+          onDurationChange={setEditorDur}
+          dots={editorDots}
+          onDotsChange={setEditorDots}
+          isRest={editorIsRest}
+          onIsRestChange={setEditorIsRest}
+          tripletMode={editorTripletMode}
+          onTripletModeChange={setEditorTripletMode}
+          accidental={editorAccidental}
+          onAccidentalChange={setEditorAccidental}
+          chordMode={editorChordMode}
+          onChordModeChange={setEditorChordMode}
+          targetMeasure={editorTargetMeasure}
+          totalMeasures={totalMeasures}
+          onTargetMeasureChange={setEditorTargetMeasure}
+          targetStaff={editorTargetStaff}
+          staffCount={Math.max(1, staffTracks.length)}
+          onTargetStaffChange={setEditorTargetStaff}
+          keyFifths={editorKeyFifths}
+          onKeyFifthsChange={(nextF) => {
+            setEditorKeyFifths(nextF);
+            const cur = editedXml ?? rawXmlRef.current;
+            if (cur) applyXmlEdit(setMeasureKeySignature(cur, editorTargetMeasure, nextF));
           }}
-          role="dialog"
-          aria-label="Noten-Palette"
-        >
-          <div
-            className="floating-drag-handle"
-            onPointerDown={(e) => {
-              if ((e.target as HTMLElement)?.closest('button')) return;
-              e.currentTarget.setPointerCapture(e.pointerId);
-              editorPaletteDragRef.current = {
-                startClientX: e.clientX,
-                startClientY: e.clientY,
-                origX: editorPalettePos.x,
-                origY: editorPalettePos.y,
-              };
-            }}
-            onPointerMove={(e) => {
-              const d = editorPaletteDragRef.current;
-              if (!d) return;
-              setEditorPalettePos({
-                x: Math.max(-40, Math.min(window.innerWidth - 180, d.origX + (e.clientX - d.startClientX))),
-                y: Math.max(-80, Math.min(window.innerHeight - 160, d.origY + (e.clientY - d.startClientY))),
-              });
-            }}
-            onPointerUp={() => {
-              editorPaletteDragRef.current = null;
-            }}
-            onPointerCancel={() => {
-              editorPaletteDragRef.current = null;
-            }}
-          >
-            <strong className="row gap-1 tiny">
-              <GripHorizontal size={15} className="text-sky" /> Palette · Ziel T.{hwMeasureNum}
-            </strong>
-            <button
-              type="button"
-              className="btn-icon"
-              onClick={() => setEditorCategory(null)}
-              title="Palette schließen"
-            >
-              <X size={14} />
-            </button>
-          </div>
-
-          <div className="editor-palette-grid">
-            {editorCategory === 'notes' && (
-              <>
-                <span className="popup-section-label">Notenwerte &amp; Punktierung</span>
-                <div className="palette-chip-grid">
-                  {(
-                    [
-                      { id: 'whole', sym: '𝅝', title: 'Ganze Note' },
-                      { id: 'half', sym: '𝅗𝅥', title: 'Halbe Note' },
-                      { id: 'quarter', sym: '𝅘𝅥', title: 'Viertelnote' },
-                      { id: 'eighth', sym: '𝅘𝅥𝅮', title: 'Achtelnote' },
-                      { id: '16th', sym: '𝅘𝅥𝅯', title: 'Sechzehntelnote' },
-                      { id: '32nd', sym: '𝅘𝅥𝅰', title: 'Zweiunddreißigstel' },
-                      { id: '64th', sym: '𝅘𝅥𝅱', title: 'Vierundsechzigstel' },
-                    ] as const
-                  ).map((d) => (
-                    <button
-                      key={d.id}
-                      type="button"
-                      className={`ab-btn editor-sym-btn ${editorDur === d.id ? 'loop-on' : ''}`}
-                      onClick={() => setEditorDur(d.id)}
-                      title={d.title}
-                    >
-                      {d.sym}
-                    </button>
-                  ))}
-                  {([0, 1, 2] as const).map((dt) => (
-                    <button
-                      key={dt}
-                      type="button"
-                      className={`ab-btn ${editorDots === dt ? 'set' : ''}`}
-                      onClick={() => {
-                        setEditorDots(dt);
-                        setEditorDotted(dt > 0);
-                      }}
-                    >
-                      {dt === 0 ? 'Ohne .' : dt === 1 ? '1 Punkt .' : '2 Punkte ..'}
-                    </button>
-                  ))}
-                  <button
-                    type="button"
-                    className={`ab-btn ${editorChordMode ? 'loop-on' : ''}`}
-                    onClick={() => setEditorChordMode((v) => !v)}
-                  >
-                    + Akkord
-                  </button>
-                  <button
-                    type="button"
-                    className={`ab-btn ${editorTripletMode ? 'loop-on' : ''}`}
-                    onClick={() => setEditorTripletMode((v) => !v)}
-                  >
-                    ³ Triole (3:2)
-                  </button>
-                </div>
-              </>
-            )}
-
-            {editorCategory === 'articulation' && (
-              <>
-                <span className="popup-section-label">Vorzeichen</span>
-                <div className="palette-chip-grid">
-                  {(
-                    [
-                      { id: null, label: 'Auto' },
-                      { id: 1, label: '♯' },
-                      { id: -1, label: '♭' },
-                      { id: 0, label: '♮' },
-                      { id: 2, label: '𝄪' },
-                      { id: -2, label: '𝄫' },
-                    ] as const
-                  ).map((acc) => (
-                    <button
-                      key={String(acc.id)}
-                      type="button"
-                      className={`ab-btn ${editorAccidental === acc.id ? 'loop-on' : ''}`}
-                      onClick={() => setEditorAccidental(acc.id)}
-                    >
-                      {acc.label}
-                    </button>
-                  ))}
-                </div>
-                <span className="popup-section-label">Bögen &amp; Artikulation (auf gewählte Note)</span>
-                <div className="palette-chip-grid">
-                  <button
-                    type="button"
-                    className="ab-btn set"
-                    disabled={!selectedEditNote}
-                    onClick={() => {
-                      const cur = editedXml ?? rawXmlRef.current;
-                      if (!cur || !selectedEditNote) return;
-                      applyXmlEdit(toggleNoteTie(cur, selectedEditNote.measureNumber, selectedEditNote.noteIndex));
-                    }}
-                  >
-                    ⌒ Haltebogen
-                  </button>
-                  <button
-                    type="button"
-                    className="ab-btn set"
-                    disabled={!selectedEditNote}
-                    onClick={() => {
-                      const cur = editedXml ?? rawXmlRef.current;
-                      if (!cur || !selectedEditNote) return;
-                      applyXmlEdit(toggleNoteSlur(cur, selectedEditNote.measureNumber, selectedEditNote.noteIndex));
-                    }}
-                  >
-                    ⌢ Bindebogen
-                  </button>
-                  {(['staccato', 'accent', 'tenuto', 'fermata'] as const).map((art) => (
-                    <button
-                      key={art}
-                      type="button"
-                      className="ab-btn"
-                      disabled={!selectedEditNote}
-                      onClick={() => {
-                        const cur = editedXml ?? rawXmlRef.current;
-                        if (!cur || !selectedEditNote) return;
-                        applyXmlEdit(
-                          toggleNoteArticulation(cur, selectedEditNote.measureNumber, selectedEditNote.noteIndex, art)
-                        );
-                      }}
-                    >
-                      {art === 'staccato' ? '• Stacc.' : art === 'accent' ? '> Akzent' : art === 'tenuto' ? '− Tenuto' : '𝄐 Fermate'}
-                    </button>
-                  ))}
-                </div>
-              </>
-            )}
-
-            {editorCategory === 'dynamics' && (
-              <>
-                <span className="popup-section-label">Dynamik &amp; Tempo in Takt {hwMeasureNum}</span>
-                <div className="palette-chip-grid">
-                  {['ppp', 'pp', 'p', 'mp', 'mf', 'f', 'ff', 'fff', 'sfz', 'fp'].map((dyn) => (
-                    <button
-                      key={dyn}
-                      type="button"
-                      className="ab-btn set"
-                      onClick={() => {
-                        const cur = editedXml ?? rawXmlRef.current;
-                        if (cur) applyXmlEdit(insertMeasureDirection(cur, hwMeasureNum, { kind: 'dynamic', value: dyn }));
-                      }}
-                    >
-                      {dyn}
-                    </button>
-                  ))}
-                  {([1, 2, 3, 4] as const).map((sp) => (
-                    <button
-                      key={`span-${sp}`}
-                      type="button"
-                      className={`ab-btn ${hairpinSpan === sp ? 'loop-on' : ''}`}
-                      onClick={() => setHairpinSpan(sp)}
-                      title={`Gabel über ${sp} Takt(e)`}
-                    >
-                      {sp}T
-                    </button>
-                  ))}
-                  {(['crescendo', 'diminuendo'] as const).map((w) => (
-                    <button
-                      key={w}
-                      type="button"
-                      className="ab-btn set"
-                      onClick={() => {
-                        const cur = editedXml ?? rawXmlRef.current;
-                        if (cur) {
-                          applyXmlEdit(insertMultiMeasureHairpin(cur, hwMeasureNum, hairpinSpan, w));
-                        }
-                      }}
-                      title={`${w === 'crescendo' ? 'Crescendo' : 'Decrescendo'} über ${hairpinSpan} Takt(e)`}
-                    >
-                      {w === 'crescendo' ? `‹ cresc. (${hairpinSpan}T)` : `› dim. (${hairpinSpan}T)`}
-                    </button>
-                  ))}
-                  <button
-                    type="button"
-                    className="ab-btn"
-                    onClick={() => {
-                      const cur = editedXml ?? rawXmlRef.current;
-                      if (cur) applyXmlEdit(insertMeasureDirection(cur, hwMeasureNum, { kind: 'wedge', value: 'stop' }));
-                    }}
-                  >
-                    Gabel Ende
-                  </button>
-                  {['Andante', 'Moderato', 'Allegro', 'rit.', 'a tempo'].map((txt) => (
-                    <button
-                      key={txt}
-                      type="button"
-                      className="ab-btn"
-                      onClick={() => {
-                        const cur = editedXml ?? rawXmlRef.current;
-                        if (cur) applyXmlEdit(insertMeasureDirection(cur, hwMeasureNum, { kind: 'words', value: txt }));
-                      }}
-                    >
-                      {txt}
-                    </button>
-                  ))}
-                </div>
-                <div className="row gap-1">
-                  <input
-                    type="number"
-                    min={30}
-                    max={240}
-                    value={editorTempoVal}
-                    onChange={(e) => setEditorTempoVal(parseInt(e.target.value, 10) || 120)}
-                    className="compact-tool-select"
-                    style={{ width: 64 }}
-                  />
-                  <button
-                    type="button"
-                    className="ab-btn set"
-                    onClick={() => {
-                      const cur = editedXml ?? rawXmlRef.current;
-                      if (cur) applyXmlEdit(insertMeasureDirection(cur, hwMeasureNum, { kind: 'metronome', bpm: editorTempoVal }));
-                    }}
-                  >
-                    ♩ = {editorTempoVal} setzen
-                  </button>
-                </div>
-              </>
-            )}
-
-            {editorCategory === 'meter' && (
-              <>
-                <span className="popup-section-label">Taktart in T.{hwMeasureNum}</span>
-                <div className="palette-chip-grid">
-                  {[
-                    [2, 4],
-                    [3, 4],
-                    [4, 4],
-                    [2, 2],
-                    [3, 8],
-                    [6, 8],
-                    [9, 8],
-                    [12, 8],
-                    [5, 4],
-                  ].map(([b, bt]) => (
-                    <button
-                      key={`${b}/${bt}`}
-                      type="button"
-                      className="ab-btn set"
-                      onClick={() => {
-                        const cur = editedXml ?? rawXmlRef.current;
-                        if (cur) applyXmlEdit(setMeasureTimeSignature(cur, hwMeasureNum, b, bt));
-                      }}
-                    >
-                      {b}/{bt}
-                    </button>
-                  ))}
-                </div>
-                <span className="popup-section-label">Schlüssel &amp; Tonart</span>
-                <div className="palette-chip-grid">
-                  {(
-                    [
-                      { label: '𝄞 G2', sign: 'G', line: 2 },
-                      { label: '𝄢 F4', sign: 'F', line: 4 },
-                      { label: '𝄡 C3', sign: 'C', line: 3 },
-                      { label: '𝄡 C4', sign: 'C', line: 4 },
-                    ] as const
-                  ).map((cl) => (
-                    <button
-                      key={cl.label}
-                      type="button"
-                      className="ab-btn"
-                      onClick={() => {
-                        const cur = editedXml ?? rawXmlRef.current;
-                        if (cur) applyXmlEdit(setMeasureClef(cur, hwMeasureNum, editorTargetStaff, cl.sign, cl.line));
-                      }}
-                    >
-                      {cl.label}
-                    </button>
-                  ))}
-                  {staffTracks.length >= 2 && (
-                    <button
-                      type="button"
-                      className="ab-btn set"
-                      onClick={() => setEditorTargetStaff((s) => (s === 1 ? 2 : 1))}
-                    >
-                      Sys {editorTargetStaff}
-                    </button>
-                  )}
-                </div>
-                <div className="row gap-1 wrap">
-                  <button
-                    type="button"
-                    className="ab-btn"
-                    onClick={() => {
-                      const nextF = Math.max(-7, editorKeyFifths - 1);
-                      setEditorKeyFifths(nextF);
-                      const cur = editedXml ?? rawXmlRef.current;
-                      if (cur) applyXmlEdit(setMeasureKeySignature(cur, hwMeasureNum, nextF));
-                    }}
-                  >
-                    ♭−
-                  </button>
-                  <span className="tiny">Tonart: {editorKeyFifths > 0 ? `${editorKeyFifths}♯` : editorKeyFifths < 0 ? `${Math.abs(editorKeyFifths)}♭` : 'C/a'}</span>
-                  <button
-                    type="button"
-                    className="ab-btn"
-                    onClick={() => {
-                      const nextF = Math.min(7, editorKeyFifths + 1);
-                      setEditorKeyFifths(nextF);
-                      const cur = editedXml ?? rawXmlRef.current;
-                      if (cur) applyXmlEdit(setMeasureKeySignature(cur, hwMeasureNum, nextF));
-                    }}
-                  >
-                    ♯+
-                  </button>
-                  <button
-                    type="button"
-                    className="ab-btn set"
-                    onClick={() => {
-                      const cur = editedXml ?? rawXmlRef.current;
-                      if (cur) applyXmlEdit(insertBlankMeasureAfter(cur, hwMeasureNum));
-                    }}
-                  >
-                    + Takt
-                  </button>
-                  <button
-                    type="button"
-                    className="ab-btn"
-                    style={{ color: 'var(--red)' }}
-                    onClick={() => {
-                      const cur = editedXml ?? rawXmlRef.current;
-                      if (cur) applyXmlEdit(deleteMeasureFromScore(cur, hwMeasureNum));
-                    }}
-                  >
-                    − Takt
-                  </button>
-                </div>
-              </>
-            )}
-
-            {editorCategory === 'repeats' && (
-              <>
-                <span className="popup-section-label">Wiederholungen &amp; Ablauf in T.{hwMeasureNum}</span>
-                <div className="palette-chip-grid">
-                  {(
-                    [
-                      { k: 'forward', label: '|: Start' },
-                      { k: 'backward', label: ':| Ende' },
-                      { k: 'double', label: '|| Doppel' },
-                      { k: 'final', label: '|| Schluss' },
-                      { k: 'volta1', label: '1. Klammer' },
-                      { k: 'volta2', label: '2. Klammer' },
-                      { k: 'clear', label: 'Taktstrich Reset' },
-                    ] as const
-                  ).map((rep) => (
-                    <button
-                      key={rep.k}
-                      type="button"
-                      className="ab-btn set"
-                      onClick={() => {
-                        const cur = editedXml ?? rawXmlRef.current;
-                        if (cur) applyXmlEdit(setMeasureBarlineRepeat(cur, hwMeasureNum, rep.k));
-                      }}
-                    >
-                      {rep.label}
-                    </button>
-                  ))}
-                  <button
-                    type="button"
-                    className="ab-btn"
-                    onClick={() => {
-                      const cur = editedXml ?? rawXmlRef.current;
-                      if (cur) applyXmlEdit(insertMeasureDirection(cur, hwMeasureNum, { kind: 'marker', value: 'segno' }));
-                    }}
-                  >
-                    𝄋 Segno
-                  </button>
-                  <button
-                    type="button"
-                    className="ab-btn"
-                    onClick={() => {
-                      const cur = editedXml ?? rawXmlRef.current;
-                      if (cur) applyXmlEdit(insertMeasureDirection(cur, hwMeasureNum, { kind: 'marker', value: 'coda' }));
-                    }}
-                  >
-                    𝄌 Coda
-                  </button>
-                  {['D.C.', 'D.C. al Fine', 'D.C. al Coda', 'D.S.', 'D.S. al Coda', 'Fine'].map((w) => (
-                    <button
-                      key={w}
-                      type="button"
-                      className="ab-btn"
-                      onClick={() => {
-                        const cur = editedXml ?? rawXmlRef.current;
-                        if (cur) applyXmlEdit(insertMeasureDirection(cur, hwMeasureNum, { kind: 'words', value: w }));
-                      }}
-                    >
-                      {w}
-                    </button>
-                  ))}
-                </div>
-              </>
-            )}
-          </div>
-        </div>
+          tempoVal={editorTempoVal}
+          onTempoValChange={setEditorTempoVal}
+          hairpinSpan={hairpinSpan}
+          onHairpinSpanChange={setHairpinSpan}
+          hasSelection={selectedNoteTargets.length > 0}
+          canUndo={editorUndoStack.length > 0}
+          canRedo={editorRedoStack.length > 0}
+          dirty={editorDirty}
+          saving={editorSaving}
+          canSave={Boolean(onSaveMusicXml)}
+          onUndo={handleUndoEditor}
+          onRedo={handleRedoEditor}
+          onSave={() => void handleSaveEditor()}
+          onClose={handleCloseEditor}
+          onToggleTie={() => {
+            const cur = editedXml ?? rawXmlRef.current;
+            const t0 = selectedNoteTargets[0];
+            if (cur && t0) applyXmlEdit(toggleNoteTie(cur, t0.measureNumber, t0.noteIndex));
+          }}
+          onToggleSlur={() => {
+            const cur = editedXml ?? rawXmlRef.current;
+            const t0 = selectedNoteTargets[0];
+            if (cur && t0) applyXmlEdit(toggleNoteSlur(cur, t0.measureNumber, t0.noteIndex));
+          }}
+          onToggleArticulation={(art) => {
+            const cur = editedXml ?? rawXmlRef.current;
+            if (cur && selectedNoteTargets.length > 0) {
+              applyXmlEdit(batchApplyArticulation(cur, selectedNoteTargets, art));
+            }
+          }}
+          onInsertDynamic={(dyn) => {
+            const cur = editedXml ?? rawXmlRef.current;
+            if (cur) applyXmlEdit(insertMeasureDirection(cur, editorTargetMeasure, { kind: 'dynamic', value: dyn }));
+          }}
+          onInsertHairpin={(kind) => {
+            const cur = editedXml ?? rawXmlRef.current;
+            if (cur) applyXmlEdit(insertMultiMeasureHairpin(cur, editorTargetMeasure, hairpinSpan, kind));
+          }}
+          onStopHairpin={() => {
+            const cur = editedXml ?? rawXmlRef.current;
+            if (cur) applyXmlEdit(insertMeasureDirection(cur, editorTargetMeasure, { kind: 'wedge', value: 'stop' }));
+          }}
+          onInsertTempoWords={(txt) => {
+            const cur = editedXml ?? rawXmlRef.current;
+            if (cur) applyXmlEdit(insertMeasureDirection(cur, editorTargetMeasure, { kind: 'words', value: txt }));
+          }}
+          onInsertMetronome={(bpmVal) => {
+            const cur = editedXml ?? rawXmlRef.current;
+            if (cur) applyXmlEdit(insertMeasureDirection(cur, editorTargetMeasure, { kind: 'metronome', bpm: bpmVal }));
+          }}
+          onSetClef={(sign, line) => {
+            const cur = editedXml ?? rawXmlRef.current;
+            if (cur) applyXmlEdit(setMeasureClef(cur, editorTargetMeasure, editorTargetStaff, sign, line));
+          }}
+          onSetTimeSig={(beats, beatType) => {
+            const cur = editedXml ?? rawXmlRef.current;
+            if (cur) applyXmlEdit(setMeasureTimeSignature(cur, editorTargetMeasure, beats, beatType));
+          }}
+          onSetBarlineRepeat={(kind) => {
+            const cur = editedXml ?? rawXmlRef.current;
+            if (cur) applyXmlEdit(setMeasureBarlineRepeat(cur, editorTargetMeasure, kind));
+          }}
+          onInsertMarker={(marker) => {
+            const cur = editedXml ?? rawXmlRef.current;
+            if (cur) applyXmlEdit(insertMeasureDirection(cur, editorTargetMeasure, { kind: 'marker', value: marker }));
+          }}
+          onAddMeasure={() => {
+            const cur = editedXml ?? rawXmlRef.current;
+            if (cur) applyXmlEdit(insertBlankMeasureAfter(cur, editorTargetMeasure));
+          }}
+          onDeleteMeasure={() => {
+            const cur = editedXml ?? rawXmlRef.current;
+            if (cur) applyXmlEdit(deleteMeasureFromScore(cur, editorTargetMeasure));
+          }}
+        />
       )}
 
       {/* Freely Draggable Compact Floating Marker & Notes Overlay (non-blocking while annotating) */}
@@ -6767,19 +5823,19 @@ export const ScorePreview: React.FC<ScorePreviewProps> = ({
                           if (last.kind === 'stroke' && annotations.some((a) => a.id === last.id)) {
                             const next = annotations.filter((a) => a.id !== last.id);
                             setAnnotations(next);
-                            forscoreStore.saveAnnotations(projectId, next);
+                            scoreLibraryStore.saveAnnotations(projectId, next);
                             return;
                           }
                           if (last.kind === 'stamp' && stamps.some((s) => s.id === last.id)) {
                             const next = stamps.filter((s) => s.id !== last.id);
                             setStamps(next);
-                            forscoreStore.saveStamps(projectId, next);
+                            scoreLibraryStore.saveStamps(projectId, next);
                             return;
                           }
                           if (last.kind === 'link' && jumpLinks.some((l) => l.id === last.id)) {
                             const next = jumpLinks.filter((l) => l.id !== last.id);
                             setJumpLinks(next);
-                            forscoreStore.saveJumpLinks(projectId, next);
+                            scoreLibraryStore.saveJumpLinks(projectId, next);
                             return;
                           }
                         }
@@ -6886,8 +5942,8 @@ export const ScorePreview: React.FC<ScorePreviewProps> = ({
                               const nextStamps = stamps.filter((s) => s.layer !== activeLayer);
                               setAnnotations(nextStrokes);
                               setStamps(nextStamps);
-                              forscoreStore.saveAnnotations(projectId, nextStrokes);
-                              forscoreStore.saveStamps(projectId, nextStamps);
+                              scoreLibraryStore.saveAnnotations(projectId, nextStrokes);
+                              scoreLibraryStore.saveStamps(projectId, nextStamps);
                               setLayerMenuOpen(false);
                             }}
                           >
@@ -6969,7 +6025,7 @@ export const ScorePreview: React.FC<ScorePreviewProps> = ({
                     setDisplayMode('score');
                     setEditorActive((v) => !v);
                   }}
-                  title="Noten-Editor (Klassisch & Handschrift)"
+                  title={t(lang, 'editor.title')}
                 >
                   <Edit3 size={17} />
                 </button>

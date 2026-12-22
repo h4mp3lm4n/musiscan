@@ -4,7 +4,7 @@ import shutil
 import tempfile
 from pathlib import Path
 
-from app.engines.audiveris_engine import AudiverisEngine
+from app.engines.precision_engine import PrecisionEngine
 from app.engines.base import OMREngine, ProgressCallback
 from app.engines.homr_engine import HomrEngine
 from app.postprocessing import postprocess_musicxml, score_musicxml_quality
@@ -16,8 +16,8 @@ class HybridEngine(OMREngine):
     MusiScan Hybrid OMR Engine:
     1. Smart OpenCV preprocessing (deskew + shadow/lighting normalization)
     2. Primary recognition via homr (ONNX) with quality scoring
-    3. Automatic fallback/comparison with Audiveris if quality score is below threshold
-    4. Music-theory XML post-processing for clean OSMD/MuseScore/MIDI compatibility
+    3. Automatic fallback/comparison with PrecisionEngine if quality score is below threshold
+    4. Music-theory XML post-processing for clean OSMD and MIDI compatibility
     """
 
     id = "hybrid"
@@ -25,24 +25,24 @@ class HybridEngine(OMREngine):
     short_label = "Hybrid (Auto)"
     description = (
         "Eigene MusiScan-Pipeline: automatische Foto-Entzerrung & Schattenkorrektur (OpenCV), "
-        "Qualitätsprüfung mit automatischem Fallback (homr ↔ Audiveris) und Musiktheorie-Bereinigung."
+        "Qualitätsprüfung mit automatischem Fallback (Standard ↔ Präzision) und Musiktheorie-Bereinigung."
     )
     supports_handwriting = False
     recommended_for = "Alle gedruckten Noten, PDFs & Smartphone-Fotos (beste Gesamtqualität)"
 
-    def __init__(self, homr: HomrEngine, audiveris: AudiverisEngine) -> None:
+    def __init__(self, homr: HomrEngine, precision: PrecisionEngine) -> None:
         self._homr = homr
-        self._audiveris = audiveris
+        self._precision = precision
 
     def is_available(self) -> tuple[bool, str]:
         h_ok, _ = self._homr.is_available()
-        a_ok, _ = self._audiveris.is_available()
-        if h_ok and a_ok:
-            return True, "Bereit (OpenCV + homr + Audiveris Fallback aktiv)"
+        p_ok, _ = self._precision.is_available()
+        if h_ok and p_ok:
+            return True, "Bereit (OpenCV + Standard + Präzisions-Fallback aktiv)"
         if h_ok:
-            return True, "Bereit (OpenCV + homr aktiv)"
-        if a_ok:
-            return True, "Bereit (OpenCV + Audiveris aktiv)"
+            return True, "Bereit (OpenCV + Standard aktiv)"
+        if p_ok:
+            return True, "Bereit (OpenCV + Präzision aktiv)"
         return False, "Keine Basis-OMR-Engine installiert."
 
     def recognize(
@@ -52,9 +52,9 @@ class HybridEngine(OMREngine):
         progress_cb: ProgressCallback | None = None,
     ) -> Path:
         h_ok, _ = self._homr.is_available()
-        a_ok, _ = self._audiveris.is_available()
-        if not h_ok and not a_ok:
-            raise RuntimeError("Weder homr noch Audiveris verfügbar.")
+        p_ok, _ = self._precision.is_available()
+        if not h_ok and not p_ok:
+            raise RuntimeError("Weder Standard- noch Präzisions-Engine verfügbar.")
 
         with tempfile.TemporaryDirectory(prefix="musiscan_hybrid_") as tmp:
             work_dir = Path(tmp)
@@ -89,15 +89,15 @@ class HybridEngine(OMREngine):
 
             best_score = candidates[0][0] if candidates else 0.0
 
-            if a_ok and (not candidates or best_score < 72.0):
+            if p_ok and (not candidates or best_score < 72.0):
                 if progress_cb:
-                    progress_cb(72, "Zweitprüfung mit Audiveris für höhere Genauigkeit läuft…")
-                aud_xml = work_dir / "audiveris.musicxml"
+                    progress_cb(72, "Zweitprüfung mit Präzisions-Engine für höhere Genauigkeit läuft…")
+                prec_xml = work_dir / "precision.musicxml"
                 try:
-                    self._audiveris.recognize(cleaned_img, aud_xml)
-                    postprocess_musicxml(aud_xml)
-                    q = score_musicxml_quality(aud_xml)
-                    candidates.append((float(q["score"]), aud_xml))
+                    self._precision.recognize(cleaned_img, prec_xml)
+                    postprocess_musicxml(prec_xml)
+                    q = score_musicxml_quality(prec_xml)
+                    candidates.append((float(q["score"]), prec_xml))
                 except Exception:
                     pass
 

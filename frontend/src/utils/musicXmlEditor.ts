@@ -1,3 +1,14 @@
+export type NotationInputMode = 'manual' | 'handwriting' | 'select';
+export type ChordPlacementMode = 'auto' | 'chord' | 'single';
+export type EditorDockPlacement = 'left' | 'right' | 'top' | 'bottom' | 'floating';
+export type EditorArticulation = 'staccato' | 'accent' | 'tenuto' | 'fermata';
+export type StaffClefId = 'G2' | 'F4' | 'C3' | 'C4';
+
+export interface NoteTarget {
+  measureNumber: number;
+  noteIndex: number;
+}
+
 export type EditorDuration =
   | 'whole'
   | 'half'
@@ -29,6 +40,14 @@ export interface EditorNoteInfo {
   articulations?: string[];
 }
 
+export interface MeasureNoteSlot extends EditorNoteInfo {
+  beatOffset: number;
+  durationBeats: number;
+  chordGroupIndex: number;
+  chordRootNoteIndex: number;
+  isFullMeasureRest: boolean;
+}
+
 export interface EditorInsertOptions {
   staff: number;
   step: string;
@@ -41,6 +60,24 @@ export interface EditorInsertOptions {
   isChord?: boolean;
   isTriplet?: boolean;
   atNoteIndex?: number;
+}
+
+export interface SmartInsertOptions {
+  staff: number;
+  step: string;
+  octave: number;
+  alter: EditorAccidental;
+  durationType: EditorDuration;
+  dotted?: boolean;
+  dots?: EditorDots;
+  isRest: boolean;
+  isTriplet?: boolean;
+  /** Inserts as a <chord/> note stacked onto the chord group containing this XML noteIndex. */
+  chordTargetNoteIndex?: number;
+  /** Inserts a standalone note/rest before this XML noteIndex (or replaces placeholder rest). */
+  atNoteIndex?: number;
+  /** Explicit placement mode hint; defaults to 'chord' when chordTargetNoteIndex is defined. */
+  placementKind?: 'chord' | 'single';
 }
 
 export interface EditorModifyPatch {
@@ -87,7 +124,8 @@ function findMeasureEl(doc: Document, measureNumber: number): Element | null {
   const measures = part.getElementsByTagName('measure');
   for (let i = 0; i < measures.length; i++) {
     const m = measures[i];
-    if (Number(m.getAttribute('number')) === measureNumber) return m;
+    const attr = m.getAttribute('number');
+    if (attr !== null && attr.trim() !== '' && Number(attr) === measureNumber) return m;
   }
   return measures[measureNumber - 1] || null;
 }
@@ -99,7 +137,9 @@ function getDivisionsForMeasure(doc: Document, measureNumber: number): number {
   let div = 12;
   for (let i = 0; i < measures.length; i++) {
     const m = measures[i];
-    const num = Number(m.getAttribute('number') || i + 1);
+    const attr = m.getAttribute('number');
+    const parsedNum = attr !== null && attr.trim() !== '' ? Number(attr) : NaN;
+    const num = Number.isFinite(parsedNum) ? parsedNum : i + 1;
     const attrs = m.getElementsByTagName('attributes');
     for (let a = 0; a < attrs.length; a++) {
       const d = attrs[a].getElementsByTagName('divisions')[0];
@@ -240,56 +280,124 @@ export function stepDiatonicPitch(
 }
 
 export function listMeasureNotes(xml: string, measureNumber: number): EditorNoteInfo[] {
+  return getMeasureNoteSlots(xml, measureNumber);
+}
+
+/** Alias for `listMeasureNotes` returning enhanced note metadata for a measure. */
+export function getMeasureNotes(xml: string, measureNumber: number): MeasureNoteSlot[] {
+  return getMeasureNoteSlots(xml, measureNumber);
+}
+
+/**
+ * Parses all `<note>` children in a measure and computes exact staff, voice, beat offset,
+ * chord group membership, and pitch/duration metadata.
+ */
+export function getMeasureNoteSlots(xml: string, measureNumber: number): MeasureNoteSlot[] {
   const doc = parseXmlDoc(xml);
   if (!doc) return [];
   const measureEl = findMeasureEl(doc, measureNumber);
   if (!measureEl) return [];
 
-  const notes = Array.from(measureEl.children).filter((c) => c.tagName === 'note');
-  return notes.map((n, idx) => {
-    const isRest = n.getElementsByTagName('rest').length > 0;
-    const isChord = n.getElementsByTagName('chord').length > 0;
-    const staffEl = n.getElementsByTagName('staff')[0];
+  const divisions = getDivisionsForMeasure(doc, measureNumber);
+  const validDurs: EditorDuration[] = [
+    'whole',
+    'half',
+    'quarter',
+    'eighth',
+    '16th',
+    '32nd',
+    '64th',
+  ];
+
+  const slots: MeasureNoteSlot[] = [];
+  let cursorDiv = 0;
+  let prevNoteStartDiv = 0;
+  let noteIdx = 0;
+  const chordGroupCounterByStaff = new Map<number, number>();
+  const lastRootByStaffVoice = new Map<string, { groupIndex: number; rootNoteIndex: number; beatOffset: number }>();
+
+  for (const child of Array.from(measureEl.children)) {
+    const tag = child.tagName;
+    if (tag === 'backup') {
+      const dur = parseInt(child.getElementsByTagName('duration')[0]?.textContent || '0', 10) || 0;
+      cursorDiv = Math.max(0, cursorDiv - dur);
+      continue;
+    }
+    if (tag === 'forward') {
+      const dur = parseInt(child.getElementsByTagName('duration')[0]?.textContent || '0', 10) || 0;
+      cursorDiv += dur;
+      continue;
+    }
+    if (tag !== 'note') continue;
+
+    const idx = noteIdx++;
+    const restEl = child.getElementsByTagName('rest')[0];
+    const isRest = !!restEl;
+    const isFullMeasureRest = isRest && restEl.getAttribute('measure') === 'yes';
+    const isChord = child.getElementsByTagName('chord').length > 0;
+    const isGrace = child.getElementsByTagName('grace').length > 0;
+    const staffEl = child.getElementsByTagName('staff')[0];
     const staff = staffEl?.textContent ? Math.max(1, parseInt(staffEl.textContent, 10) || 1) : 1;
-    const voiceEl = n.getElementsByTagName('voice')[0];
+    const voiceEl = child.getElementsByTagName('voice')[0];
     const voice = voiceEl?.textContent || (staff === 2 ? '5' : '1');
-    const typeEl = n.getElementsByTagName('type')[0];
-    const rawType = (typeEl?.textContent || 'quarter') as EditorDuration;
-    const validDurs: EditorDuration[] = [
-      'whole',
-      'half',
-      'quarter',
-      'eighth',
-      '16th',
-      '32nd',
-      '64th',
-    ];
-    const durationType: EditorDuration = validDurs.includes(rawType) ? rawType : 'quarter';
-    const dotCount = Math.min(2, n.getElementsByTagName('dot').length) as EditorDots;
-    const pitchEl = n.getElementsByTagName('pitch')[0];
+    const durDiv = isGrace
+      ? 0
+      : Math.max(0, parseInt(child.getElementsByTagName('duration')[0]?.textContent || '0', 10) || 0);
+    const durationBeats = durDiv > 0 ? durDiv / Math.max(1, divisions) : 1;
+
+    const svKey = `${staff}:${voice}`;
+    let beatOffset: number;
+    let chordGroupIndex: number;
+    let chordRootNoteIndex: number;
+
+    if (isChord) {
+      const prev = lastRootByStaffVoice.get(svKey);
+      beatOffset = prev ? prev.beatOffset : prevNoteStartDiv / Math.max(1, divisions);
+      chordGroupIndex = prev ? prev.groupIndex : chordGroupCounterByStaff.get(staff) ?? 0;
+      chordRootNoteIndex = prev ? prev.rootNoteIndex : Math.max(0, idx - 1);
+    } else {
+      prevNoteStartDiv = cursorDiv;
+      beatOffset = cursorDiv / Math.max(1, divisions);
+      const nextGroup = chordGroupCounterByStaff.get(staff) ?? 0;
+      chordGroupIndex = nextGroup;
+      chordRootNoteIndex = idx;
+      chordGroupCounterByStaff.set(staff, nextGroup + 1);
+      lastRootByStaffVoice.set(svKey, { groupIndex: chordGroupIndex, rootNoteIndex: idx, beatOffset });
+      if (!isGrace) {
+        cursorDiv += durDiv;
+      }
+    }
+
+    const typeEl = child.getElementsByTagName('type')[0];
+    const rawType = (typeEl?.textContent || '') as EditorDuration;
+    const durationType: EditorDuration = validDurs.includes(rawType)
+      ? rawType
+      : durationNameForTicks(durationBeats);
+    const dotCount = Math.min(2, child.getElementsByTagName('dot').length) as EditorDots;
+    const pitchEl = child.getElementsByTagName('pitch')[0];
     const step = pitchEl?.getElementsByTagName('step')[0]?.textContent || undefined;
     const alterTxt = pitchEl?.getElementsByTagName('alter')[0]?.textContent;
-    const alter = alterTxt ? parseInt(alterTxt, 10) : undefined;
+    const alter = alterTxt !== undefined && alterTxt !== null && alterTxt !== '' ? parseInt(alterTxt, 10) : undefined;
     const octTxt = pitchEl?.getElementsByTagName('octave')[0]?.textContent;
-    const octave = octTxt ? parseInt(octTxt, 10) : undefined;
+    const octave = octTxt !== undefined && octTxt !== null && octTxt !== '' ? parseInt(octTxt, 10) : undefined;
 
-    const hasTieStart = Array.from(n.getElementsByTagName('tie')).some(
+    const hasTieStart = Array.from(child.getElementsByTagName('tie')).some(
       (t) => t.getAttribute('type') === 'start'
     );
-    const hasSlurStart = Array.from(n.getElementsByTagName('slur')).some(
+    const hasSlurStart = Array.from(child.getElementsByTagName('slur')).some(
       (s) => s.getAttribute('type') === 'start'
     );
-    const hasTuplet = n.getElementsByTagName('time-modification').length > 0;
+    const hasTuplet = child.getElementsByTagName('time-modification').length > 0;
     const arts: string[] = [];
-    const artParent = n.getElementsByTagName('articulations')[0];
+    const artParent = child.getElementsByTagName('articulations')[0];
     if (artParent) {
       for (const ch of Array.from(artParent.children)) {
         arts.push(ch.tagName);
       }
     }
-    if (n.getElementsByTagName('fermata').length > 0) arts.push('fermata');
+    if (child.getElementsByTagName('fermata').length > 0) arts.push('fermata');
 
-    return {
+    slots.push({
       measureNumber,
       noteIndex: idx,
       staff,
@@ -299,15 +407,22 @@ export function listMeasureNotes(xml: string, measureNumber: number): EditorNote
       octave,
       isChord,
       isRest,
+      isFullMeasureRest,
       durationType,
       dots: dotCount,
       dotted: dotCount > 0,
+      beatOffset,
+      durationBeats,
+      chordGroupIndex,
+      chordRootNoteIndex,
       hasTieStart,
       hasSlurStart,
       hasTuplet,
       articulations: arts,
-    };
-  });
+    });
+  }
+
+  return slots;
 }
 
 function durationNameForTicks(ratio: number): EditorDuration {
@@ -320,10 +435,180 @@ function durationNameForTicks(ratio: number): EditorDuration {
   return '64th';
 }
 
-export function insertNoteInMeasure(
+function getNoteStaff(noteEl: Element): number {
+  const txt = noteEl.getElementsByTagName('staff')[0]?.textContent;
+  return txt ? Math.max(1, parseInt(txt, 10) || 1) : 1;
+}
+
+function getNoteVoice(noteEl: Element, fallbackStaff: number): string {
+  return noteEl.getElementsByTagName('voice')[0]?.textContent || (fallbackStaff === 2 ? '5' : '1');
+}
+
+function isChordNoteEl(noteEl: Element): boolean {
+  return Array.from(noteEl.children).some((c) => c.tagName === 'chord');
+}
+
+function isRestNoteEl(noteEl: Element): boolean {
+  return Array.from(noteEl.children).some((c) => c.tagName === 'rest');
+}
+
+function getNotePitchKey(noteEl: Element): string | null {
+  const pitch = noteEl.getElementsByTagName('pitch')[0];
+  if (!pitch) return null;
+  const step = (pitch.getElementsByTagName('step')[0]?.textContent || '').trim().toUpperCase();
+  const octave = parseInt(pitch.getElementsByTagName('octave')[0]?.textContent || '4', 10);
+  const alterRaw = pitch.getElementsByTagName('alter')[0]?.textContent;
+  const alter = alterRaw ? parseInt(alterRaw, 10) || 0 : 0;
+  if (!step || Number.isNaN(octave)) return null;
+  return `${step}:${alter}:${octave}`;
+}
+
+/**
+ * Given a measure's direct `<note>` children and a target index, returns the full
+ * chord group (root note followed by all contiguous `<chord/>` sibling notes of the same voice/staff).
+ */
+function getChordGroupElements(directNotes: Element[], targetIndex: number): {
+  rootIndex: number;
+  lastIndex: number;
+  elements: Element[];
+} {
+  if (targetIndex < 0 || targetIndex >= directNotes.length) {
+    return { rootIndex: -1, lastIndex: -1, elements: [] };
+  }
+  const ref = directNotes[targetIndex];
+  const refStaff = getNoteStaff(ref);
+  const refVoice = getNoteVoice(ref, refStaff);
+
+  let rootIndex = targetIndex;
+  while (rootIndex > 0 && isChordNoteEl(directNotes[rootIndex])) {
+    const prev = directNotes[rootIndex - 1];
+    if (getNoteStaff(prev) !== refStaff || getNoteVoice(prev, refStaff) !== refVoice) break;
+    rootIndex--;
+  }
+
+  let lastIndex = rootIndex;
+  while (lastIndex + 1 < directNotes.length) {
+    const next = directNotes[lastIndex + 1];
+    if (!isChordNoteEl(next)) break;
+    if (getNoteStaff(next) !== refStaff || getNoteVoice(next, refStaff) !== refVoice) break;
+    lastIndex++;
+  }
+
+  return {
+    rootIndex,
+    lastIndex,
+    elements: directNotes.slice(rootIndex, lastIndex + 1),
+  };
+}
+
+/**
+ * Splits remaining rest ticks cleanly into standard valid MusicXML rest `<note>` elements
+ * (preferring dotted & standard binary note values so OSMD renders accurate rhythm).
+ */
+function buildRemainderRestElements(
+  doc: Document,
+  divisions: number,
+  remTicks: number,
+  voice: string,
+  staff: number
+): Element[] {
+  const candidates: Array<{ type: EditorDuration; dots: EditorDots; ticks: number }> = [
+    { type: 'whole', dots: 0, ticks: computeTicks(divisions, 'whole', 0) },
+    { type: 'half', dots: 1, ticks: computeTicks(divisions, 'half', 1) },
+    { type: 'half', dots: 0, ticks: computeTicks(divisions, 'half', 0) },
+    { type: 'quarter', dots: 1, ticks: computeTicks(divisions, 'quarter', 1) },
+    { type: 'quarter', dots: 0, ticks: computeTicks(divisions, 'quarter', 0) },
+    { type: 'eighth', dots: 1, ticks: computeTicks(divisions, 'eighth', 1) },
+    { type: 'eighth', dots: 0, ticks: computeTicks(divisions, 'eighth', 0) },
+    { type: '16th', dots: 0, ticks: computeTicks(divisions, '16th', 0) },
+    { type: '32nd', dots: 0, ticks: computeTicks(divisions, '32nd', 0) },
+    { type: '64th', dots: 0, ticks: computeTicks(divisions, '64th', 0) },
+  ];
+
+  const out: Element[] = [];
+  let left = Math.max(0, Math.round(remTicks));
+  let guard = 0;
+
+  while (left > 0 && guard < 6) {
+    guard++;
+    const match = candidates.find((c) => c.ticks <= left) || candidates[candidates.length - 1];
+    const useTicks = Math.min(left, match.ticks);
+    const restEl = buildNoteElement(doc, divisions, {
+      staff,
+      voice,
+      step: 'C',
+      octave: 4,
+      alter: null,
+      durationType: match.type,
+      dots: match.dots,
+      isRest: true,
+      isChord: false,
+    });
+    const dEl = restEl.getElementsByTagName('duration')[0];
+    if (dEl) dEl.textContent = String(useTicks);
+    out.push(restEl);
+    left -= useTicks;
+  }
+
+  return out;
+}
+
+/**
+ * Finds the DOM node right after the last `<note>` of `staff` (respecting `<backup>` in grand staves
+ * and `<barline>` at the end of a measure).
+ */
+function findStaffAppendAnchor(measureEl: Element, staff: number): ChildNode | null {
+  const children = Array.from(measureEl.children);
+  let lastStaffNote: Element | null = null;
+  for (const ch of children) {
+    if (ch.tagName === 'note' && getNoteStaff(ch) === staff) {
+      lastStaffNote = ch;
+    }
+  }
+  if (lastStaffNote) {
+    return lastStaffNote.nextSibling;
+  }
+  if (staff === 1) {
+    const firstBackup = children.find((c) => c.tagName === 'backup');
+    if (firstBackup) return firstBackup;
+  }
+  return children.find((c) => c.tagName === 'barline') || null;
+}
+
+function replaceOrConsumeRest(
+  doc: Document,
+  measureEl: Element,
+  restEl: Element,
+  newEl: Element,
+  divisions: number,
+  newTicks: number,
+  voice: string,
+  staff: number
+): void {
+  const oldTicks = parseInt(restEl.getElementsByTagName('duration')[0]?.textContent || '0', 10) || 0;
+  measureEl.insertBefore(newEl, restEl);
+  if (oldTicks > newTicks) {
+    const remRests = buildRemainderRestElements(doc, divisions, oldTicks - newTicks, voice, staff);
+    for (const rr of remRests) {
+      measureEl.insertBefore(rr, restEl);
+    }
+  }
+  measureEl.removeChild(restEl);
+}
+
+/**
+ * Smart MusicXML note/rest/chord insertion:
+ * - Chord insertion (`chordTargetNoteIndex` or `placementKind === 'chord'`): inserts a `<chord/>`
+ *   note matching the chord root's duration/voice/staff/type/dots/tuplet right after the full chord
+ *   group, skipping duplicate identical pitch+alter tones in the same chord.
+ * - Single-note insertion (`atNoteIndex`): inserts at the exact chronological slot without splitting
+ *   chord groups, cleanly replacing or subdividing placeholder/full-measure rests instead of
+ *   overflowing the bar, and respecting `<backup>` boundaries on multi-staff measures.
+ */
+export function insertNoteSmart(
   xml: string,
   measureNumber: number,
-  opts: EditorInsertOptions
+  opts: SmartInsertOptions
 ): string {
   const doc = parseXmlDoc(xml);
   if (!doc) return xml;
@@ -335,89 +620,228 @@ export function insertNoteInMeasure(
   const directNotes = Array.from(measureEl.children).filter((c) => c.tagName === 'note');
   const defaultVoice = opts.staff === 2 ? '5' : '1';
   const newTicks = computeTicks(divisions, opts.durationType, dots, !!opts.isTriplet);
+  const wantChord =
+    !opts.isRest &&
+    (opts.placementKind === 'chord' || typeof opts.chordTargetNoteIndex === 'number');
 
-  if (typeof opts.atNoteIndex === 'number' && directNotes[opts.atNoteIndex]) {
-    const target = directNotes[opts.atNoteIndex];
-    const isRestTarget = target.getElementsByTagName('rest').length > 0;
-    const voice = target.getElementsByTagName('voice')[0]?.textContent || defaultVoice;
-    const oldTicks = parseInt(target.getElementsByTagName('duration')[0]?.textContent || '0', 10);
+  // 1) Chord insertion onto an existing pitched note / chord group
+  if (wantChord) {
+    const targetIdx =
+      typeof opts.chordTargetNoteIndex === 'number'
+        ? opts.chordTargetNoteIndex
+        : typeof opts.atNoteIndex === 'number'
+          ? opts.atNoteIndex
+          : -1;
+    const rawTarget = targetIdx >= 0 ? directNotes[targetIdx] : undefined;
+    if (rawTarget && !isRestNoteEl(rawTarget)) {
+      const group = getChordGroupElements(directNotes, targetIdx);
+      const rootEl = group.elements[0] || rawTarget;
+      const lastEl = group.elements[group.elements.length - 1] || rawTarget;
 
-    // Chord mode: stack onto an existing pitched note with <chord/>!
-    if (opts.isChord && !isRestTarget && !opts.isRest) {
-      const targetDurText = target.getElementsByTagName('duration')[0]?.textContent;
-      const targetTypeText = (target.getElementsByTagName('type')[0]?.textContent ||
+      // Prevent duplicate identical step + alter + octave in the same chord
+      const normAlter = opts.alter ?? 0;
+      const newKey = `${opts.step.toUpperCase()}:${normAlter}:${opts.octave}`;
+      for (const member of group.elements) {
+        if (getNotePitchKey(member) === newKey) {
+          return xml;
+        }
+      }
+
+      const rootStaff = getNoteStaff(rootEl);
+      const rootVoice = getNoteVoice(rootEl, rootStaff);
+      const rootDurText = rootEl.getElementsByTagName('duration')[0]?.textContent;
+      const rootTypeRaw = (rootEl.getElementsByTagName('type')[0]?.textContent ||
         opts.durationType) as EditorDuration;
-      const targetDots = Math.min(2, target.getElementsByTagName('dot').length) as EditorDots;
+      const rootDots = Math.min(2, rootEl.getElementsByTagName('dot').length) as EditorDots;
+      const rootHasTuplet = rootEl.getElementsByTagName('time-modification').length > 0;
+
       const chordEl = buildNoteElement(doc, divisions, {
-        ...opts,
-        durationType: targetTypeText,
-        dots: targetDots,
+        staff: rootStaff,
+        voice: rootVoice,
+        step: opts.step.toUpperCase(),
+        octave: opts.octave,
+        alter: opts.alter,
+        durationType: rootTypeRaw,
+        dots: rootDots,
+        isRest: false,
         isChord: true,
-        voice,
+        isTriplet: rootHasTuplet,
       });
-      if (targetDurText) {
+
+      // Preserve exact duration & time-modification of root
+      if (rootDurText) {
         const dEl = chordEl.getElementsByTagName('duration')[0];
-        if (dEl) dEl.textContent = targetDurText;
+        if (dEl) dEl.textContent = rootDurText;
       }
-      measureEl.insertBefore(chordEl, target.nextSibling);
+      const rootTm = rootEl.getElementsByTagName('time-modification')[0];
+      if (rootTm) {
+        const curTm = chordEl.getElementsByTagName('time-modification')[0];
+        if (curTm) chordEl.removeChild(curTm);
+        const anchor =
+          chordEl.getElementsByTagName('accidental')[0] ||
+          chordEl.getElementsByTagName('staff')[0] ||
+          null;
+        chordEl.insertBefore(rootTm.cloneNode(true), anchor);
+      }
+
+      measureEl.insertBefore(chordEl, lastEl.nextSibling);
+      return serializeXmlDoc(doc);
+    }
+  }
+
+  // 2) Single-note / rest insertion at an explicit slot index
+  if (typeof opts.atNoteIndex === 'number' && opts.atNoteIndex >= 0 && opts.atNoteIndex < directNotes.length) {
+    const target = directNotes[opts.atNoteIndex];
+    const targetStaff = getNoteStaff(target);
+    const voice = targetStaff === opts.staff ? getNoteVoice(target, opts.staff) : defaultVoice;
+
+    // If targeting a rest on the same staff (e.g. full-measure or remainder rest), replace/subdivide cleanly
+    if (targetStaff === opts.staff && isRestNoteEl(target)) {
+      const newEl = buildNoteElement(doc, divisions, {
+        staff: opts.staff,
+        voice,
+        step: opts.step.toUpperCase(),
+        octave: opts.octave,
+        alter: opts.alter,
+        durationType: opts.durationType,
+        dots,
+        isRest: opts.isRest,
+        isChord: false,
+        isTriplet: opts.isTriplet,
+      });
+      replaceOrConsumeRest(doc, measureEl, target, newEl, divisions, newTicks, voice, opts.staff);
       return serializeXmlDoc(doc);
     }
 
-    const newEl = buildNoteElement(doc, divisions, { ...opts, dots, voice, isChord: false });
-    if (isRestTarget) {
-      measureEl.insertBefore(newEl, target);
-      if (oldTicks > newTicks) {
-        const remTicks = oldTicks - newTicks;
-        const durEl = target.getElementsByTagName('duration')[0];
-        if (durEl) durEl.textContent = String(remTicks);
-        const typeEl = target.getElementsByTagName('type')[0];
-        if (typeEl) typeEl.textContent = durationNameForTicks(remTicks / divisions);
-        target.getElementsByTagName('rest')[0]?.removeAttribute('measure');
-      } else {
-        measureEl.removeChild(target);
-      }
-      return serializeXmlDoc(doc);
-    }
-
-    measureEl.insertBefore(newEl, target.nextSibling);
+    // Never split a chord group: snap insertion point to the root of the chord group
+    const group = getChordGroupElements(directNotes, opts.atNoteIndex);
+    const insertBeforeEl = group.elements[0] || target;
+    const newEl = buildNoteElement(doc, divisions, {
+      staff: opts.staff,
+      voice,
+      step: opts.step.toUpperCase(),
+      octave: opts.octave,
+      alter: opts.alter,
+      durationType: opts.durationType,
+      dots,
+      isRest: opts.isRest,
+      isChord: false,
+      isTriplet: opts.isTriplet,
+    });
+    measureEl.insertBefore(newEl, insertBeforeEl);
     return serializeXmlDoc(doc);
   }
 
-  const firstStaffRest = directNotes.find((n) => {
-    const st = parseInt(n.getElementsByTagName('staff')[0]?.textContent || '1', 10);
-    return st === opts.staff && n.getElementsByTagName('rest').length > 0;
-  });
-  if (firstStaffRest) {
-    const voice = firstStaffRest.getElementsByTagName('voice')[0]?.textContent || defaultVoice;
-    const newEl = buildNoteElement(doc, divisions, { ...opts, dots, voice, isChord: false });
-    measureEl.insertBefore(newEl, firstStaffRest);
-    const oldTicks = parseInt(
-      firstStaffRest.getElementsByTagName('duration')[0]?.textContent || '0',
-      10
-    );
-    if (oldTicks > newTicks) {
-      const rem = oldTicks - newTicks;
-      const dEl = firstStaffRest.getElementsByTagName('duration')[0];
-      if (dEl) dEl.textContent = String(rem);
-      const tEl = firstStaffRest.getElementsByTagName('type')[0];
-      if (tEl) tEl.textContent = durationNameForTicks(rem / divisions);
-      firstStaffRest.getElementsByTagName('rest')[0]?.removeAttribute('measure');
-    } else {
-      measureEl.removeChild(firstStaffRest);
-    }
+  // 3) Appending to the measure on opts.staff: check if a full-measure or trailing placeholder rest can be consumed
+  const staffNotes = directNotes.filter((n) => getNoteStaff(n) === opts.staff);
+  const fullMeasureRest = staffNotes.find(
+    (n) => isRestNoteEl(n) && n.getElementsByTagName('rest')[0]?.getAttribute('measure') === 'yes'
+  );
+  const trailingRest =
+    staffNotes.length > 0 && isRestNoteEl(staffNotes[staffNotes.length - 1])
+      ? staffNotes[staffNotes.length - 1]
+      : null;
+  const replaceableRest = fullMeasureRest || trailingRest;
+
+  if (replaceableRest) {
+    const voice = getNoteVoice(replaceableRest, opts.staff);
+    const newEl = buildNoteElement(doc, divisions, {
+      staff: opts.staff,
+      voice,
+      step: opts.step.toUpperCase(),
+      octave: opts.octave,
+      alter: opts.alter,
+      durationType: opts.durationType,
+      dots,
+      isRest: opts.isRest,
+      isChord: false,
+      isTriplet: opts.isTriplet,
+    });
+    replaceOrConsumeRest(doc, measureEl, replaceableRest, newEl, divisions, newTicks, voice, opts.staff);
     return serializeXmlDoc(doc);
   }
 
+  // 4) Pure append at end of opts.staff (respecting <backup> and <barline>)
+  const existingVoice = staffNotes.length > 0 ? getNoteVoice(staffNotes[staffNotes.length - 1], opts.staff) : defaultVoice;
   const newEl = buildNoteElement(doc, divisions, {
-    ...opts,
+    staff: opts.staff,
+    voice: existingVoice,
+    step: opts.step.toUpperCase(),
+    octave: opts.octave,
+    alter: opts.alter,
+    durationType: opts.durationType,
     dots,
-    voice: defaultVoice,
+    isRest: opts.isRest,
     isChord: false,
+    isTriplet: opts.isTriplet,
   });
-  const barline = Array.from(measureEl.children).find((c) => c.tagName === 'barline');
-  if (barline) measureEl.insertBefore(newEl, barline);
+  const anchor = findStaffAppendAnchor(measureEl, opts.staff);
+  if (anchor) measureEl.insertBefore(newEl, anchor);
   else measureEl.appendChild(newEl);
   return serializeXmlDoc(doc);
+}
+
+export function insertNoteInMeasure(
+  xml: string,
+  measureNumber: number,
+  opts: EditorInsertOptions
+): string {
+  if (opts.isChord && typeof opts.atNoteIndex === 'number' && !opts.isRest) {
+    return insertNoteSmart(xml, measureNumber, {
+      staff: opts.staff,
+      step: opts.step,
+      octave: opts.octave,
+      alter: opts.alter,
+      durationType: opts.durationType,
+      dotted: opts.dotted,
+      dots: opts.dots,
+      isRest: false,
+      isTriplet: opts.isTriplet,
+      chordTargetNoteIndex: opts.atNoteIndex,
+      placementKind: 'chord',
+    });
+  }
+
+  // Preserve legacy semantics where non-chord `atNoteIndex` on a pitched note inserted after it
+  if (typeof opts.atNoteIndex === 'number') {
+    const doc = parseXmlDoc(xml);
+    if (!doc) return xml;
+    const measureEl = findMeasureEl(doc, measureNumber);
+    if (!measureEl) return xml;
+    const directNotes = Array.from(measureEl.children).filter((c) => c.tagName === 'note');
+    const target = directNotes[opts.atNoteIndex];
+    if (target && !isRestNoteEl(target)) {
+      const group = getChordGroupElements(directNotes, opts.atNoteIndex);
+      const afterIdx = group.lastIndex + 1;
+      return insertNoteSmart(xml, measureNumber, {
+        staff: opts.staff,
+        step: opts.step,
+        octave: opts.octave,
+        alter: opts.alter,
+        durationType: opts.durationType,
+        dotted: opts.dotted,
+        dots: opts.dots,
+        isRest: opts.isRest,
+        isTriplet: opts.isTriplet,
+        atNoteIndex: afterIdx < directNotes.length ? afterIdx : undefined,
+        placementKind: 'single',
+      });
+    }
+  }
+
+  return insertNoteSmart(xml, measureNumber, {
+    staff: opts.staff,
+    step: opts.step,
+    octave: opts.octave,
+    alter: opts.alter,
+    durationType: opts.durationType,
+    dotted: opts.dotted,
+    dots: opts.dots,
+    isRest: opts.isRest,
+    isTriplet: opts.isTriplet,
+    atNoteIndex: opts.atNoteIndex,
+    placementKind: 'single',
+  });
 }
 
 export function modifyNoteInMeasure(
@@ -426,83 +850,7 @@ export function modifyNoteInMeasure(
   noteIndex: number,
   patch: EditorModifyPatch
 ): string {
-  const doc = parseXmlDoc(xml);
-  if (!doc) return xml;
-  const measureEl = findMeasureEl(doc, measureNumber);
-  if (!measureEl) return xml;
-
-  const directNotes = Array.from(measureEl.children).filter((c) => c.tagName === 'note');
-  const note = directNotes[noteIndex];
-  if (!note) return xml;
-
-  const divisions = getDivisionsForMeasure(doc, measureNumber);
-  const pitchEl = note.getElementsByTagName('pitch')[0];
-
-  if (pitchEl && (patch.stepDelta || patch.step || patch.octave || patch.alter !== undefined)) {
-    const stepEl = pitchEl.getElementsByTagName('step')[0];
-    const octEl = pitchEl.getElementsByTagName('octave')[0];
-    let step = patch.step || stepEl?.textContent || 'C';
-    let octave = patch.octave ?? parseInt(octEl?.textContent || '4', 10);
-    if (patch.stepDelta) {
-      const next = stepDiatonicPitch(step, octave, patch.stepDelta);
-      step = next.step;
-      octave = next.octave;
-    }
-    if (stepEl) stepEl.textContent = step;
-    if (octEl) octEl.textContent = String(octave);
-
-    if (patch.alter !== undefined) {
-      const existingAlter = pitchEl.getElementsByTagName('alter')[0];
-      if (patch.alter === null || patch.alter === 0) {
-        if (existingAlter) pitchEl.removeChild(existingAlter);
-      } else if (existingAlter) {
-        existingAlter.textContent = String(patch.alter);
-      } else {
-        pitchEl.insertBefore(createTextEl(doc, 'alter', String(patch.alter)), octEl || null);
-      }
-      const existingAcc = note.getElementsByTagName('accidental')[0];
-      const accTag = alterToAccidentalTag(patch.alter);
-      if (accTag) {
-        if (existingAcc) existingAcc.textContent = accTag;
-        else note.insertBefore(createTextEl(doc, 'accidental', accTag), note.getElementsByTagName('staff')[0] || null);
-      } else if (existingAcc) {
-        note.removeChild(existingAcc);
-      }
-    }
-  }
-
-  if (patch.durationType !== undefined || patch.dotted !== undefined || patch.dots !== undefined) {
-    const curType =
-      patch.durationType ||
-      ((note.getElementsByTagName('type')[0]?.textContent || 'quarter') as EditorDuration);
-    const curDots = Math.min(2, note.getElementsByTagName('dot').length) as EditorDots;
-    const nextDots: EditorDots =
-      patch.dots !== undefined
-        ? patch.dots
-        : patch.dotted !== undefined
-          ? patch.dotted
-            ? 1
-            : 0
-          : curDots;
-    const hasTuplet = note.getElementsByTagName('time-modification').length > 0;
-    const newTicks = computeTicks(divisions, curType, nextDots, hasTuplet);
-
-    const durEl = note.getElementsByTagName('duration')[0];
-    if (durEl) durEl.textContent = String(newTicks);
-    const typeEl = note.getElementsByTagName('type')[0];
-    if (typeEl) typeEl.textContent = curType;
-    else note.insertBefore(createTextEl(doc, 'type', curType), note.getElementsByTagName('staff')[0] || null);
-
-    for (const d of Array.from(note.getElementsByTagName('dot'))) {
-      note.removeChild(d);
-    }
-    const dotAnchor = note.getElementsByTagName('type')[0]?.nextSibling || note.getElementsByTagName('staff')[0] || null;
-    for (let i = 0; i < nextDots; i++) {
-      note.insertBefore(doc.createElement('dot'), dotAnchor);
-    }
-  }
-
-  return serializeXmlDoc(doc);
+  return batchModifyNotes(xml, [{ measureNumber, noteIndex }], patch);
 }
 
 /** Toggles a tie (`Haltebogen`) between the selected note and the next note in the same staff/voice. */
@@ -903,27 +1251,452 @@ export function deleteNoteFromMeasure(
   measureNumber: number,
   noteIndex: number
 ): string {
+  return batchDeleteNotes(xml, [{ measureNumber, noteIndex }]);
+}
+
+function applyModifyPatchToNoteEl(
+  doc: Document,
+  note: Element,
+  divisions: number,
+  patch: EditorModifyPatch,
+  applyPitch: boolean,
+  applyDuration: boolean
+): void {
+  const pitchEl = note.getElementsByTagName('pitch')[0];
+
+  if (applyPitch && pitchEl && (patch.stepDelta || patch.step || patch.octave || patch.alter !== undefined)) {
+    const stepEl = pitchEl.getElementsByTagName('step')[0];
+    const octEl = pitchEl.getElementsByTagName('octave')[0];
+    let step = patch.step || stepEl?.textContent || 'C';
+    let octave = patch.octave ?? parseInt(octEl?.textContent || '4', 10);
+    if (patch.stepDelta) {
+      const next = stepDiatonicPitch(step, octave, patch.stepDelta);
+      step = next.step;
+      octave = next.octave;
+    }
+    if (stepEl) stepEl.textContent = step.toUpperCase();
+    if (octEl) octEl.textContent = String(octave);
+
+    if (patch.alter !== undefined) {
+      const existingAlter = pitchEl.getElementsByTagName('alter')[0];
+      if (patch.alter === null || patch.alter === 0) {
+        if (existingAlter) pitchEl.removeChild(existingAlter);
+      } else if (existingAlter) {
+        existingAlter.textContent = String(patch.alter);
+      } else {
+        pitchEl.insertBefore(createTextEl(doc, 'alter', String(patch.alter)), octEl || null);
+      }
+      const existingAcc = note.getElementsByTagName('accidental')[0];
+      const accTag = alterToAccidentalTag(patch.alter);
+      if (accTag) {
+        if (existingAcc) existingAcc.textContent = accTag;
+        else {
+          note.insertBefore(
+            createTextEl(doc, 'accidental', accTag),
+            note.getElementsByTagName('staff')[0] || null
+          );
+        }
+      } else if (existingAcc) {
+        note.removeChild(existingAcc);
+      }
+    }
+  }
+
+  if (
+    applyDuration &&
+    (patch.durationType !== undefined || patch.dotted !== undefined || patch.dots !== undefined)
+  ) {
+    const curType =
+      patch.durationType ||
+      ((note.getElementsByTagName('type')[0]?.textContent || 'quarter') as EditorDuration);
+    const curDots = Math.min(2, note.getElementsByTagName('dot').length) as EditorDots;
+    const nextDots: EditorDots =
+      patch.dots !== undefined
+        ? patch.dots
+        : patch.dotted !== undefined
+          ? patch.dotted
+            ? 1
+            : 0
+          : curDots;
+    const hasTuplet = note.getElementsByTagName('time-modification').length > 0;
+    const newTicks = computeTicks(divisions, curType, nextDots, hasTuplet);
+
+    const durEl = note.getElementsByTagName('duration')[0];
+    if (durEl) durEl.textContent = String(newTicks);
+    const typeEl = note.getElementsByTagName('type')[0];
+    if (typeEl) typeEl.textContent = curType;
+    else {
+      note.insertBefore(
+        createTextEl(doc, 'type', curType),
+        note.getElementsByTagName('staff')[0] || null
+      );
+    }
+
+    for (const d of Array.from(note.getElementsByTagName('dot'))) {
+      note.removeChild(d);
+    }
+    const dotAnchor =
+      note.getElementsByTagName('type')[0]?.nextSibling ||
+      note.getElementsByTagName('staff')[0] ||
+      null;
+    for (let i = 0; i < nextDots; i++) {
+      note.insertBefore(doc.createElement('dot'), dotAnchor);
+    }
+  }
+}
+
+/**
+ * Modifies multiple notes (pitch shift, accidental, duration/dots) across any measures in one
+ * atomic undoable step. When changing duration on any member of a chord, updates all notes in
+ * that chord group consistently so the MusicXML stays valid.
+ */
+export function batchModifyNotes(
+  xml: string,
+  targets: NoteTarget[],
+  patch: EditorModifyPatch
+): string {
+  if (!targets.length) return xml;
   const doc = parseXmlDoc(xml);
   if (!doc) return xml;
-  const measureEl = findMeasureEl(doc, measureNumber);
-  if (!measureEl) return xml;
 
-  const directNotes = Array.from(measureEl.children).filter((c) => c.tagName === 'note');
-  const note = directNotes[noteIndex];
-  if (!note) return xml;
-
-  const isRest = note.getElementsByTagName('rest').length > 0;
-  const isChord = note.getElementsByTagName('chord').length > 0;
-
-  if (isRest || isChord) {
-    measureEl.removeChild(note);
-  } else {
-    const pitchEl = note.getElementsByTagName('pitch')[0];
-    if (pitchEl) note.removeChild(pitchEl);
-    const accEl = note.getElementsByTagName('accidental')[0];
-    if (accEl) note.removeChild(accEl);
-    note.insertBefore(doc.createElement('rest'), note.firstChild);
+  const byMeasure = new Map<number, Set<number>>();
+  for (const tgt of targets) {
+    let set = byMeasure.get(tgt.measureNumber);
+    if (!set) {
+      set = new Set<number>();
+      byMeasure.set(tgt.measureNumber, set);
+    }
+    set.add(tgt.noteIndex);
   }
+
+  const wantsDuration =
+    patch.durationType !== undefined || patch.dotted !== undefined || patch.dots !== undefined;
+
+  for (const [measureNumber, indexSet] of byMeasure.entries()) {
+    const measureEl = findMeasureEl(doc, measureNumber);
+    if (!measureEl) continue;
+    const divisions = getDivisionsForMeasure(doc, measureNumber);
+    const directNotes = Array.from(measureEl.children).filter((c) => c.tagName === 'note');
+
+    const durationSyncedElements = new Set<Element>();
+    for (const idx of indexSet) {
+      const note = directNotes[idx];
+      if (!note) continue;
+      applyModifyPatchToNoteEl(doc, note, divisions, patch, true, false);
+      if (wantsDuration) {
+        const group = getChordGroupElements(directNotes, idx);
+        for (const member of group.elements) {
+          durationSyncedElements.add(member);
+        }
+      }
+    }
+    if (wantsDuration) {
+      for (const el of durationSyncedElements) {
+        applyModifyPatchToNoteEl(doc, el, divisions, patch, false, true);
+      }
+    }
+  }
+
+  return serializeXmlDoc(doc);
+}
+
+/**
+ * Deletes multiple notes cleanly in one atomic step.
+ * Critical chord safety: if the root (first) note of a chord is deleted while other `<chord/>`
+ * notes in that chord survive, the first surviving `<chord/>` note is promoted to become the new
+ * chord root by removing its `<chord/>` child element.
+ */
+export function batchDeleteNotes(xml: string, targets: NoteTarget[]): string {
+  if (!targets.length) return xml;
+  const doc = parseXmlDoc(xml);
+  if (!doc) return xml;
+
+  const byMeasure = new Map<number, Set<number>>();
+  for (const tgt of targets) {
+    let set = byMeasure.get(tgt.measureNumber);
+    if (!set) {
+      set = new Set<number>();
+      byMeasure.set(tgt.measureNumber, set);
+    }
+    set.add(tgt.noteIndex);
+  }
+
+  for (const [measureNumber, indexSet] of byMeasure.entries()) {
+    const measureEl = findMeasureEl(doc, measureNumber);
+    if (!measureEl) continue;
+    const directNotes = Array.from(measureEl.children).filter((c) => c.tagName === 'note');
+    const deleteEls = new Set<Element>();
+    for (const idx of indexSet) {
+      if (directNotes[idx]) deleteEls.add(directNotes[idx]);
+    }
+    if (deleteEls.size === 0) continue;
+
+    // Walk measure notes grouped by chord groups
+    let i = 0;
+    while (i < directNotes.length) {
+      const group = getChordGroupElements(directNotes, i);
+      const elems = group.elements;
+      i = Math.max(i + 1, group.lastIndex + 1);
+      if (elems.length === 0) continue;
+
+      const anyTargeted = elems.some((el) => deleteEls.has(el));
+      if (!anyTargeted) continue;
+
+      const rootEl = elems[0];
+      const surviving = elems.filter((el) => !deleteEls.has(el));
+
+      if (isRestNoteEl(rootEl)) {
+        // Deleting a rest: remove it (unless it's the sole note remaining on that staff)
+        const staff = getNoteStaff(rootEl);
+        const remainingOnStaff = Array.from(measureEl.children).filter(
+          (c) => c.tagName === 'note' && getNoteStaff(c) === staff && c !== rootEl
+        );
+        if (remainingOnStaff.length > 0) {
+          measureEl.removeChild(rootEl);
+        }
+        continue;
+      }
+
+      if (surviving.length > 0) {
+        // At least one chord tone survives!
+        // If the chord root is being deleted, promote the first surviving note by removing <chord/>
+        if (deleteEls.has(rootEl)) {
+          const promoted = surviving[0];
+          const chordChild = Array.from(promoted.children).find((c) => c.tagName === 'chord');
+          if (chordChild) promoted.removeChild(chordChild);
+        }
+        for (const el of elems) {
+          if (deleteEls.has(el) && el.parentNode === measureEl) {
+            measureEl.removeChild(el);
+          }
+        }
+      } else {
+        // All tones of this beat (standalone note or entire chord) are deleted:
+        // Remove any <chord/> notes and convert the root into a matching <rest/> to preserve beat grid
+        for (let k = 1; k < elems.length; k++) {
+          if (elems[k].parentNode === measureEl) {
+            measureEl.removeChild(elems[k]);
+          }
+        }
+        for (const tag of ['pitch', 'accidental', 'stem', 'beam', 'tie', 'chord']) {
+          for (const ch of Array.from(rootEl.children).filter((c) => c.tagName === tag)) {
+            rootEl.removeChild(ch);
+          }
+        }
+        const notEl = Array.from(rootEl.children).find((c) => c.tagName === 'notations');
+        if (notEl) {
+          while (notEl.firstChild) notEl.removeChild(notEl.firstChild);
+        }
+        rootEl.insertBefore(doc.createElement('rest'), rootEl.firstChild);
+      }
+    }
+  }
+
+  return serializeXmlDoc(doc);
+}
+
+/**
+ * Applies/toggles an articulation (`staccato` | `accent` | `tenuto` | `fermata`) across multiple
+ * notes in one undoable step. If every targeted pitched note already has the articulation, removes
+ * it from all; otherwise adds it to all targeted pitched notes missing it.
+ */
+export function batchApplyArticulation(
+  xml: string,
+  targets: NoteTarget[],
+  art: EditorArticulation
+): string {
+  if (!targets.length) return xml;
+  const doc = parseXmlDoc(xml);
+  if (!doc) return xml;
+
+  const targetEls: Element[] = [];
+  const seen = new Set<string>();
+  for (const tgt of targets) {
+    const key = `${tgt.measureNumber}:${tgt.noteIndex}`;
+    if (seen.has(key)) continue;
+    seen.add(key);
+    const measureEl = findMeasureEl(doc, tgt.measureNumber);
+    if (!measureEl) continue;
+    const directNotes = Array.from(measureEl.children).filter((c) => c.tagName === 'note');
+    const note = directNotes[tgt.noteIndex];
+    if (note && !isRestNoteEl(note)) targetEls.push(note);
+  }
+  if (!targetEls.length) return xml;
+
+  const hasArt = (note: Element): boolean => {
+    const notEl = Array.from(note.children).find((c) => c.tagName === 'notations');
+    if (!notEl) return false;
+    if (art === 'fermata') {
+      return Array.from(notEl.children).some((c) => c.tagName === 'fermata');
+    }
+    const artGroup = Array.from(notEl.children).find((c) => c.tagName === 'articulations');
+    if (!artGroup) return false;
+    return Array.from(artGroup.children).some((c) => c.tagName === art);
+  };
+
+  const shouldRemove = targetEls.every(hasArt);
+
+  for (const note of targetEls) {
+    let notEl = Array.from(note.children).find((c) => c.tagName === 'notations');
+    if (!notEl) {
+      if (shouldRemove) continue;
+      notEl = doc.createElement('notations');
+      note.appendChild(notEl);
+    }
+    if (art === 'fermata') {
+      const existing = Array.from(notEl.children).find((c) => c.tagName === 'fermata');
+      if (shouldRemove) {
+        if (existing) notEl.removeChild(existing);
+      } else if (!existing) {
+        notEl.appendChild(doc.createElement('fermata'));
+      }
+      continue;
+    }
+
+    let artGroup = Array.from(notEl.children).find((c) => c.tagName === 'articulations');
+    if (!artGroup) {
+      if (shouldRemove) continue;
+      artGroup = doc.createElement('articulations');
+      notEl.appendChild(artGroup);
+    }
+    const existing = Array.from(artGroup.children).find((c) => c.tagName === art);
+    if (shouldRemove) {
+      if (existing) artGroup.removeChild(existing);
+    } else if (!existing) {
+      artGroup.appendChild(doc.createElement(art));
+    }
+  }
+
+  return serializeXmlDoc(doc);
+}
+
+/**
+ * Duplicates selected notes (preserving chord grouping within the selection) right after the last
+ * targeted note in each measure, consuming trailing placeholder rests when available.
+ */
+export function duplicateNotes(xml: string, targets: NoteTarget[]): string {
+  if (!targets.length) return xml;
+  const doc = parseXmlDoc(xml);
+  if (!doc) return xml;
+
+  const byMeasure = new Map<number, number[]>();
+  for (const tgt of targets) {
+    const arr = byMeasure.get(tgt.measureNumber) ?? [];
+    if (!arr.includes(tgt.noteIndex)) arr.push(tgt.noteIndex);
+    byMeasure.set(tgt.measureNumber, arr);
+  }
+
+  for (const [measureNumber, rawIndices] of byMeasure.entries()) {
+    const measureEl = findMeasureEl(doc, measureNumber);
+    if (!measureEl) continue;
+    const directNotes = Array.from(measureEl.children).filter((c) => c.tagName === 'note');
+    const indices = rawIndices
+      .filter((i) => i >= 0 && i < directNotes.length)
+      .sort((a, b) => a - b);
+    if (!indices.length) continue;
+
+    // Collect clones in chronological order; promote orphaned <chord/> if its root wasn't selected
+    const selectedSet = new Set(indices);
+    const clones: Element[] = [];
+    for (const idx of indices) {
+      const orig = directNotes[idx];
+      const clone = orig.cloneNode(true) as Element;
+      // Strip ties/slurs from clones to keep XML consistent
+      for (const tie of Array.from(clone.getElementsByTagName('tie'))) {
+        tie.parentNode?.removeChild(tie);
+      }
+      for (const tied of Array.from(clone.getElementsByTagName('tied'))) {
+        tied.parentNode?.removeChild(tied);
+      }
+      for (const slur of Array.from(clone.getElementsByTagName('slur'))) {
+        slur.parentNode?.removeChild(slur);
+      }
+      // If this was a chord member whose root was NOT also selected, promote clone to standalone
+      if (isChordNoteEl(clone)) {
+        const group = getChordGroupElements(directNotes, idx);
+        const anyEarlierSelected = indices.some(
+          (other) => other >= group.rootIndex && other < idx && selectedSet.has(other)
+        );
+        if (!anyEarlierSelected) {
+          const chordTag = Array.from(clone.children).find((c) => c.tagName === 'chord');
+          if (chordTag) clone.removeChild(chordTag);
+        }
+      }
+      clones.push(clone);
+    }
+
+    // Insert clones right after the chord group of the last selected note
+    const lastIdx = indices[indices.length - 1];
+    const lastGroup = getChordGroupElements(directNotes, lastIdx);
+    const anchorNote = lastGroup.elements[lastGroup.elements.length - 1] || directNotes[lastIdx];
+    const insertPoint = anchorNote.nextSibling;
+    for (const clone of clones) {
+      measureEl.insertBefore(clone, insertPoint);
+    }
+  }
+
+  return serializeXmlDoc(doc);
+}
+
+/**
+ * Adds a slur (`<slur type="start"/>` ... `<slur type="stop"/>`) between any two notes
+ * (in the same measure or across measures).
+ */
+export function addSlurBetweenNotes(
+  xml: string,
+  from: NoteTarget,
+  to: NoteTarget
+): string {
+  const doc = parseXmlDoc(xml);
+  if (!doc) return xml;
+
+  // Normalize chronological order
+  const ordered =
+    from.measureNumber < to.measureNumber ||
+    (from.measureNumber === to.measureNumber && from.noteIndex <= to.noteIndex)
+      ? [from, to]
+      : [to, from];
+  const [startTgt, endTgt] = ordered;
+  if (
+    startTgt.measureNumber === endTgt.measureNumber &&
+    startTgt.noteIndex === endTgt.noteIndex
+  ) {
+    return xml;
+  }
+
+  const startMeasure = findMeasureEl(doc, startTgt.measureNumber);
+  const endMeasure = findMeasureEl(doc, endTgt.measureNumber);
+  if (!startMeasure || !endMeasure) return xml;
+
+  const startNotes = Array.from(startMeasure.children).filter((c) => c.tagName === 'note');
+  const endNotes = Array.from(endMeasure.children).filter((c) => c.tagName === 'note');
+  const startNote = startNotes[startTgt.noteIndex];
+  const endNote = endNotes[endTgt.noteIndex];
+  if (!startNote || !endNote) return xml;
+
+  const ensureNotations = (el: Element): Element => {
+    let n = Array.from(el.children).find((c) => c.tagName === 'notations');
+    if (!n) {
+      n = doc.createElement('notations');
+      el.appendChild(n);
+    }
+    return n;
+  };
+
+  const staffStr = String(getNoteStaff(startNote));
+  const startNot = ensureNotations(startNote);
+  const endNot = ensureNotations(endNote);
+
+  const startSlur = doc.createElement('slur');
+  startSlur.setAttribute('type', 'start');
+  startSlur.setAttribute('number', staffStr);
+  startNot.appendChild(startSlur);
+
+  const stopSlur = doc.createElement('slur');
+  stopSlur.setAttribute('type', 'stop');
+  stopSlur.setAttribute('number', staffStr);
+  endNot.appendChild(stopSlur);
+
   return serializeXmlDoc(doc);
 }
 
