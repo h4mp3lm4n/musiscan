@@ -1,6 +1,6 @@
 import { warpPerspectiveBlob, type Point2D } from './perspectiveWarp';
 import { dewarpStaffLinesInPlace } from './dewarp';
-import { detectLiveSheetRect, detectSheetQuad } from './sheetDetect';
+import { detectLiveSheetRect, detectSheetQuad, detectSheetQuadFromBitmap } from './sheetDetect';
 
 export type CropMode = 'none' | 'rect' | 'quad';
 
@@ -134,7 +134,7 @@ export function drawRotatedBitmap(
   ctx.restore();
 }
 
-export { dewarpStaffLinesInPlace, detectSheetQuad, detectLiveSheetRect };
+export { dewarpStaffLinesInPlace, detectSheetQuad, detectSheetQuadFromBitmap, detectLiveSheetRect };
 
 /**
  * Applies optional staff-line dewarping, per-channel RGB illumination flattening

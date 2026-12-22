@@ -1,7 +1,7 @@
 {
   "name": "musiscan-pwa",
   "private": true,
-  "version": "0.9.13",
+  "version": "0.9.14",
   "type": "module",
   "scripts": {
     "dev": "vite --host",
@@ -20,8 +20,7 @@
     "react": "^18.3.1",
     "react-dom": "^18.3.1",
     "smplr": "^1.3.0",
-    "tone": "^15.0.4",
-    "verovio": "^6.4.1"
+    "tone": "^15.0.4"
   },
   "devDependencies": {
     "@tauri-apps/cli": "^2.13.0",

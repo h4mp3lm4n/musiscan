@@ -3,8 +3,10 @@ import {
   Camera,
   Cpu,
   FileAudio,
+  FileDown,
   FileMusic,
   Folder,
+  FolderInput,
   FolderPlus,
   ImagePlus,
   Loader2,
@@ -53,6 +55,7 @@ import {
   Cable,
   Copy,
   Share2,
+  Info,
 } from 'lucide-react';
 import { api, getBackendOrigin, setBackendOrigin } from './api';
 import { localStore } from './browser/localStore';
@@ -88,8 +91,11 @@ import {
   DEFAULT_QUAD_CORNERS,
   DEFAULT_RECT_CROP,
   detectSheetBoundsRect,
+  detectSheetQuadFromBitmap,
   processPageImageBlob,
 } from './utils/imageEnhance';
+import { warpPerspectiveBlob } from './utils/perspectiveWarp';
+import { downloadOrSharePdfBlob, exportScoreToPdfBlob } from './utils/scorePdfExport';
 import { t } from './utils/i18n';
 import {
   formatMidiBinding,
@@ -256,7 +262,7 @@ export const App: React.FC = () => {
   const [deleteConfirmProject, setDeleteConfirmProject] = useState<ProjectInfo | null>(null);
   const [isDeletingProject, setIsDeletingProject] = useState(false);
   const [shareModalProject, setShareModalProject] = useState<ProjectInfo | null>(null);
-  const [shareFormat, setShareFormat] = useState<'musiscan' | 'musicxml' | 'midi' | 'print'>('musiscan');
+  const [shareFormat, setShareFormat] = useState<'musiscan' | 'musicxml' | 'midi' | 'scorePdf' | 'print'>('musiscan');
   const [shareOpts, setShareOpts] = useState({
     includePages: true,
     includeXml: true,
@@ -323,6 +329,30 @@ export const App: React.FC = () => {
   const [midiBindings, setMidiBindings] = useState<MidiBindingsMap>(() => loadMidiBindings());
   const [learningMidiAction, setLearningMidiAction] = useState<MidiAction | null>(null);
   const [exportingWav, setExportingWav] = useState(false);
+  const [exportingPdf, setExportingPdf] = useState(false);
+
+  // Library folder batch import & convert queue
+  type BatchQueueItem = {
+    id: string;
+    folder: string;
+    projectName: string;
+    files: File[];
+    selected: boolean;
+    status: 'pending' | 'running' | 'done' | 'error';
+    note?: string;
+  };
+  const [batchImportQueue, setBatchImportQueue] = useState<BatchQueueItem[] | null>(null);
+  const [batchImportEngine, setBatchImportEngine] = useState<'handwriting' | 'standard' | 'none'>('handwriting');
+  const [batchImportRunning, setBatchImportRunning] = useState(false);
+  const [batchImportProgress, setBatchImportProgress] = useState<{
+    projIdx: number;
+    projTotal: number;
+    label: string;
+    percent: number;
+  } | null>(null);
+  const [batchImportSummary, setBatchImportSummary] = useState<string | null>(null);
+  const batchCancelRef = useRef(false);
+  const batchFolderInputRef = useRef<HTMLInputElement | null>(null);
   const [editingPage, setEditingPage] = useState<{
     projectId: string;
     page: PageInfo;
@@ -1018,6 +1048,248 @@ export const App: React.FC = () => {
     }
   };
 
+  const handleExportScorePdf = async (proj: ProjectInfo) => {
+    if (exportingPdf) return;
+    setExportingPdf(true);
+    setErrorBanner(null);
+    setBusyMessage('Partitur-PDF wird erzeugt…');
+    try {
+      const xmlText = backendConnected
+        ? proj.has_merged_musicxml
+          ? await api.fetchText(api.mergedMusicXmlUrl(proj.id))
+          : null
+        : await localStore.getMergedMusicXmlText(proj.id);
+      if (!xmlText) throw new Error('Dieses Projekt enthält noch keine MusicXML-Daten.');
+      const pdfBlob = await exportScoreToPdfBlob({
+        xmlText,
+        title: proj.name,
+        composer: proj.artist || undefined,
+      });
+      const safeName = proj.name.replace(/[^\w\däöüÄÖÜß-]+/g, '_');
+      await downloadOrSharePdfBlob(pdfBlob, `${safeName}_Partitur.pdf`, proj.name);
+    } catch (err) {
+      setErrorBanner(err instanceof Error ? err.message : 'PDF-Export fehlgeschlagen.');
+    } finally {
+      setExportingPdf(false);
+      setBusyMessage(null);
+    }
+  };
+
+  useEffect(() => {
+    const el = batchFolderInputRef.current;
+    if (el) {
+      el.setAttribute('webkitdirectory', '');
+      el.setAttribute('directory', '');
+    }
+  }, []);
+
+  const handleBatchFolderSelected = (e: React.ChangeEvent<HTMLInputElement>) => {
+    const rawFiles = Array.from(e.target.files ?? []);
+    e.target.value = '';
+    if (rawFiles.length === 0) return;
+
+    const validExt = /\.(png|jpe?g|webp|bmp|tiff?|pdf)$/i;
+    const supported = rawFiles.filter(
+      (f) => f.type.startsWith('image/') || f.type === 'application/pdf' || validExt.test(f.name)
+    );
+    if (supported.length === 0) {
+      setErrorBanner('Keine unterstützten Bild- oder PDF-Dateien im gewählten Ordner gefunden.');
+      return;
+    }
+
+    const groups = new Map<string, { folder: string; projectName: string; files: File[] }>();
+    for (const file of supported) {
+      const rel = (file as File & { webkitRelativePath?: string }).webkitRelativePath || '';
+      const parts = rel.split('/').filter(Boolean);
+      let folder = '';
+      let projectName = 'Batch-Import';
+      if (parts.length === 2) {
+        projectName = parts[0];
+      } else if (parts.length === 3) {
+        folder = parts[0];
+        projectName = parts[1];
+      } else if (parts.length >= 4) {
+        folder = parts[parts.length - 3];
+        projectName = parts[parts.length - 2];
+      }
+      const key = `${folder}::${projectName}`;
+      const existing = groups.get(key);
+      if (existing) {
+        existing.files.push(file);
+      } else {
+        groups.set(key, { folder, projectName, files: [file] });
+      }
+    }
+
+    const items: BatchQueueItem[] = Array.from(groups.values())
+      .map((g, idx) => ({
+        id: `batch-${Date.now()}-${idx}`,
+        folder: g.folder,
+        projectName: g.projectName,
+        files: g.files.sort((a, b) =>
+          a.name.localeCompare(b.name, undefined, { numeric: true, sensitivity: 'base' })
+        ),
+        selected: true,
+        status: 'pending' as const,
+      }))
+      .sort((a, b) =>
+        `${a.folder}/${a.projectName}`.localeCompare(`${b.folder}/${b.projectName}`, undefined, {
+          numeric: true,
+          sensitivity: 'base',
+        })
+      );
+
+    batchCancelRef.current = false;
+    setBatchImportSummary(null);
+    setBatchImportProgress(null);
+    setBatchImportQueue(items);
+  };
+
+  const handleRunBatchImport = async () => {
+    if (!batchImportQueue || batchImportRunning) return;
+    const targets = batchImportQueue.filter((it) => it.selected);
+    if (targets.length === 0) return;
+
+    batchCancelRef.current = false;
+    setBatchImportRunning(true);
+    setBatchImportSummary(null);
+    setErrorBanner(null);
+
+    let okCount = 0;
+    let errCount = 0;
+    let lastProject: ProjectInfo | null = null;
+    const updatedFolders = [...libraryFolders];
+    const nextProjectFolders = { ...projectFolders };
+
+    for (let i = 0; i < targets.length; i++) {
+      if (batchCancelRef.current) break;
+      const item = targets[i];
+      setBatchImportQueue((prev) =>
+        prev ? prev.map((q) => (q.id === item.id ? { ...q, status: 'running', note: 'Importiere…' } : q)) : prev
+      );
+      setBatchImportProgress({
+        projIdx: i + 1,
+        projTotal: targets.length,
+        label: `${item.projectName} · Lade ${item.files.length} Datei(en)…`,
+        percent: Math.round((i / targets.length) * 100),
+      });
+
+      try {
+        const created = backendConnected
+          ? await api.createProject(item.projectName, {
+              source_type: 'import',
+              genre: item.folder || '',
+            })
+          : await localStore.createProject(item.projectName, {
+              source_type: 'import',
+              genre: item.folder || '',
+            });
+
+        if (item.folder) {
+          if (!updatedFolders.includes(item.folder)) {
+            updatedFolders.push(item.folder);
+          }
+          nextProjectFolders[created.id] = item.folder;
+        }
+
+        const withPages = backendConnected
+          ? await api.uploadPages(created.id, item.files)
+          : await localStore.uploadPages(created.id, item.files);
+        lastProject = withPages;
+        syncProject(withPages);
+
+        if (batchCancelRef.current) {
+          setBatchImportQueue((prev) =>
+            prev ? prev.map((q) => (q.id === item.id ? { ...q, status: 'done', note: 'Importiert (abgebrochen)' } : q)) : prev
+          );
+          okCount++;
+          break;
+        }
+
+        if (batchImportEngine !== 'none' && withPages.pages.length > 0) {
+          setBatchImportQueue((prev) =>
+            prev ? prev.map((q) => (q.id === item.id ? { ...q, note: 'Erkennung läuft…' } : q)) : prev
+          );
+          const recognized = backendConnected
+            ? await api.recognizeProjectStream(withPages.id, batchImportEngine, false, (pct, step) => {
+                setBatchImportProgress({
+                  projIdx: i + 1,
+                  projTotal: targets.length,
+                  label: `${item.projectName} · ${step}`,
+                  percent: Math.round(((i + pct / 100) / targets.length) * 100),
+                });
+              })
+            : await localStore.recognizeProject(
+                withPages.id,
+                batchImportEngine,
+                false,
+                (msg) => {
+                  const m = msg.match(/(\d+)\s*%/);
+                  const pct = m ? parseInt(m[1], 10) : 50;
+                  setBatchImportProgress({
+                    projIdx: i + 1,
+                    projTotal: targets.length,
+                    label: `${item.projectName} · ${msg}`,
+                    percent: Math.round(((i + pct / 100) / targets.length) * 100),
+                  });
+                }
+              );
+          lastProject = recognized;
+          syncProject(recognized);
+        }
+
+        okCount++;
+        setBatchImportQueue((prev) =>
+          prev
+            ? prev.map((q) =>
+                q.id === item.id
+                  ? {
+                      ...q,
+                      status: 'done',
+                      note:
+                        batchImportEngine === 'none'
+                          ? `${withPages.pages.length} Seite(n) importiert`
+                          : 'Erkannt',
+                    }
+                  : q
+              )
+            : prev
+        );
+      } catch (err) {
+        errCount++;
+        const msg = err instanceof Error ? err.message : 'Fehler';
+        setBatchImportQueue((prev) =>
+          prev ? prev.map((q) => (q.id === item.id ? { ...q, status: 'error', note: msg } : q)) : prev
+        );
+      }
+    }
+
+    setLibraryFolders(updatedFolders);
+    setProjectFolders(nextProjectFolders);
+    try {
+      localStorage.setItem('musiscan_folders_v1', JSON.stringify(updatedFolders));
+      localStorage.setItem('musiscan_project_folders_v1', JSON.stringify(nextProjectFolders));
+    } catch {
+      // ignore
+    }
+    if (lastProject) {
+      setSelectedPageId(lastProject.pages[0]?.id ?? null);
+    }
+    void refreshTaxonomy(backendConnected);
+    setBatchImportRunning(false);
+    setBatchImportProgress({
+      projIdx: targets.length,
+      projTotal: targets.length,
+      label: batchCancelRef.current ? 'Abgebrochen' : 'Fertig',
+      percent: 100,
+    });
+    setBatchImportSummary(
+      batchCancelRef.current
+        ? `Abgebrochen · ${okCount} abgeschlossen, ${errCount} Fehler`
+        : `Fertig · ${okCount} erfolgreich${errCount > 0 ? `, ${errCount} mit Fehler` : ''}`
+    );
+  };
+
   const handleExportSetlistBundle = async (sl: SetlistInfo) => {
     const slProjs = sl.project_ids
       .map((id) => projects.find((p) => p.id === id))
@@ -1687,6 +1959,24 @@ export const App: React.FC = () => {
         return;
       }
 
+      if (shareFormat === 'scorePdf') {
+        const musicxml = backendConnected
+          ? proj.has_merged_musicxml
+            ? await api.fetchText(api.mergedMusicXmlUrl(proj.id))
+            : null
+          : await localStore.getMergedMusicXmlText(proj.id);
+        if (!musicxml) throw new Error('Dieses Projekt enthält keine MusicXML-Daten.');
+        const pdfBlob = await exportScoreToPdfBlob({
+          xmlText: musicxml,
+          title: proj.name,
+          composer: proj.artist || undefined,
+        });
+        const file = new File([pdfBlob], `${safeName}_Partitur.pdf`, { type: 'application/pdf' });
+        await deliverFileViaShareOrDownload(file, proj.name);
+        setShareModalProject(null);
+        return;
+      }
+
       if (shareFormat === 'musicxml') {
         const musicxml = backendConnected
           ? proj.has_merged_musicxml
@@ -1869,7 +2159,7 @@ export const App: React.FC = () => {
   const handleAutoCropAllPages = async () => {
     if (!activeProject || backendConnected || activeProject.pages.length === 0) return;
     setErrorBanner(null);
-    setBusyMessage('Blattränder werden non-destruktiv zugeschnitten…');
+    setBusyMessage('Blattecken erkennen & Perspektive ausgleichen…');
     try {
       let latest = activeProject;
       let changedCount = 0;
@@ -1878,6 +2168,36 @@ export const App: React.FC = () => {
         const blob = await localStore.getPageImageBlob(latest.id, p.id);
         if (!blob) continue;
         const bmp = await createImageBitmap(blob);
+        const quadRes = detectSheetQuadFromBitmap(bmp, 0);
+        const fullCorners = [
+          { x: 0, y: 0 },
+          { x: 1, y: 0 },
+          { x: 1, y: 1 },
+          { x: 0, y: 1 },
+        ];
+        const hasMeaningfulQuad =
+          quadRes.found &&
+          quadRes.quad.some(
+            (q, idx) =>
+              Math.abs(q.x - fullCorners[idx].x) > 0.012 ||
+              Math.abs(q.y - fullCorners[idx].y) > 0.012
+          );
+
+        if (hasMeaningfulQuad) {
+          bmp.close();
+          const warped = await warpPerspectiveBlob(blob, quadRes.quad);
+          latest = await localStore.replacePageImage(latest.id, p.id, warped);
+          scoreLibraryStore.savePageTransform(latest.id, p.id, {
+            cropMode: 'quad',
+            rect: quadRes.rect,
+            quad: quadRes.quad,
+            autoCropped: true,
+            updatedAt: new Date().toISOString(),
+          });
+          changedCount++;
+          continue;
+        }
+
         const rect = detectSheetBoundsRect(bmp, 0);
         bmp.close();
         if (rect.x <= 0.005 && rect.y <= 0.005 && rect.w >= 0.99 && rect.h >= 0.99) continue;
@@ -2394,6 +2714,14 @@ export const App: React.FC = () => {
         style={{ display: 'none' }}
         onChange={handleAppendFileChange}
       />
+      <input
+        ref={batchFolderInputRef}
+        type="file"
+        multiple
+        accept="image/*,application/pdf,.pdf"
+        style={{ display: 'none' }}
+        onChange={handleBatchFolderSelected}
+      />
 
       {/* ==================== PRIMARY SHEET-FIRST STAGE ==================== */}
       <main className="practice-shell">
@@ -2620,6 +2948,15 @@ export const App: React.FC = () => {
                   aria-label={t(uiPrefs.lang, 'lib.newFolder')}
                 >
                   <FolderPlus size={14} />
+                </button>
+                <button
+                  type="button"
+                  className="btn btn-secondary btn-xs"
+                  onClick={() => batchFolderInputRef.current?.click()}
+                  title={t(uiPrefs.lang, 'lib.batchImport')}
+                  aria-label={t(uiPrefs.lang, 'lib.batchImport')}
+                >
+                  <FolderInput size={14} />
                 </button>
                 {!backendConnected && (
                   <button
@@ -4172,6 +4509,15 @@ export const App: React.FC = () => {
                         <button
                           type="button"
                           className="btn btn-secondary btn-sm"
+                          onClick={() => void handleExportScorePdf(activeProject)}
+                          disabled={!!busyMessage || exportingPdf}
+                        >
+                          <FileDown size={14} />{' '}
+                          {exportingPdf ? 'Erstelle PDF…' : t(uiPrefs.lang, 'det.exportScorePdf')}
+                        </button>
+                        <button
+                          type="button"
+                          className="btn btn-secondary btn-sm"
                           onClick={() => void handleExportProjectWav(activeProject)}
                           disabled={!!busyMessage || exportingWav}
                         >
@@ -4469,6 +4815,49 @@ export const App: React.FC = () => {
                     </button>
                   </form>
                 </div>
+
+                {/* Über MusiScan & Open-Source Lizenzen */}
+                <details className="card licenses-card">
+                  <summary className="licenses-summary">
+                    <span className="row gap-2 small">
+                      <Info size={15} className="text-sky" />
+                      <strong>{t(uiPrefs.lang, 'sys.aboutLicenses')}</strong>
+                    </span>
+                    <span className="badge">v0.9.14</span>
+                  </summary>
+                  <div className="licenses-body">
+                    <p className="tiny muted">
+                      MusiScan – Lokales Noten-OCR-, Editions- und Übe-Studio (Offline-First).
+                    </p>
+                    <div className="licenses-block">
+                      <div className="tiny">
+                        <strong>OMR-Erkennung &amp; Modelle</strong>
+                      </div>
+                      <p className="tiny muted">
+                        Uses homr (https://github.com/liebharc/homr), licensed under AGPL-3.0 (with
+                        homr app permission).
+                      </p>
+                      <p className="tiny muted">
+                        homr model weights by the homr contributors,
+                        https://github.com/liebharc/homr, licensed under CC BY-SA 4.0.
+                      </p>
+                    </div>
+                    <div className="licenses-block">
+                      <div className="tiny">
+                        <strong>Kernbibliotheken (MIT / BSD / Apache-2.0 / ISC)</strong>
+                      </div>
+                      <ul className="licenses-list tiny muted">
+                        <li>Tauri (MIT / Apache-2.0)</li>
+                        <li>React &amp; Vite (MIT)</li>
+                        <li>OpenSheetMusicDisplay (BSD-3-Clause)</li>
+                        <li>@tonejs/midi &amp; Tone.js (MIT)</li>
+                        <li>ONNX Runtime / onnxruntime-web (MIT)</li>
+                        <li>pdfjs-dist (Apache-2.0)</li>
+                        <li>smplr &amp; lucide-react (MIT / ISC)</li>
+                      </ul>
+                    </div>
+                  </div>
+                </details>
 
                 {installPrompt && (
                   <button
@@ -4781,11 +5170,19 @@ export const App: React.FC = () => {
                   </button>
                   <button
                     type="button"
+                    className={shareFormat === 'scorePdf' ? 'active' : ''}
+                    onClick={() => setShareFormat('scorePdf')}
+                    disabled={!shareModalProject.has_merged_musicxml}
+                  >
+                    Partitur-PDF
+                  </button>
+                  <button
+                    type="button"
                     className={shareFormat === 'print' ? 'active' : ''}
                     onClick={() => setShareFormat('print')}
                     disabled={shareModalProject.pages.length === 0}
                   >
-                    PDF / Druck
+                    Druck
                   </button>
                 </div>
               </div>
@@ -4849,6 +5246,157 @@ export const App: React.FC = () => {
                 >
                   <Share2 size={14} /> {isSharingProject ? 'Teile…' : 'Jetzt teilen'}
                 </button>
+              </div>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* Folder Batch Import & Convert Queue Modal */}
+      {batchImportQueue && (
+        <div
+          className="modal-backdrop"
+          onClick={() => !batchImportRunning && setBatchImportQueue(null)}
+        >
+          <div className="modal-card batch-import-modal" onClick={(e) => e.stopPropagation()}>
+            <div className="modal-header">
+              <div className="row gap-2">
+                <FolderInput size={18} className="text-sky" />
+                <strong>{t(uiPrefs.lang, 'lib.batchImport')}</strong>
+                <span className="badge">{batchImportQueue.length} Projekt(e)</span>
+              </div>
+              <button
+                type="button"
+                className="btn-icon"
+                onClick={() => !batchImportRunning && setBatchImportQueue(null)}
+                disabled={batchImportRunning}
+              >
+                <X size={18} />
+              </button>
+            </div>
+
+            <div className="batch-import-body">
+              <div className="studio-popup-section">
+                <span className="popup-section-label">Erkennungs-Modus</span>
+                <div className="segmented" style={{ width: '100%' }}>
+                  <button
+                    type="button"
+                    className={batchImportEngine === 'handwriting' ? 'active' : ''}
+                    onClick={() => setBatchImportEngine('handwriting')}
+                    disabled={batchImportRunning}
+                  >
+                    Handschrift (v6)
+                  </button>
+                  <button
+                    type="button"
+                    className={batchImportEngine === 'standard' ? 'active' : ''}
+                    onClick={() => setBatchImportEngine('standard')}
+                    disabled={batchImportRunning}
+                  >
+                    Drucknoten
+                  </button>
+                  <button
+                    type="button"
+                    className={batchImportEngine === 'none' ? 'active' : ''}
+                    onClick={() => setBatchImportEngine('none')}
+                    disabled={batchImportRunning}
+                  >
+                    Nur importieren
+                  </button>
+                </div>
+              </div>
+
+              <div className="batch-item-list">
+                {batchImportQueue.map((item) => (
+                  <label key={item.id} className={`batch-item-row is-${item.status}`}>
+                    <input
+                      type="checkbox"
+                      checked={item.selected}
+                      disabled={batchImportRunning}
+                      onChange={(e) =>
+                        setBatchImportQueue((prev) =>
+                          prev
+                            ? prev.map((q) =>
+                                q.id === item.id ? { ...q, selected: e.target.checked } : q
+                              )
+                            : prev
+                        )
+                      }
+                    />
+                    <div className="batch-item-info">
+                      <div className="row gap-1 wrap">
+                        <strong className="small">{item.projectName}</strong>
+                        {item.folder && (
+                          <span className="badge tiny">
+                            <Folder size={10} /> {item.folder}
+                          </span>
+                        )}
+                      </div>
+                      <span className="tiny muted">
+                        {item.files.length} Datei(en)
+                        {item.note ? ` · ${item.note}` : ''}
+                      </span>
+                    </div>
+                    {item.status === 'running' && <Loader2 size={15} className="spin text-sky" />}
+                    {item.status === 'done' && <CheckCircle2 size={15} className="text-green" />}
+                    {item.status === 'error' && <AlertCircle size={15} className="text-red" />}
+                  </label>
+                ))}
+              </div>
+
+              {batchImportProgress && (
+                <div className="batch-progress-wrap">
+                  <div className="row between tiny muted">
+                    <span>
+                      Projekt {batchImportProgress.projIdx} / {batchImportProgress.projTotal}
+                    </span>
+                    <span>{batchImportProgress.percent}%</span>
+                  </div>
+                  <div className="batch-progress-bar">
+                    <div
+                      className="batch-progress-fill"
+                      style={{ width: `${Math.max(2, Math.min(100, batchImportProgress.percent))}%` }}
+                    />
+                  </div>
+                  <div className="tiny muted truncate">{batchImportProgress.label}</div>
+                </div>
+              )}
+
+              {batchImportSummary && (
+                <div className="batch-summary tiny">{batchImportSummary}</div>
+              )}
+
+              <div className="row gap-2" style={{ justifyContent: 'flex-end' }}>
+                {batchImportRunning ? (
+                  <button
+                    type="button"
+                    className="btn btn-danger btn-sm"
+                    onClick={() => {
+                      batchCancelRef.current = true;
+                    }}
+                  >
+                    Abbrechen
+                  </button>
+                ) : (
+                  <>
+                    <button
+                      type="button"
+                      className="btn btn-secondary btn-sm"
+                      onClick={() => setBatchImportQueue(null)}
+                    >
+                      Schließen
+                    </button>
+                    <button
+                      type="button"
+                      className="btn btn-primary btn-sm"
+                      onClick={() => void handleRunBatchImport()}
+                      disabled={!batchImportQueue.some((it) => it.selected)}
+                    >
+                      <FolderInput size={14} /> Starten (
+                      {batchImportQueue.filter((it) => it.selected).length})
+                    </button>
+                  </>
+                )}
               </div>
             </div>
           </div>

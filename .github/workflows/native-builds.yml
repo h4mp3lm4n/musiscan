@@ -1,4 +1,4 @@
-name: Build Native MusiScan Apps (Windows & Android)
+name: Build Native MusiScan Apps (Windows, Android & iOS)
 
 on:
   workflow_dispatch:
@@ -136,3 +136,74 @@ jobs:
         with:
           name: MusiScan-Android-APK
           path: frontend/src-tauri/gen/android/app/build/outputs/apk/signed/MusiScan-Android-arm64.apk
+
+  build-ios:
+    runs-on: macos-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: "npm"
+          cache-dependency-path: frontend/package-lock.json
+
+      - name: Setup Rust + iOS targets
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-apple-ios,aarch64-apple-ios-sim
+
+      - name: Install xcodegen
+        run: brew install xcodegen || true
+
+      - name: Install frontend dependencies
+        working-directory: frontend
+        run: npm ci
+
+      - name: Initialize iOS Project & Permissions
+        working-directory: frontend
+        run: |
+          npx tauri ios init --ci
+          npx tauri icon src-tauri/icons/icon.png
+          PLIST=$(find src-tauri/gen/apple -name "Info.plist" -path "*_iOS/*" | head -n 1)
+          if [ -z "$PLIST" ]; then
+            PLIST=$(find src-tauri/gen/apple -name "Info.plist" | head -n 1)
+          fi
+          echo "Patching Info.plist: $PLIST"
+          if [ -n "$PLIST" ]; then
+            /usr/libexec/PlistBuddy -c "Add :NSCameraUsageDescription string MusiScan benötigt Kamerazugriff zum Scannen von Notenblättern." "$PLIST" || \
+              /usr/libexec/PlistBuddy -c "Set :NSCameraUsageDescription MusiScan benötigt Kamerazugriff zum Scannen von Notenblättern." "$PLIST"
+            /usr/libexec/PlistBuddy -c "Add :NSMicrophoneUsageDescription string MusiScan benötigt Mikrofonzugriff zur Tonhöhenerkennung im Übe-Modus." "$PLIST" || \
+              /usr/libexec/PlistBuddy -c "Set :NSMicrophoneUsageDescription MusiScan benötigt Mikrofonzugriff zur Tonhöhenerkennung im Übe-Modus." "$PLIST"
+            /usr/libexec/PlistBuddy -c "Add :NSPhotoLibraryUsageDescription string MusiScan benötigt Zugriff auf Fotos zum Importieren von Notenblättern." "$PLIST" || \
+              /usr/libexec/PlistBuddy -c "Set :NSPhotoLibraryUsageDescription MusiScan benötigt Zugriff auf Fotos zum Importieren von Notenblättern." "$PLIST"
+            /usr/libexec/PlistBuddy -c "Add :NSPhotoLibraryAddUsageDescription string MusiScan speichert exportierte Noten und PDFs." "$PLIST" || \
+              /usr/libexec/PlistBuddy -c "Set :NSPhotoLibraryAddUsageDescription MusiScan speichert exportierte Noten und PDFs." "$PLIST"
+            /usr/libexec/PlistBuddy -c "Add :UIFileSharingEnabled bool true" "$PLIST" || \
+              /usr/libexec/PlistBuddy -c "Set :UIFileSharingEnabled true" "$PLIST"
+            /usr/libexec/PlistBuddy -c "Add :LSSupportsOpeningDocumentsInPlace bool true" "$PLIST" || \
+              /usr/libexec/PlistBuddy -c "Set :LSSupportsOpeningDocumentsInPlace true" "$PLIST"
+          fi
+
+      - name: Check Rust iOS library compilation
+        working-directory: frontend/src-tauri
+        run: cargo check --target aarch64-apple-ios --lib
+
+      - name: Build iOS Simulator App (Debug)
+        working-directory: frontend
+        run: |
+          npx tauri ios build --target aarch64-sim --debug || true
+          mkdir -p ios-sim-out
+          APP_PATH=$(find src-tauri/gen/apple/build -name "*.app" -maxdepth 5 | head -n 1)
+          if [ -n "$APP_PATH" ]; then
+            cp -R "$APP_PATH" ios-sim-out/
+          fi
+
+      - name: Upload iOS Simulator Artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: MusiScan-iOS-Simulator
+          if-no-files-found: warn
+          path: frontend/ios-sim-out/*.app

@@ -223,6 +223,10 @@ const DICT = {
     'practice.octaveAny': 'Oktave egal',
     'practice.octaveExact': 'Oktave exakt',
     'blank.dynamicMeasuresHint': 'Starttakte – wachsen beim Komponieren automatisch mit',
+    'det.exportScorePdf': 'Partitur als PDF',
+    'lib.batchImport': 'Ordner-Batch',
+    'sys.aboutLicenses': 'Über MusiScan & Lizenzen',
+    'crop.autoCorners': 'Auto-Ecken',
   },
   en: {
     'dock.library': 'Library',
@@ -437,6 +441,10 @@ const DICT = {
     'practice.octaveAny': 'Any octave',
     'practice.octaveExact': 'Exact octave',
     'blank.dynamicMeasuresHint': 'Starter measures — grow automatically as you compose',
+    'det.exportScorePdf': 'Score as PDF',
+    'lib.batchImport': 'Folder Batch',
+    'sys.aboutLicenses': 'About MusiScan & Licenses',
+    'crop.autoCorners': 'Auto-Corners',
   },
 } as const;
 

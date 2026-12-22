@@ -1,8 +1,7 @@
-import type { VerovioToolkit } from 'verovio/esm';
+import { Midi } from '@tonejs/midi';
 
 let omrWorker: Worker | null = null;
 let reqCounter = 0;
-let verovioToolkitPromise: Promise<VerovioToolkit> | null = null;
 
 function getOrCreateWorker(): Worker {
   if (!omrWorker) {
@@ -65,21 +64,6 @@ function runWorkerRecognize(
     worker.addEventListener('error', onErr);
     worker.postMessage({ id, type: 'recognize', imageBlob });
   });
-}
-
-async function getVerovio(): Promise<VerovioToolkit> {
-  if (!verovioToolkitPromise) {
-    verovioToolkitPromise = Promise.all([
-      import('verovio/wasm'),
-      import('verovio/esm'),
-    ]).then(async ([wasmMod, esmMod]) => {
-      const mod = await wasmMod.default();
-      const tk = new esmMod.VerovioToolkit(mod);
-      tk.setOptions({ breaks: 'auto' });
-      return tk;
-    });
-  }
-  return verovioToolkitPromise;
 }
 
 function normalizeBekernToKern(raw: string): string {
@@ -247,14 +231,177 @@ export function mergeMusicXmlStrings(xmlList: string[], projectTitle: string): s
   return new XMLSerializer().serializeToString(baseDoc);
 }
 
+const STEP_SEMITONE: Record<string, number> = {
+  C: 0,
+  D: 2,
+  E: 4,
+  F: 5,
+  G: 7,
+  A: 9,
+  B: 11,
+};
+
+/**
+ * Pure MIT MusicXML -> Standard MIDI converter using `@tonejs/midi`.
+ * Replaces LGPL `verovio` with zero bundle bloat and full tie/chord/tempo support.
+ */
 export async function musicXmlToMidiInBrowser(xmlText: string): Promise<Blob | null> {
   try {
-    const tk = await getVerovio();
-    const loaded = tk.loadData(xmlText);
-    if (!loaded) return null;
-    const midiB64 = tk.renderToMIDI();
-    if (!midiB64) return null;
-    return base64ToBlob(midiB64, 'audio/midi');
+    const parser = new DOMParser();
+    const doc = parser.parseFromString(xmlText, 'application/xml');
+    if (doc.getElementsByTagName('parsererror').length > 0) return null;
+
+    const midi = new Midi();
+    let defaultBpm = 100;
+    const soundEl = doc.getElementsByTagName('sound')[0];
+    const perMinEl = doc.getElementsByTagName('per-minute')[0];
+    const rawTempo = soundEl?.getAttribute('tempo') || perMinEl?.textContent;
+    if (rawTempo) {
+      const parsed = parseFloat(rawTempo);
+      if (Number.isFinite(parsed) && parsed >= 20 && parsed <= 300) {
+        defaultBpm = parsed;
+      }
+    }
+    midi.header.setTempo(defaultBpm);
+
+    const timeEl = doc.getElementsByTagName('time')[0];
+    const num = parseInt(timeEl?.getElementsByTagName('beats')[0]?.textContent || '4', 10) || 4;
+    const den = parseInt(timeEl?.getElementsByTagName('beat-type')[0]?.textContent || '4', 10) || 4;
+    midi.header.timeSignatures.push({ ticks: 0, timeSignature: [num, den] });
+    midi.header.update();
+
+    // Map part id -> MIDI program number (1-based in MusicXML, 0-based in MIDI)
+    const partPrograms = new Map<string, number>();
+    const partNames = new Map<string, string>();
+    const scoreParts = Array.from(doc.getElementsByTagName('score-part'));
+    for (const sp of scoreParts) {
+      const id = sp.getAttribute('id') || '';
+      const nm = sp.getElementsByTagName('part-name')[0]?.textContent?.trim();
+      if (id && nm) partNames.set(id, nm);
+      const progTxt = sp.getElementsByTagName('midi-program')[0]?.textContent;
+      if (id && progTxt) {
+        const p = parseInt(progTxt, 10);
+        if (Number.isFinite(p) && p >= 1 && p <= 128) partPrograms.set(id, p - 1);
+      }
+    }
+
+    const secPerBeat = (bpm: number) => 60 / Math.max(20, bpm);
+    const parts = Array.from(doc.getElementsByTagName('part'));
+    for (const part of parts) {
+      const partId = part.getAttribute('id') || '';
+      const track = midi.addTrack();
+      track.name = partNames.get(partId) || partId || 'Track';
+      track.instrument.number = partPrograms.get(partId) ?? 0;
+
+      let divisions = 1;
+      let bpm = defaultBpm;
+      let measureStartSec = 0;
+      const openTies = new Map<string, { midiNum: number; startSec: number; durationSec: number; velocity: number }>();
+
+      const measures = Array.from(part.getElementsByTagName('measure'));
+      for (const m of measures) {
+        let cursorSec = measureStartSec;
+        let maxMeasureSec = measureStartSec;
+        let lastNoteStartSec = measureStartSec;
+        let lastNoteDurSec = 0;
+
+        for (const child of Array.from(m.children)) {
+          const tag = child.tagName;
+          if (tag === 'attributes') {
+            const dTxt = child.getElementsByTagName('divisions')[0]?.textContent;
+            if (dTxt) {
+              const d = parseInt(dTxt, 10);
+              if (Number.isFinite(d) && d > 0) divisions = d;
+            }
+          } else if (tag === 'direction' || tag === 'sound') {
+            const sEl = tag === 'sound' ? child : child.getElementsByTagName('sound')[0];
+            const tAttr = sEl?.getAttribute('tempo');
+            if (tAttr) {
+              const nextBpm = parseFloat(tAttr);
+              if (Number.isFinite(nextBpm) && nextBpm >= 20 && nextBpm <= 300) {
+                bpm = nextBpm;
+              }
+            }
+          } else if (tag === 'backup') {
+            const d = parseFloat(child.getElementsByTagName('duration')[0]?.textContent || '0') || 0;
+            cursorSec = Math.max(measureStartSec, cursorSec - (d / divisions) * secPerBeat(bpm));
+          } else if (tag === 'forward') {
+            const d = parseFloat(child.getElementsByTagName('duration')[0]?.textContent || '0') || 0;
+            cursorSec += (d / divisions) * secPerBeat(bpm);
+            if (cursorSec > maxMeasureSec) maxMeasureSec = cursorSec;
+          } else if (tag === 'note') {
+            const isGrace = child.getElementsByTagName('grace').length > 0;
+            const d = parseFloat(child.getElementsByTagName('duration')[0]?.textContent || '0') || 0;
+            const durSec = isGrace ? 0.08 : (d / divisions) * secPerBeat(bpm);
+            const isChord = child.getElementsByTagName('chord').length > 0;
+            const startSec = isChord ? lastNoteStartSec : cursorSec;
+            if (!isChord && !isGrace) {
+              lastNoteStartSec = cursorSec;
+              lastNoteDurSec = durSec;
+              cursorSec += durSec;
+              if (cursorSec > maxMeasureSec) maxMeasureSec = cursorSec;
+            }
+
+            const pitchEl = child.getElementsByTagName('pitch')[0];
+            if (!pitchEl) continue;
+            const step = (pitchEl.getElementsByTagName('step')[0]?.textContent || 'C').trim().toUpperCase();
+            const octave = parseInt(pitchEl.getElementsByTagName('octave')[0]?.textContent || '4', 10);
+            const alter = parseFloat(pitchEl.getElementsByTagName('alter')[0]?.textContent || '0') || 0;
+            const midiNum = Math.max(0, Math.min(127, Math.round((octave + 1) * 12 + (STEP_SEMITONE[step] ?? 0) + alter)));
+            const voice = child.getElementsByTagName('voice')[0]?.textContent?.trim() || '1';
+            const tieKey = `${voice}:${midiNum}`;
+            const ties = Array.from(child.getElementsByTagName('tie')).map((t) => t.getAttribute('type'));
+            const hasTieStart = ties.includes('start');
+            const hasTieStop = ties.includes('stop');
+            const effDur = isChord && durSec <= 0 ? lastNoteDurSec : durSec;
+
+            if (hasTieStop && openTies.has(tieKey)) {
+              const prev = openTies.get(tieKey)!;
+              prev.durationSec += effDur;
+              if (!hasTieStart) {
+                track.addNote({
+                  midi: prev.midiNum,
+                  time: prev.startSec,
+                  duration: Math.max(0.04, prev.durationSec),
+                  velocity: prev.velocity,
+                });
+                openTies.delete(tieKey);
+              }
+            } else if (hasTieStart) {
+              openTies.set(tieKey, {
+                midiNum,
+                startSec,
+                durationSec: effDur,
+                velocity: 0.78,
+              });
+            } else {
+              track.addNote({
+                midi: midiNum,
+                time: startSec,
+                duration: Math.max(0.04, effDur),
+                velocity: 0.78,
+              });
+            }
+          }
+        }
+        measureStartSec = Math.max(maxMeasureSec, cursorSec);
+      }
+
+      // Flush any unclosed ties cleanly
+      for (const prev of openTies.values()) {
+        track.addNote({
+          midi: prev.midiNum,
+          time: prev.startSec,
+          duration: Math.max(0.04, prev.durationSec),
+          velocity: prev.velocity,
+        });
+      }
+    }
+
+    const bytes = midi.toArray();
+    return new Blob([bytes.buffer.slice(bytes.byteOffset, bytes.byteOffset + bytes.byteLength) as ArrayBuffer], {
+      type: 'audio/midi',
+    });
   } catch {
     return null;
   }
@@ -270,7 +417,7 @@ export async function recognizeImageInBrowser(
   onStatus?.('Schritt 4/4: Notensatz (MusicXML) & Audio (MIDI) werden erstellt…');
   const musicxml = kernToMusicXml(kern);
 
-  // Non-fatal MIDI export via Verovio (never aborts recognition if Verovio rejects quirky tokens)
+  // Non-fatal MIDI export via pure MIT @tonejs/midi converter
   const midiBlob = await musicXmlToMidiInBrowser(musicxml);
 
   return { musicxml, midiBlob, confidence, rawKern: kern };

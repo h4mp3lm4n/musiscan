@@ -5,6 +5,7 @@ import {
   DEFAULT_QUAD_CORNERS,
   DEFAULT_RECT_CROP,
   detectSheetBoundsRect,
+  detectSheetQuadFromBitmap,
   drawRotatedBitmap,
   enhanceCanvasInPlace,
   estimateDeskewAngle,
@@ -46,6 +47,7 @@ export const ImageCropEnhanceEditor: React.FC<ImageCropEnhanceEditorProps> = ({
 
   const [bitmapReadyToken, setBitmapReadyToken] = useState(0);
   const [activeHandleLabel, setActiveHandleLabel] = useState<string | null>(null);
+  const [autoDetectStatus, setAutoDetectStatus] = useState<string | null>(null);
   const [showEnhance, setShowEnhance] = useState(
     () =>
       state.enhance.shadowRemoval > 0 ||
@@ -124,12 +126,14 @@ export const ImageCropEnhanceEditor: React.FC<ImageCropEnhanceEditorProps> = ({
     e.preventDefault();
 
     if (target.kind === 'quad') {
+      setAutoDetectStatus(null);
       const nextQuad = [...state.quad] as [Point2D, Point2D, Point2D, Point2D];
       nextQuad[target.idx] = pt;
       onChange({ ...state, quad: nextQuad });
       return;
     }
 
+    setAutoDetectStatus(null);
     const minSize = 0.08;
     if (target.kind === 'rect-corner') {
       const r = state.rect;
@@ -196,8 +200,32 @@ export const ImageCropEnhanceEditor: React.FC<ImageCropEnhanceEditorProps> = ({
   const handleAutoBounds = () => {
     const bmp = decodedBitmapRef.current;
     if (!bmp) return;
-    const detected = detectSheetBoundsRect(bmp, state.enhance.rotateDeg ?? 0);
-    onChange({ ...state, cropMode: 'rect', rect: detected });
+    const rot = state.enhance.rotateDeg ?? 0;
+    const quadRes = detectSheetQuadFromBitmap(bmp, rot);
+    if (quadRes.found) {
+      onChange({
+        ...state,
+        cropMode: 'quad',
+        quad: quadRes.quad,
+        rect: quadRes.rect,
+      });
+      setAutoDetectStatus('4 Ecken erkannt · Perspektive aktiv');
+      return;
+    }
+    const detected = detectSheetBoundsRect(bmp, rot);
+    const rectQuad: [Point2D, Point2D, Point2D, Point2D] = [
+      { x: detected.x, y: detected.y },
+      { x: detected.x + detected.w, y: detected.y },
+      { x: detected.x + detected.w, y: detected.y + detected.h },
+      { x: detected.x, y: detected.y + detected.h },
+    ];
+    onChange({
+      ...state,
+      cropMode: 'rect',
+      rect: detected,
+      quad: rectQuad,
+    });
+    setAutoDetectStatus('Rechteck-Rand erkannt');
   };
 
   const quadPointsStr = state.quad.map((c) => `${c.x * 100},${c.y * 100}`).join(' ');
@@ -355,7 +383,10 @@ export const ImageCropEnhanceEditor: React.FC<ImageCropEnhanceEditorProps> = ({
               <button
                 type="button"
                 className={state.cropMode === 'none' ? 'active' : ''}
-                onClick={() => onChange({ ...state, cropMode: 'none' })}
+                onClick={() => {
+                  setAutoDetectStatus(null);
+                  onChange({ ...state, cropMode: 'none' });
+                }}
                 disabled={disabled}
               >
                 Ohne
@@ -363,7 +394,10 @@ export const ImageCropEnhanceEditor: React.FC<ImageCropEnhanceEditorProps> = ({
               <button
                 type="button"
                 className={state.cropMode === 'rect' ? 'active' : ''}
-                onClick={() => onChange({ ...state, cropMode: 'rect' })}
+                onClick={() => {
+                  setAutoDetectStatus(null);
+                  onChange({ ...state, cropMode: 'rect' });
+                }}
                 disabled={disabled}
               >
                 <Crop size={12} /> Rechteck
@@ -371,7 +405,10 @@ export const ImageCropEnhanceEditor: React.FC<ImageCropEnhanceEditorProps> = ({
               <button
                 type="button"
                 className={state.cropMode === 'quad' ? 'active' : ''}
-                onClick={() => onChange({ ...state, cropMode: 'quad' })}
+                onClick={() => {
+                  setAutoDetectStatus(null);
+                  onChange({ ...state, cropMode: 'quad' });
+                }}
                 disabled={disabled}
               >
                 Perspektive
@@ -382,10 +419,15 @@ export const ImageCropEnhanceEditor: React.FC<ImageCropEnhanceEditorProps> = ({
               className="btn btn-secondary btn-xs"
               disabled={disabled}
               onClick={handleAutoBounds}
-              title="Blattränder automatisch erkennen"
+              title="Blattecken automatisch erkennen & Perspektive ausgleichen"
             >
-              <Scan size={12} /> Auto-Rand
+              <Scan size={12} /> Auto-Ecken
             </button>
+            {autoDetectStatus && (
+              <span className="crop-auto-status" role="status">
+                {autoDetectStatus}
+              </span>
+            )}
             <button
               type="button"
               className="btn btn-secondary btn-xs"
