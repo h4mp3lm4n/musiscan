@@ -6,6 +6,8 @@ import * as Tone from 'tone';
 import {
   Play,
   Pause,
+  SkipBack,
+  SkipForward,
   ZoomIn,
   ZoomOut,
   Loader2,
@@ -58,9 +60,13 @@ import { t } from '../utils/i18n';
 import { detectVisualMeasureBoxesFromImage } from '../utils/scanMeasureBoxes';
 import {
   deleteMeasureFromScore,
+  deleteScoreHairpin,
+  groupNotesIntoSubdivision,
   insertBlankMeasureAfter,
   insertMeasureDirection,
   insertMultiMeasureHairpin,
+  listScoreHairpins,
+  resizeScoreHairpin,
   setMeasureBarlineRepeat,
   setMeasureClef,
   setMeasureKeySignature,
@@ -772,6 +778,16 @@ export const ScorePreview: React.FC<ScorePreviewProps> = ({
   const [editorIsRest, setEditorIsRest] = useState(false);
   const [editorTripletMode, setEditorTripletMode] = useState(false);
   const [editorAccidental, setEditorAccidental] = useState<EditorAccidental>(null);
+  const [editorAccidentalPinned, setEditorAccidentalPinned] = useState(false);
+  const [practiceExactOctave, setPracticeExactOctave] = useState(false);
+  const pendingScrollRestoreRef = useRef<{ top: number; left: number } | null>(null);
+  const editorActiveRef = useRef(editorActive);
+  useEffect(() => {
+    editorActiveRef.current = editorActive;
+    if (osmdRef.current) {
+      osmdRef.current.FollowCursor = !editorActive;
+    }
+  }, [editorActive]);
   const [editorTargetStaff, setEditorTargetStaff] = useState<number>(1);
   const [editorTargetMeasure, setEditorTargetMeasure] = useState<number>(1);
   const [editorKeyFifths, setEditorKeyFifths] = useState<number>(0);
@@ -1657,13 +1673,13 @@ export const ScorePreview: React.FC<ScorePreviewProps> = ({
           drawPartNames: !isNarrowMobile,
           drawMeasureNumbers: true,
           drawMeasureNumbersOnlyAtSystemStart: true,
-          followCursor: true,
+          followCursor: !editorActiveRef.current,
           cursorsOptions: [
             {
               type: 0,
               color: '#0284c7',
               alpha: 0.42,
-              follow: true,
+              follow: !editorActiveRef.current,
             },
           ],
           backend: 'svg',
@@ -1790,6 +1806,25 @@ export const ScorePreview: React.FC<ScorePreviewProps> = ({
         setTotalBeats(maxBeats);
         setStepCount(steps.length);
         setTotalMeasures(maxMeasure);
+
+        const targetScroll =
+          pendingScrollRestoreRef.current ??
+          (editedXml !== null ? { top: savedScrollTop, left: savedScrollLeft } : null);
+        if (targetScroll) {
+          pendingScrollRestoreRef.current = null;
+          window.requestAnimationFrame(() => {
+            if (scoreScrollRef.current) {
+              scoreScrollRef.current.scrollTop = targetScroll.top;
+              scoreScrollRef.current.scrollLeft = targetScroll.left;
+            }
+            window.requestAnimationFrame(() => {
+              if (scoreScrollRef.current) {
+                scoreScrollRef.current.scrollTop = targetScroll.top;
+                scoreScrollRef.current.scrollLeft = targetScroll.left;
+              }
+            });
+          });
+        }
       } catch (err) {
         if (!cancelled) {
           setError(
@@ -3232,11 +3267,19 @@ export const ScorePreview: React.FC<ScorePreviewProps> = ({
   const midiInMatchesPlayback =
     practiceInputMode === 'midi' &&
     activeMidiInNotes.some((played) =>
-      pitchCompareSet.some((m) => ((m % 12) + 12) % 12 === ((played % 12) + 12) % 12)
+      pitchCompareSet.some((m) =>
+        practiceExactOctave
+          ? m === played
+          : ((m % 12) + 12) % 12 === ((played % 12) + 12) % 12
+      )
     );
   const micMatchesPlayback =
     !!micReading &&
-    pitchCompareSet.some((m) => ((m % 12) + 12) % 12 === ((micReading.midi % 12) + 12) % 12);
+    pitchCompareSet.some((m) =>
+      practiceExactOctave
+        ? m === micReading.midi
+        : ((m % 12) + 12) % 12 === ((micReading.midi % 12) + 12) % 12
+    );
 
   const practiceVoiceLabel =
     practiceTargetStaffKey !== null
@@ -3319,8 +3362,18 @@ export const ScorePreview: React.FC<ScorePreviewProps> = ({
   }, [activePitchEval, currentStepIdx, displayMode, isPlaying]);
 
   // Score Editor XML mutation & undo/redo/save
+  const capturePendingScroll = useCallback(() => {
+    if (scoreScrollRef.current) {
+      pendingScrollRestoreRef.current = {
+        top: scoreScrollRef.current.scrollTop,
+        left: scoreScrollRef.current.scrollLeft,
+      };
+    }
+  }, []);
+
   const applyXmlEdit = useCallback(
     (nextXml: string) => {
+      capturePendingScroll();
       const current = editedXml ?? rawXmlRef.current;
       if (current && current !== nextXml) {
         setEditorUndoStack((prev) => [...prev.slice(-24), current]);
@@ -3331,10 +3384,11 @@ export const ScorePreview: React.FC<ScorePreviewProps> = ({
       setEditorDirty(true);
       onDirtyChange?.(true);
     },
-    [editedXml, onDirtyChange]
+    [capturePendingScroll, editedXml, onDirtyChange]
   );
 
   const handleUndoEditor = () => {
+    capturePendingScroll();
     setEditorUndoStack((prev) => {
       if (prev.length === 0) return prev;
       const prevXml = prev[prev.length - 1];
@@ -3350,6 +3404,7 @@ export const ScorePreview: React.FC<ScorePreviewProps> = ({
   };
 
   const handleRedoEditor = () => {
+    capturePendingScroll();
     setEditorRedoStack((prev) => {
       if (prev.length === 0) return prev;
       const nextXml = prev[prev.length - 1];
@@ -3362,6 +3417,11 @@ export const ScorePreview: React.FC<ScorePreviewProps> = ({
       return prev.slice(0, -1);
     });
   };
+
+  const scoreHairpins = useMemo(() => {
+    const activeXml = editedXml ?? rawXmlRef.current ?? '';
+    return activeXml ? listScoreHairpins(activeXml) : [];
+  }, [editedXml, scoreRenderVersion]);
 
   const scoreHeader = useMemo(() => {
     const activeXml = editedXml ?? rawXmlRef.current ?? '';
@@ -4236,6 +4296,25 @@ export const ScorePreview: React.FC<ScorePreviewProps> = ({
                   onActiveMeasureChange={setEditorTargetMeasure}
                   onApplyXml={applyXmlEdit}
                   onUndo={handleUndoEditor}
+                  onRedo={handleRedoEditor}
+                  scrollContainerRef={scoreScrollRef}
+                  onAccidentalConsumed={() => {
+                    if (!editorAccidentalPinned) setEditorAccidental(null);
+                  }}
+                  onSelectNoteSeek={(measureNum, _noteIdx) => {
+                    seekToMeasure(measureNum);
+                  }}
+                  onBatchGroupSubdivision={(targets, dur, asTriplet) => {
+                    const cur = editedXml ?? rawXmlRef.current;
+                    if (cur) applyXmlEdit(groupNotesIntoSubdivision(cur, targets, dur, asTriplet));
+                  }}
+                  onApplyHairpin={(htype, sm, em) => {
+                    const cur = editedXml ?? rawXmlRef.current;
+                    if (cur) {
+                      const span = Math.max(1, em - sm + 1);
+                      applyXmlEdit(insertMultiMeasureHairpin(cur, sm, span, htype));
+                    }
+                  }}
                   onPreviewMidi={playPreviewMidiKey}
                 />
               )}
@@ -4432,6 +4511,16 @@ export const ScorePreview: React.FC<ScorePreviewProps> = ({
                           <div className="row gap-2">
                             <button
                               type="button"
+                              className="btn-icon"
+                              onClick={() => seekToMeasure(Math.max(1, currentMeasure - 1))}
+                              disabled={stepCount === 0 || currentMeasure <= 1}
+                              title={t(lang, 'playback.prevMeasure')}
+                              aria-label={t(lang, 'playback.prevMeasure')}
+                            >
+                              <SkipBack size={15} />
+                            </button>
+                            <button
+                              type="button"
                               className={`btn ${isPlaying || countInBeat !== null ? 'btn-secondary' : 'btn-primary'} btn-sm`}
                               onClick={() => void handlePlayPause()}
                               disabled={audioLoading || loading || stepCount === 0}
@@ -4450,6 +4539,16 @@ export const ScorePreview: React.FC<ScorePreviewProps> = ({
                                     ? t(lang, 'playback.pause')
                                     : t(lang, 'playback.play')}
                               </span>
+                            </button>
+                            <button
+                              type="button"
+                              className="btn-icon"
+                              onClick={() => seekToMeasure(Math.min(Math.max(1, totalMeasures), currentMeasure + 1))}
+                              disabled={stepCount === 0 || (totalMeasures > 0 && currentMeasure >= totalMeasures)}
+                              title={t(lang, 'playback.nextMeasure')}
+                              aria-label={t(lang, 'playback.nextMeasure')}
+                            >
+                              <SkipForward size={15} />
                             </button>
                             <button
                               type="button"
@@ -5361,6 +5460,17 @@ export const ScorePreview: React.FC<ScorePreviewProps> = ({
                     </button>
                   </div>
 
+                  <div className="row gap-1 wrap">
+                    <button
+                      type="button"
+                      className={`ab-btn ${practiceExactOctave ? 'set' : ''}`}
+                      onClick={() => setPracticeExactOctave((v) => !v)}
+                      title={practiceExactOctave ? t(lang, 'practice.octaveExact') : t(lang, 'practice.octaveAny')}
+                    >
+                      {practiceExactOctave ? t(lang, 'practice.octaveExact') : t(lang, 'practice.octaveAny')}
+                    </button>
+                  </div>
+
                   {micActive && (
                     <div className="row gap-2">
                       <span className="tiny muted">Pegel:</span>
@@ -5400,9 +5510,10 @@ export const ScorePreview: React.FC<ScorePreviewProps> = ({
       )}
 
       {/* Compact Dockable Flyout-Based Notation Editor Rail */}
-      {!chromeHidden && editorActive && displayMode === 'score' && musicXmlUrl && (
+      {editorActive && displayMode === 'score' && musicXmlUrl && (
         <NotationEditorBar
           lang={lang}
+          chromeHidden={chromeHidden}
           mode={editorMode}
           onModeChange={setEditorMode}
           duration={editorDur}
@@ -5415,6 +5526,8 @@ export const ScorePreview: React.FC<ScorePreviewProps> = ({
           onTripletModeChange={setEditorTripletMode}
           accidental={editorAccidental}
           onAccidentalChange={setEditorAccidental}
+          accidentalPinned={editorAccidentalPinned}
+          onAccidentalPinnedChange={setEditorAccidentalPinned}
           chordMode={editorChordMode}
           onChordModeChange={setEditorChordMode}
           targetMeasure={editorTargetMeasure}
@@ -5433,6 +5546,15 @@ export const ScorePreview: React.FC<ScorePreviewProps> = ({
           onTempoValChange={setEditorTempoVal}
           hairpinSpan={hairpinSpan}
           onHairpinSpanChange={setHairpinSpan}
+          hairpins={scoreHairpins}
+          onResizeHairpin={(startMeasure, type, delta) => {
+            const cur = editedXml ?? rawXmlRef.current;
+            if (cur) applyXmlEdit(resizeScoreHairpin(cur, startMeasure, type, delta));
+          }}
+          onDeleteHairpin={(startMeasure, type) => {
+            const cur = editedXml ?? rawXmlRef.current;
+            if (cur) applyXmlEdit(deleteScoreHairpin(cur, startMeasure, type));
+          }}
           hasSelection={selectedNoteTargets.length > 0}
           canUndo={editorUndoStack.length > 0}
           canRedo={editorRedoStack.length > 0}

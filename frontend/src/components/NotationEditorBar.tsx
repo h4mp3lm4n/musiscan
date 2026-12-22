@@ -14,6 +14,7 @@ import {
   PanelRight,
   PanelTop,
   PenTool,
+  Pin,
   Plus,
   Redo2,
   Save,
@@ -29,6 +30,7 @@ import type {
   EditorDots,
   EditorDuration,
   NotationInputMode,
+  ScoreHairpinInfo,
 } from '../utils/musicXmlEditor';
 import { t } from '../utils/i18n';
 import type { UiLanguage } from '../utils/uiTheme';
@@ -63,6 +65,8 @@ export interface NotationEditorBarProps {
   onTripletModeChange: (triplet: boolean) => void;
   accidental: EditorAccidental;
   onAccidentalChange: (acc: EditorAccidental) => void;
+  accidentalPinned?: boolean;
+  onAccidentalPinnedChange?: (pinned: boolean) => void;
   chordMode: ChordPlacementMode;
   onChordModeChange: (chordMode: ChordPlacementMode) => void;
   targetMeasure: number;
@@ -77,6 +81,10 @@ export interface NotationEditorBarProps {
   onTempoValChange: (bpm: number) => void;
   hairpinSpan: number;
   onHairpinSpanChange: (span: number) => void;
+  hairpins?: ScoreHairpinInfo[];
+  onResizeHairpin?: (startMeasure: number, type: 'crescendo' | 'diminuendo', delta: -1 | 1) => void;
+  onDeleteHairpin?: (startMeasure: number, type: 'crescendo' | 'diminuendo') => void;
+  chromeHidden?: boolean;
   hasSelection: boolean;
   canUndo: boolean;
   canRedo: boolean;
@@ -236,6 +244,8 @@ export const NotationEditorBar: React.FC<NotationEditorBarProps> = ({
   onTripletModeChange,
   accidental,
   onAccidentalChange,
+  accidentalPinned = false,
+  onAccidentalPinnedChange,
   chordMode,
   onChordModeChange,
   targetMeasure,
@@ -250,6 +260,10 @@ export const NotationEditorBar: React.FC<NotationEditorBarProps> = ({
   onTempoValChange,
   hairpinSpan,
   onHairpinSpanChange,
+  hairpins = [],
+  onResizeHairpin,
+  onDeleteHairpin,
+  chromeHidden = false,
   hasSelection,
   canUndo,
   canRedo,
@@ -511,7 +525,7 @@ export const NotationEditorBar: React.FC<NotationEditorBarProps> = ({
   return (
     <>
       <div
-        className={`ned-rail-anchor dock-${dock}`}
+        className={`ned-rail-anchor dock-${dock}${chromeHidden ? ' chrome-hidden' : ''}`}
         style={anchorStyle}
         role="toolbar"
         aria-label={t(lang, 'editor.title')}
@@ -743,7 +757,7 @@ export const NotationEditorBar: React.FC<NotationEditorBarProps> = ({
                     <button
                       type="button"
                       className={`ned-chip ${isRest ? 'is-active' : ''}`}
-                      onClick={() => closeAfter(() => onIsRestChange(!isRest))}
+                      onClick={() => onIsRestChange(!isRest)}
                       title={t(lang, 'editor.rest')}
                     >
                       <span className="ned-sym">{isRest ? REST_GLYPHS.quarter : NOTE_GLYPHS.quarter}</span>{' '}
@@ -798,6 +812,19 @@ export const NotationEditorBar: React.FC<NotationEditorBarProps> = ({
                       </button>
                     ))}
                   </div>
+                  {onAccidentalPinnedChange && (
+                    <div className="ned-chip-row">
+                      <button
+                        type="button"
+                        className={`ned-chip ${accidentalPinned ? 'is-active' : ''}`}
+                        onClick={() => onAccidentalPinnedChange(!accidentalPinned)}
+                        title={accidentalPinned ? t(lang, 'editor.accPin') : t(lang, 'editor.accOneShot')}
+                      >
+                        <Pin size={12} />{' '}
+                        {accidentalPinned ? t(lang, 'editor.accPin') : t(lang, 'editor.accOneShot')}
+                      </button>
+                    </div>
+                  )}
                   <div className="ned-flyout-section">
                     <span className="ned-flyout-label">{t(lang, 'editor.chordForce')}</span>
                     <div className="ned-chip-row">
@@ -930,6 +957,58 @@ export const NotationEditorBar: React.FC<NotationEditorBarProps> = ({
                         {t(lang, 'editor.wedgeStop')}
                       </button>
                     </div>
+                    {hairpins.length > 0 && (
+                      <div className="ned-hairpin-list">
+                        <span className="ned-flyout-label">{t(lang, 'editor.hairpinsActive')}</span>
+                        {hairpins.map((hp) => {
+                          const label =
+                            hp.startMeasure === hp.endMeasure
+                              ? `T.${hp.startMeasure}`
+                              : `T.${hp.startMeasure}–${hp.endMeasure}`;
+                          return (
+                            <div key={`${hp.id}-${hp.startMeasure}-${hp.type}`} className="ned-hairpin-row">
+                              <span className="ned-hairpin-row-label">
+                                <span>{hp.type === 'crescendo' ? '<' : '>'}</span>
+                                <span>{label}</span>
+                              </span>
+                              <span className="ned-hairpin-row-actions">
+                                {onResizeHairpin && (
+                                  <>
+                                    <button
+                                      type="button"
+                                      className="ned-chip"
+                                      disabled={hp.endMeasure <= hp.startMeasure}
+                                      onClick={() => onResizeHairpin(hp.startMeasure, hp.type, -1)}
+                                      title="−1 Takt"
+                                    >
+                                      −
+                                    </button>
+                                    <button
+                                      type="button"
+                                      className="ned-chip"
+                                      onClick={() => onResizeHairpin(hp.startMeasure, hp.type, 1)}
+                                      title="+1 Takt"
+                                    >
+                                      +
+                                    </button>
+                                  </>
+                                )}
+                                {onDeleteHairpin && (
+                                  <button
+                                    type="button"
+                                    className="ned-chip is-danger"
+                                    onClick={() => onDeleteHairpin(hp.startMeasure, hp.type)}
+                                    title={t(lang, 'editor.selDelete')}
+                                  >
+                                    ×
+                                  </button>
+                                )}
+                              </span>
+                            </div>
+                          );
+                        })}
+                      </div>
+                    )}
                   </div>
                   <div className="ned-flyout-section">
                     <span className="ned-flyout-label">{t(lang, 'editor.tempoWords')}</span>

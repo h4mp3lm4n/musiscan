@@ -285,7 +285,7 @@ export const App: React.FC = () => {
   const [newScoreBeats, setNewScoreBeats] = useState(4);
   const [newScoreBeatType, setNewScoreBeatType] = useState(4);
   const [newScoreKeyFifths, setNewScoreKeyFifths] = useState(0);
-  const [newScoreMeasures, setNewScoreMeasures] = useState(16);
+  const [newScoreMeasures, setNewScoreMeasures] = useState(4);
 
   // Library Batch Selection & Actions
   const [batchMode, setBatchMode] = useState(false);
@@ -2820,14 +2820,14 @@ export const App: React.FC = () => {
                       max={64}
                       value={newScoreMeasures}
                       onChange={(e) =>
-                        setNewScoreMeasures(Math.max(1, Math.min(64, parseInt(e.target.value, 10) || 16)))
+                        setNewScoreMeasures(Math.max(1, Math.min(64, parseInt(e.target.value, 10) || 4)))
                       }
-                      title="Anzahl Takte"
-                      placeholder="Takte"
+                      title="Starttakte (wachsen dynamisch mit)"
+                      placeholder="Starttakte"
                     />
                   </div>
                   <div className="row between wrap gap-2">
-                    <span className="tiny muted">Öffnet direkt im Noten-Editor</span>
+                    <span className="tiny muted">{t(uiPrefs.lang, 'blank.dynamicMeasuresHint')}</span>
                     <button type="submit" className="btn btn-primary btn-xs">
                       <Plus size={14} /> Partitur erstellen &amp; bearbeiten
                     </button>

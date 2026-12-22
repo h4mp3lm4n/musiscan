@@ -1,12 +1,14 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
-import { ArrowDown, ArrowUp, Check, Copy, Eraser, Trash2, Undo2, X } from 'lucide-react';
+import { ArrowDown, ArrowUp, Check, Copy, Trash2, Undo2, X } from 'lucide-react';
 import {
   addSlurBetweenNotes,
   batchDeleteNotes,
   batchModifyNotes,
   duplicateNotes,
   getMeasureNoteSlots,
+  groupNotesIntoSubdivision,
+  insertMultiMeasureHairpin,
   insertNoteSmart,
   type ChordPlacementMode,
   type EditorAccidental,
@@ -33,9 +35,12 @@ import {
 import { t } from '../utils/i18n';
 import type { UiLanguage } from '../utils/uiTheme';
 
+export type InkCommitMode = 'measure-change' | 'manual' | 'auto-slow';
+
 export interface ScoreEditorCanvasOverlayProps {
   lang: UiLanguage;
   containerRef: React.RefObject<HTMLDivElement | null>;
+  scrollContainerRef?: React.RefObject<HTMLDivElement | null>;
   osmdRef: React.RefObject<unknown>;
   xml: string;
   renderVersion: number;
@@ -53,6 +58,19 @@ export interface ScoreEditorCanvasOverlayProps {
   onActiveMeasureChange?: (measureNumber: number) => void;
   onApplyXml: (nextXml: string) => void;
   onUndo: () => void;
+  onRedo?: () => void;
+  onAccidentalConsumed?: () => void;
+  onSelectNoteSeek?: (measureNumber: number, noteIndex: number) => void;
+  onBatchGroupSubdivision?: (
+    targets: NoteTarget[],
+    dur: 'eighth' | '16th' | '32nd',
+    asTriplet?: boolean
+  ) => void;
+  onApplyHairpin?: (
+    hairpinType: 'crescendo' | 'diminuendo',
+    startMeasure: number,
+    endMeasure: number
+  ) => void;
   onPreviewMidi: (midi: number) => void;
 }
 
@@ -66,7 +84,17 @@ const STEP_TO_SEMITONE: Record<string, number> = {
   B: 11,
 };
 
-const DURATION_CYCLE: EditorDuration[] = ['whole', 'half', 'quarter', 'eighth', '16th', '32nd'];
+const DURATION_LABEL_KEY: Record<
+  'whole' | 'half' | 'quarter' | 'eighth' | '16th' | '32nd',
+  'editor.whole' | 'editor.half' | 'editor.quarter' | 'editor.eighth' | 'editor.16th' | 'editor.32nd'
+> = {
+  whole: 'editor.whole',
+  half: 'editor.half',
+  quarter: 'editor.quarter',
+  eighth: 'editor.eighth',
+  '16th': 'editor.16th',
+  '32nd': 'editor.32nd',
+};
 
 const DURATION_GLYPH: Record<EditorDuration, string> = {
   whole: '𝅝',
@@ -114,11 +142,24 @@ function sameTarget(a: NoteTarget, b: NoteTarget): boolean {
   return a.measureNumber === b.measureNumber && a.noteIndex === b.noteIndex;
 }
 
-const AUTO_RECOGNIZE_DELAY_MS = 650;
+const AUTO_SLOW_DELAY_MS = 2400;
+const MULTI_TOUCH_INK_ABORT_MS = 280;
+const MULTI_TOUCH_TAP_MAX_MS = 320;
+const MULTI_TOUCH_TAP_MAX_PX = 18;
+const INK_COMMIT_MODE_ORDER: InkCommitMode[] = ['measure-change', 'manual', 'auto-slow'];
+
+interface TrackedPointer {
+  startX: number;
+  startY: number;
+  x: number;
+  y: number;
+  t: number;
+}
 
 export const ScoreEditorCanvasOverlay: React.FC<ScoreEditorCanvasOverlayProps> = ({
   lang,
   containerRef,
+  scrollContainerRef,
   osmdRef,
   xml,
   renderVersion,
@@ -136,6 +177,11 @@ export const ScoreEditorCanvasOverlay: React.FC<ScoreEditorCanvasOverlayProps> =
   onActiveMeasureChange,
   onApplyXml,
   onUndo,
+  onRedo,
+  onAccidentalConsumed,
+  onSelectNoteSeek,
+  onBatchGroupSubdivision,
+  onApplyHairpin,
   onPreviewMidi,
 }) => {
   const overlayRef = useRef<HTMLDivElement | null>(null);
@@ -153,17 +199,39 @@ export const ScoreEditorCanvasOverlay: React.FC<ScoreEditorCanvasOverlayProps> =
     originHit: RenderedNoteHit;
     stepDelta: number;
   } | null>(null);
+  const [durPopoverOpen, setDurPopoverOpen] = useState(false);
 
   // Direct handwriting ink states
   const inkStrokesRef = useRef<InkStroke[]>([]);
+  const inkMeasureRef = useRef<number | null>(null);
   const inkDrawingRef = useRef(false);
   const inkTimerRef = useRef<number | null>(null);
-  const [hasInk, setHasInk] = useState(false);
+  const [inkStrokeCount, setInkStrokeCount] = useState(0);
+  const [inkCommitMode, setInkCommitMode] = useState<InkCommitMode>('measure-change');
+  const inkCommitModeRef = useRef<InkCommitMode>(inkCommitMode);
+  inkCommitModeRef.current = inkCommitMode;
   const [activeInkStaff, setActiveInkStaff] = useState<MeasureStaffGeometry | null>(null);
   const [inkToast, setInkToast] = useState<{ label: string; applied: boolean } | null>(null);
   const toastTimerRef = useRef<number | null>(null);
 
-  // Pointer refs
+  // Multi-touch guard refs (shared across manual, select, and handwriting)
+  const activePointersRef = useRef<Map<number, TrackedPointer>>(new Map());
+  const multiTouchLockRef = useRef(false);
+  const multiTouchStateRef = useRef<{
+    maxTouches: number;
+    startTime: number;
+    lastMidX: number | null;
+    lastMidY: number | null;
+    maxMovePx: number;
+  }>({
+    maxTouches: 0,
+    startTime: 0,
+    lastMidX: null,
+    lastMidY: null,
+    maxMovePx: 0,
+  });
+
+  // Single-pointer interaction refs
   const activePointerIdRef = useRef<number | null>(null);
   const lastPreviewMidiRef = useRef<number | null>(null);
   const manualDownRef = useRef(false);
@@ -213,24 +281,43 @@ export const ScoreEditorCanvasOverlay: React.FC<ScoreEditorCanvasOverlayProps> =
     return () => window.removeEventListener('resize', onResize);
   }, [refreshGeometry]);
 
-  // Clear stale ghosts/marquee when switching modes
+  // Clear stale ghosts/marquee/popovers when switching modes
   useEffect(() => {
     setGhost(null);
     setDragActive(false);
     setMarquee(null);
     setPitchDragGhost(null);
+    setDurPopoverOpen(false);
     manualDownRef.current = false;
     selectDragRef.current = null;
+    activePointerIdRef.current = null;
+    activePointersRef.current.clear();
+    multiTouchLockRef.current = false;
+    multiTouchStateRef.current = {
+      maxTouches: 0,
+      startTime: 0,
+      lastMidX: null,
+      lastMidY: null,
+      maxMovePx: 0,
+    };
     if (mode !== 'handwriting') {
       if (inkTimerRef.current !== null) {
         window.clearTimeout(inkTimerRef.current);
         inkTimerRef.current = null;
       }
+      inkDrawingRef.current = false;
       inkStrokesRef.current = [];
-      setHasInk(false);
+      inkMeasureRef.current = null;
+      setInkStrokeCount(0);
       setActiveInkStaff(null);
     }
   }, [mode]);
+
+  useEffect(() => {
+    if (selectedTargets.length === 0) {
+      setDurPopoverOpen(false);
+    }
+  }, [selectedTargets.length]);
 
   useEffect(() => {
     return () => {
@@ -270,235 +357,6 @@ export const ScoreEditorCanvasOverlay: React.FC<ScoreEditorCanvasOverlayProps> =
       toastTimerRef.current = null;
     }, 3200);
   }, []);
-
-  // ---------- MANUAL MODE POINTER HANDLERS ----------
-  const handleManualMove = (e: React.PointerEvent<HTMLDivElement>) => {
-    if (!geom) return;
-    const pt = toLocalCoords(e.clientX, e.clientY);
-    const placement = resolvePointerPlacement(geom, pt.x, pt.y, chordMode, isRest);
-    setGhost(placement);
-    if (placement) {
-      onActiveMeasureChange?.(placement.measureNumber);
-      if (manualDownRef.current && !isRest) {
-        triggerPreviewOnce(pitchToMidi(placement.step, placement.octave, accidental));
-      }
-    }
-  };
-
-  const handleManualDown = (e: React.PointerEvent<HTMLDivElement>) => {
-    if (e.button !== 0 && e.pointerType === 'mouse') return;
-    if (!geom) return;
-    e.preventDefault();
-    e.stopPropagation();
-    activePointerIdRef.current = e.pointerId;
-    manualDownRef.current = true;
-    lastPreviewMidiRef.current = null;
-    setDragActive(true);
-    try {
-      e.currentTarget.setPointerCapture(e.pointerId);
-    } catch {
-      // ignore
-    }
-    const pt = toLocalCoords(e.clientX, e.clientY);
-    const placement = resolvePointerPlacement(geom, pt.x, pt.y, chordMode, isRest);
-    setGhost(placement);
-    if (placement) {
-      onActiveMeasureChange?.(placement.measureNumber);
-      if (!isRest) {
-        triggerPreviewOnce(pitchToMidi(placement.step, placement.octave, accidental));
-      }
-    }
-  };
-
-  const handleManualUp = (e: React.PointerEvent<HTMLDivElement>) => {
-    if (activePointerIdRef.current !== null && e.pointerId !== activePointerIdRef.current) return;
-    const wasDown = manualDownRef.current;
-    manualDownRef.current = false;
-    activePointerIdRef.current = null;
-    setDragActive(false);
-    lastPreviewMidiRef.current = null;
-    if (!wasDown || !geom) return;
-
-    const pt = toLocalCoords(e.clientX, e.clientY);
-    const placement = resolvePointerPlacement(geom, pt.x, pt.y, chordMode, isRest);
-    if (!placement) {
-      setGhost(null);
-      return;
-    }
-
-    const nextXml = insertNoteSmart(xml, placement.measureNumber, {
-      staff: placement.staff,
-      step: placement.step,
-      octave: placement.octave,
-      alter: accidental,
-      durationType: duration,
-      dots,
-      isRest,
-      isTriplet: tripletMode,
-      placementKind: placement.placementKind,
-      chordTargetNoteIndex:
-        placement.placementKind === 'chord' ? placement.chordTargetNoteIndex : undefined,
-      atNoteIndex:
-        placement.placementKind === 'single' ? placement.insertAtNoteIndex : undefined,
-    });
-    if (!isRest) {
-      onPreviewMidi(pitchToMidi(placement.step, placement.octave, accidental));
-    }
-    onActiveMeasureChange?.(placement.measureNumber);
-    onApplyXml(nextXml);
-    if (e.pointerType === 'touch') {
-      setGhost(null);
-    }
-  };
-
-  const handleManualCancel = () => {
-    manualDownRef.current = false;
-    activePointerIdRef.current = null;
-    setDragActive(false);
-    lastPreviewMidiRef.current = null;
-    setGhost(null);
-  };
-
-  // ---------- SELECT & MARQUEE MODE HANDLERS ----------
-  const handleSelectDown = (e: React.PointerEvent<HTMLDivElement>) => {
-    if (e.button !== 0 && e.pointerType === 'mouse') return;
-    if (!geom) return;
-    e.preventDefault();
-    e.stopPropagation();
-    setPitchDragGhost(null);
-    setMarquee(null);
-    activePointerIdRef.current = e.pointerId;
-    lastPreviewMidiRef.current = null;
-    try {
-      e.currentTarget.setPointerCapture(e.pointerId);
-    } catch {
-      // ignore
-    }
-    const pt = toLocalCoords(e.clientX, e.clientY);
-    const hit = findNearestNoteHit(geom, pt.x, pt.y, 18);
-
-    if (hit) {
-      const target: NoteTarget = { measureNumber: hit.measureNumber, noteIndex: hit.noteIndex };
-      const alreadySelected = selectedTargets.some((st) => sameTarget(st, target));
-      if (!alreadySelected) {
-        if (e.shiftKey) {
-          onSelectedTargetsChange([...selectedTargets, target]);
-        } else {
-          onSelectedTargetsChange([target]);
-        }
-      }
-      onActiveMeasureChange?.(hit.measureNumber);
-      if (!hit.isRest && hit.step && hit.octave !== undefined) {
-        onPreviewMidi(pitchToMidi(hit.step, hit.octave, hit.alter ?? 0));
-      }
-      selectDragRef.current = {
-        kind: 'pitch',
-        originHit: hit,
-        startX: pt.x,
-        startY: pt.y,
-        lastStepDelta: 0,
-        moved: false,
-      };
-    } else {
-      setPitchDragGhost(null);
-      selectDragRef.current = {
-        kind: 'marquee',
-        startX: pt.x,
-        startY: pt.y,
-      };
-      setMarquee({ x1: pt.x, y1: pt.y, x2: pt.x, y2: pt.y });
-    }
-  };
-
-  const handleSelectMove = (e: React.PointerEvent<HTMLDivElement>) => {
-    const st = selectDragRef.current;
-    if (!st || !geom) return;
-    const pt = toLocalCoords(e.clientX, e.clientY);
-
-    if (st.kind === 'marquee') {
-      setMarquee({ x1: st.startX, y1: st.startY, x2: pt.x, y2: pt.y });
-      return;
-    }
-
-    if (st.originHit.isRest) return;
-    const dy = st.startY - pt.y;
-    if (!st.moved && Math.abs(dy) < 5) return;
-    st.moved = true;
-
-    const placement = resolvePointerPlacement(geom, st.originHit.x, pt.y, 'single', false);
-    if (!placement) return;
-
-    const diatonicIndex = (s: string, o: number) => {
-      const idx = ['C', 'D', 'E', 'F', 'G', 'A', 'B'].indexOf(s.toUpperCase());
-      return o * 7 + (idx >= 0 ? idx : 0);
-    };
-    const origIdx = diatonicIndex(st.originHit.step ?? 'C', st.originHit.octave ?? 4);
-    const nextIdx = diatonicIndex(placement.step, placement.octave);
-    const stepDelta = nextIdx - origIdx;
-    st.lastStepDelta = stepDelta;
-
-    setPitchDragGhost({
-      ghost: {
-        ...placement,
-        snapX: st.originHit.x,
-      },
-      originHit: st.originHit,
-      stepDelta,
-    });
-    triggerPreviewOnce(pitchToMidi(placement.step, placement.octave, st.originHit.alter ?? 0));
-  };
-
-  const handleSelectUp = (e: React.PointerEvent<HTMLDivElement>) => {
-    if (activePointerIdRef.current !== null && e.pointerId !== activePointerIdRef.current) return;
-    const st = selectDragRef.current;
-    selectDragRef.current = null;
-    activePointerIdRef.current = null;
-    lastPreviewMidiRef.current = null;
-    setPitchDragGhost(null);
-    setMarquee(null);
-    try {
-      if (e.currentTarget.hasPointerCapture(e.pointerId)) {
-        e.currentTarget.releasePointerCapture(e.pointerId);
-      }
-    } catch {
-      // ignore
-    }
-    if (!st || !geom) return;
-
-    if (st.kind === 'marquee') {
-      const pt = toLocalCoords(e.clientX, e.clientY);
-      const dist = Math.hypot(pt.x - st.startX, pt.y - st.startY);
-      if (dist < 6) {
-        onSelectedTargetsChange([]);
-      } else {
-        const hits = findNotesInMarquee(geom, {
-          x1: st.startX,
-          y1: st.startY,
-          x2: pt.x,
-          y2: pt.y,
-        });
-        onSelectedTargetsChange(
-          hits.map((h) => ({ measureNumber: h.measureNumber, noteIndex: h.noteIndex }))
-        );
-        if (hits.length > 0) {
-          onActiveMeasureChange?.(hits[0].measureNumber);
-        }
-      }
-      return;
-    }
-
-    if (st.moved && st.lastStepDelta !== 0) {
-      const originTarget: NoteTarget = {
-        measureNumber: st.originHit.measureNumber,
-        noteIndex: st.originHit.noteIndex,
-      };
-      const targets = selectedTargets.some((tItem) => sameTarget(tItem, originTarget))
-        ? selectedTargets
-        : [originTarget];
-      const nextXml = batchModifyNotes(xml, targets, { stepDelta: st.lastStepDelta });
-      onApplyXml(nextXml);
-    }
-  };
 
   // ---------- DIRECT HANDWRITING INK CANVAS ----------
   const redrawInk = useCallback(() => {
@@ -576,7 +434,9 @@ export const ScoreEditorCanvasOverlay: React.FC<ScoreEditorCanvasOverlayProps> =
       inkTimerRef.current = null;
     }
     inkStrokesRef.current = [];
-    setHasInk(false);
+    inkMeasureRef.current = null;
+    inkDrawingRef.current = false;
+    setInkStrokeCount(0);
     setActiveInkStaff(null);
     const canvas = inkCanvasRef.current;
     if (canvas) {
@@ -584,6 +444,442 @@ export const ScoreEditorCanvasOverlay: React.FC<ScoreEditorCanvasOverlayProps> =
       ctx?.clearRect(0, 0, canvas.width, canvas.height);
     }
   }, []);
+
+  // ---------- MULTI-TOUCH GUARD (2-finger pan/undo, 3-finger redo, abort single-finger) ----------
+  const getFirstTwoMidpoint = useCallback((): { x: number; y: number } | null => {
+    const iter = activePointersRef.current.values();
+    const a = iter.next().value;
+    const b = iter.next().value;
+    if (!a || !b) return null;
+    return { x: (a.x + b.x) / 2, y: (a.y + b.y) / 2 };
+  }, []);
+
+  const abortActiveSingleTouch = useCallback(() => {
+    manualDownRef.current = false;
+    activePointerIdRef.current = null;
+    lastPreviewMidiRef.current = null;
+    setDragActive(false);
+    setGhost(null);
+
+    selectDragRef.current = null;
+    setMarquee(null);
+    setPitchDragGhost(null);
+
+    // Pop any handwriting stroke started within the last 280ms so pinch/scroll never commits stray ink
+    if (inkDrawingRef.current || inkStrokesRef.current.length > 0) {
+      const now = Date.now();
+      let popped = false;
+      while (inkStrokesRef.current.length > 0) {
+        const lastStroke = inkStrokesRef.current[inkStrokesRef.current.length - 1];
+        const startedAt = lastStroke[0]?.t ?? 0;
+        if (now - startedAt <= MULTI_TOUCH_INK_ABORT_MS) {
+          inkStrokesRef.current.pop();
+          popped = true;
+        } else {
+          break;
+        }
+      }
+      inkDrawingRef.current = false;
+      if (inkTimerRef.current !== null) {
+        window.clearTimeout(inkTimerRef.current);
+        inkTimerRef.current = null;
+      }
+      if (popped) {
+        const nextCount = inkStrokesRef.current.length;
+        setInkStrokeCount(nextCount);
+        if (nextCount === 0) {
+          inkMeasureRef.current = null;
+          setActiveInkStaff(null);
+        }
+        redrawInk();
+      }
+    }
+  }, [redrawInk]);
+
+  const trackPointerDown = useCallback(
+    (e: React.PointerEvent): boolean => {
+      const now = Date.now();
+      const map = activePointersRef.current;
+      map.set(e.pointerId, {
+        startX: e.clientX,
+        startY: e.clientY,
+        x: e.clientX,
+        y: e.clientY,
+        t: now,
+      });
+
+      const mt = multiTouchStateRef.current;
+      if (map.size === 1 && !multiTouchLockRef.current) {
+        mt.maxTouches = 1;
+        mt.startTime = now;
+        mt.lastMidX = null;
+        mt.lastMidY = null;
+        mt.maxMovePx = 0;
+        return false;
+      }
+
+      if (map.size >= 2) {
+        mt.maxTouches = Math.max(mt.maxTouches, map.size);
+        if (!multiTouchLockRef.current) {
+          let earliest = now;
+          for (const p of map.values()) {
+            if (p.t < earliest) earliest = p.t;
+          }
+          mt.startTime = earliest;
+          multiTouchLockRef.current = true;
+          abortActiveSingleTouch();
+        }
+        const mid = getFirstTwoMidpoint();
+        mt.lastMidX = mid?.x ?? null;
+        mt.lastMidY = mid?.y ?? null;
+        return true;
+      }
+
+      return multiTouchLockRef.current;
+    },
+    [abortActiveSingleTouch, getFirstTwoMidpoint]
+  );
+
+  const trackPointerMove = useCallback(
+    (e: React.PointerEvent): boolean => {
+      const map = activePointersRef.current;
+      const entry = map.get(e.pointerId);
+      if (entry) {
+        entry.x = e.clientX;
+        entry.y = e.clientY;
+        const moved = Math.hypot(entry.x - entry.startX, entry.y - entry.startY);
+        if (moved > multiTouchStateRef.current.maxMovePx) {
+          multiTouchStateRef.current.maxMovePx = moved;
+        }
+      }
+
+      if (multiTouchLockRef.current) {
+        const mt = multiTouchStateRef.current;
+        if (map.size === 2) {
+          const mid = getFirstTwoMidpoint();
+          if (mid && mt.lastMidX !== null && mt.lastMidY !== null) {
+            const dx = mid.x - mt.lastMidX;
+            const dy = mid.y - mt.lastMidY;
+            const scrollEl = scrollContainerRef?.current;
+            if (scrollEl && (dx !== 0 || dy !== 0)) {
+              scrollEl.scrollLeft -= dx;
+              scrollEl.scrollTop -= dy;
+            }
+          }
+          mt.lastMidX = mid?.x ?? null;
+          mt.lastMidY = mid?.y ?? null;
+        } else {
+          mt.lastMidX = null;
+          mt.lastMidY = null;
+        }
+        return true;
+      }
+      return false;
+    },
+    [getFirstTwoMidpoint, scrollContainerRef]
+  );
+
+  const trackPointerEnd = useCallback(
+    (e: React.PointerEvent, allowTapGesture: boolean): boolean => {
+      const map = activePointersRef.current;
+      const entry = map.get(e.pointerId);
+      if (entry) {
+        const moved = Math.hypot(e.clientX - entry.startX, e.clientY - entry.startY);
+        if (moved > multiTouchStateRef.current.maxMovePx) {
+          multiTouchStateRef.current.maxMovePx = moved;
+        }
+        map.delete(e.pointerId);
+      }
+
+      const mt = multiTouchStateRef.current;
+      if (map.size === 2) {
+        const mid = getFirstTwoMidpoint();
+        mt.lastMidX = mid?.x ?? null;
+        mt.lastMidY = mid?.y ?? null;
+      } else {
+        mt.lastMidX = null;
+        mt.lastMidY = null;
+      }
+
+      const wasLocked = multiTouchLockRef.current;
+      if (map.size === 0) {
+        const elapsed = Date.now() - mt.startTime;
+        const maxTouches = mt.maxTouches;
+        const maxMovePx = mt.maxMovePx;
+        multiTouchLockRef.current = false;
+        mt.maxTouches = 0;
+        mt.startTime = 0;
+        mt.lastMidX = null;
+        mt.lastMidY = null;
+        mt.maxMovePx = 0;
+
+        if (wasLocked && allowTapGesture && elapsed < MULTI_TOUCH_TAP_MAX_MS && maxMovePx < MULTI_TOUCH_TAP_MAX_PX) {
+          if (maxTouches === 2) {
+            onUndo();
+            showToast(t(lang, 'editor.undoToast'), false);
+          } else if (maxTouches === 3 && onRedo) {
+            onRedo();
+            showToast(t(lang, 'editor.redoToast'), false);
+          }
+        }
+      }
+      return wasLocked;
+    },
+    [getFirstTwoMidpoint, lang, onRedo, onUndo, showToast]
+  );
+
+  // ---------- MANUAL MODE POINTER HANDLERS ----------
+  const handleManualMove = (e: React.PointerEvent<HTMLDivElement>) => {
+    if (trackPointerMove(e)) return;
+    if (!geom) return;
+    const pt = toLocalCoords(e.clientX, e.clientY);
+    const placement = resolvePointerPlacement(geom, pt.x, pt.y, chordMode, isRest);
+    setGhost(placement);
+    if (placement) {
+      onActiveMeasureChange?.(placement.measureNumber);
+      if (manualDownRef.current && !isRest) {
+        triggerPreviewOnce(pitchToMidi(placement.step, placement.octave, accidental));
+      }
+    }
+  };
+
+  const handleManualDown = (e: React.PointerEvent<HTMLDivElement>) => {
+    if (e.button !== 0 && e.pointerType === 'mouse') return;
+    if (!geom) return;
+    e.preventDefault();
+    e.stopPropagation();
+    try {
+      e.currentTarget.setPointerCapture(e.pointerId);
+    } catch {
+      // ignore
+    }
+    if (trackPointerDown(e)) return;
+    activePointerIdRef.current = e.pointerId;
+    manualDownRef.current = true;
+    lastPreviewMidiRef.current = null;
+    setDragActive(true);
+    const pt = toLocalCoords(e.clientX, e.clientY);
+    const placement = resolvePointerPlacement(geom, pt.x, pt.y, chordMode, isRest);
+    setGhost(placement);
+    if (placement) {
+      onActiveMeasureChange?.(placement.measureNumber);
+      if (!isRest) {
+        triggerPreviewOnce(pitchToMidi(placement.step, placement.octave, accidental));
+      }
+    }
+  };
+
+  const handleManualUp = (e: React.PointerEvent<HTMLDivElement>) => {
+    try {
+      if (e.currentTarget.hasPointerCapture(e.pointerId)) {
+        e.currentTarget.releasePointerCapture(e.pointerId);
+      }
+    } catch {
+      // ignore
+    }
+    if (trackPointerEnd(e, true)) return;
+    if (activePointerIdRef.current !== null && e.pointerId !== activePointerIdRef.current) return;
+    const wasDown = manualDownRef.current;
+    manualDownRef.current = false;
+    activePointerIdRef.current = null;
+    setDragActive(false);
+    lastPreviewMidiRef.current = null;
+    if (!wasDown || !geom) return;
+
+    const pt = toLocalCoords(e.clientX, e.clientY);
+    const placement = resolvePointerPlacement(geom, pt.x, pt.y, chordMode, isRest);
+    if (!placement) {
+      setGhost(null);
+      return;
+    }
+
+    const nextXml = insertNoteSmart(xml, placement.measureNumber, {
+      staff: placement.staff,
+      step: placement.step,
+      octave: placement.octave,
+      alter: accidental,
+      durationType: duration,
+      dots,
+      isRest,
+      isTriplet: tripletMode,
+      placementKind: placement.placementKind,
+      chordTargetNoteIndex:
+        placement.placementKind === 'chord' ? placement.chordTargetNoteIndex : undefined,
+      atNoteIndex:
+        placement.placementKind === 'single' ? placement.insertAtNoteIndex : undefined,
+    });
+    if (!isRest) {
+      onPreviewMidi(pitchToMidi(placement.step, placement.octave, accidental));
+      onAccidentalConsumed?.();
+    }
+    onActiveMeasureChange?.(placement.measureNumber);
+    onApplyXml(nextXml);
+    if (e.pointerType === 'touch') {
+      setGhost(null);
+    }
+  };
+
+  const handleManualCancel = (e: React.PointerEvent<HTMLDivElement>) => {
+    trackPointerEnd(e, false);
+    manualDownRef.current = false;
+    activePointerIdRef.current = null;
+    setDragActive(false);
+    lastPreviewMidiRef.current = null;
+    setGhost(null);
+  };
+
+  // ---------- SELECT & MARQUEE MODE HANDLERS ----------
+  const handleSelectDown = (e: React.PointerEvent<HTMLDivElement>) => {
+    if (e.button !== 0 && e.pointerType === 'mouse') return;
+    if (!geom) return;
+    e.preventDefault();
+    e.stopPropagation();
+    try {
+      e.currentTarget.setPointerCapture(e.pointerId);
+    } catch {
+      // ignore
+    }
+    if (trackPointerDown(e)) return;
+    setPitchDragGhost(null);
+    setMarquee(null);
+    activePointerIdRef.current = e.pointerId;
+    lastPreviewMidiRef.current = null;
+    const pt = toLocalCoords(e.clientX, e.clientY);
+    const hit = findNearestNoteHit(geom, pt.x, pt.y, 18);
+
+    if (hit) {
+      const target: NoteTarget = { measureNumber: hit.measureNumber, noteIndex: hit.noteIndex };
+      const alreadySelected = selectedTargets.some((st) => sameTarget(st, target));
+      if (!alreadySelected) {
+        if (e.shiftKey) {
+          onSelectedTargetsChange([...selectedTargets, target]);
+        } else {
+          onSelectedTargetsChange([target]);
+        }
+      }
+      onActiveMeasureChange?.(hit.measureNumber);
+      onSelectNoteSeek?.(hit.measureNumber, hit.noteIndex);
+      if (!hit.isRest && hit.step && hit.octave !== undefined) {
+        onPreviewMidi(pitchToMidi(hit.step, hit.octave, hit.alter ?? 0));
+      }
+      selectDragRef.current = {
+        kind: 'pitch',
+        originHit: hit,
+        startX: pt.x,
+        startY: pt.y,
+        lastStepDelta: 0,
+        moved: false,
+      };
+    } else {
+      setPitchDragGhost(null);
+      selectDragRef.current = {
+        kind: 'marquee',
+        startX: pt.x,
+        startY: pt.y,
+      };
+      setMarquee({ x1: pt.x, y1: pt.y, x2: pt.x, y2: pt.y });
+    }
+  };
+
+  const handleSelectMove = (e: React.PointerEvent<HTMLDivElement>) => {
+    if (trackPointerMove(e)) return;
+    const st = selectDragRef.current;
+    if (!st || !geom) return;
+    const pt = toLocalCoords(e.clientX, e.clientY);
+
+    if (st.kind === 'marquee') {
+      setMarquee({ x1: st.startX, y1: st.startY, x2: pt.x, y2: pt.y });
+      return;
+    }
+
+    if (st.originHit.isRest) return;
+    const dy = st.startY - pt.y;
+    if (!st.moved && Math.abs(dy) < 5) return;
+    st.moved = true;
+
+    const placement = resolvePointerPlacement(geom, st.originHit.x, pt.y, 'single', false);
+    if (!placement) return;
+
+    const diatonicIndex = (s: string, o: number) => {
+      const idx = ['C', 'D', 'E', 'F', 'G', 'A', 'B'].indexOf(s.toUpperCase());
+      return o * 7 + (idx >= 0 ? idx : 0);
+    };
+    const origIdx = diatonicIndex(st.originHit.step ?? 'C', st.originHit.octave ?? 4);
+    const nextIdx = diatonicIndex(placement.step, placement.octave);
+    const stepDelta = nextIdx - origIdx;
+    st.lastStepDelta = stepDelta;
+
+    setPitchDragGhost({
+      ghost: {
+        ...placement,
+        snapX: st.originHit.x,
+      },
+      originHit: st.originHit,
+      stepDelta,
+    });
+    triggerPreviewOnce(pitchToMidi(placement.step, placement.octave, st.originHit.alter ?? 0));
+  };
+
+  const handleSelectUp = (e: React.PointerEvent<HTMLDivElement>) => {
+    try {
+      if (e.currentTarget.hasPointerCapture(e.pointerId)) {
+        e.currentTarget.releasePointerCapture(e.pointerId);
+      }
+    } catch {
+      // ignore
+    }
+    if (trackPointerEnd(e, true)) return;
+    if (activePointerIdRef.current !== null && e.pointerId !== activePointerIdRef.current) return;
+    const st = selectDragRef.current;
+    selectDragRef.current = null;
+    activePointerIdRef.current = null;
+    lastPreviewMidiRef.current = null;
+    setPitchDragGhost(null);
+    setMarquee(null);
+    if (!st || !geom) return;
+
+    if (st.kind === 'marquee') {
+      const pt = toLocalCoords(e.clientX, e.clientY);
+      const dist = Math.hypot(pt.x - st.startX, pt.y - st.startY);
+      if (dist < 6) {
+        onSelectedTargetsChange([]);
+      } else {
+        const hits = findNotesInMarquee(geom, {
+          x1: st.startX,
+          y1: st.startY,
+          x2: pt.x,
+          y2: pt.y,
+        });
+        onSelectedTargetsChange(
+          hits.map((h) => ({ measureNumber: h.measureNumber, noteIndex: h.noteIndex }))
+        );
+        if (hits.length > 0) {
+          onActiveMeasureChange?.(hits[0].measureNumber);
+        }
+      }
+      return;
+    }
+
+    if (st.moved && st.lastStepDelta !== 0) {
+      const originTarget: NoteTarget = {
+        measureNumber: st.originHit.measureNumber,
+        noteIndex: st.originHit.noteIndex,
+      };
+      const targets = selectedTargets.some((tItem) => sameTarget(tItem, originTarget))
+        ? selectedTargets
+        : [originTarget];
+      const nextXml = batchModifyNotes(xml, targets, { stepDelta: st.lastStepDelta });
+      onApplyXml(nextXml);
+    }
+  };
+
+  const handleSelectCancel = (e: React.PointerEvent<HTMLDivElement>) => {
+    trackPointerEnd(e, false);
+    selectDragRef.current = null;
+    activePointerIdRef.current = null;
+    setMarquee(null);
+    setPitchDragGhost(null);
+  };
 
   const commitInkActions = useCallback(
     (actions: DirectInkAction[]) => {
@@ -595,6 +891,7 @@ export const ScoreEditorCanvasOverlay: React.FC<ScoreEditorCanvasOverlayProps> =
 
       let nextXml = xml;
       let changed = false;
+      let appliedViaCallback = false;
       const labels: string[] = [];
       let previewMidi: number | null = null;
 
@@ -608,6 +905,35 @@ export const ScoreEditorCanvasOverlay: React.FC<ScoreEditorCanvasOverlayProps> =
         } else if (act.kind === 'slur') {
           nextXml = addSlurBetweenNotes(nextXml, act.from, act.to);
           changed = true;
+        } else if (act.kind === 'accidental') {
+          nextXml = batchModifyNotes(nextXml, [act.target], { alter: act.alter });
+          changed = true;
+          onActiveMeasureChange?.(act.target.measureNumber);
+        } else if (act.kind === 'beam') {
+          if (act.targets.length > 0) {
+            nextXml = groupNotesIntoSubdivision(
+              nextXml,
+              act.targets,
+              act.durationType,
+              act.isTriplet
+            );
+            changed = true;
+            onActiveMeasureChange?.(act.targets[0].measureNumber);
+          }
+        } else if (act.kind === 'hairpin') {
+          if (!changed && actions.length === 1 && onApplyHairpin) {
+            onApplyHairpin(act.hairpinType, act.startMeasure, act.endMeasure);
+            appliedViaCallback = true;
+          } else {
+            nextXml = insertMultiMeasureHairpin(
+              nextXml,
+              act.startMeasure,
+              Math.max(1, act.endMeasure - act.startMeasure + 1),
+              act.hairpinType
+            );
+            changed = true;
+          }
+          onActiveMeasureChange?.(act.startMeasure);
         } else if (act.kind === 'insert') {
           const effAlter = act.alter ?? (act.isRest ? null : accidental);
           nextXml = insertNoteSmart(nextXml, act.measureNumber, {
@@ -618,6 +944,7 @@ export const ScoreEditorCanvasOverlay: React.FC<ScoreEditorCanvasOverlayProps> =
             durationType: act.durationType,
             dots: act.dotted ? 1 : 0,
             isRest: act.isRest,
+            isTriplet: act.isTriplet,
             placementKind: act.placementKind,
             chordTargetNoteIndex: act.chordTargetNoteIndex,
             atNoteIndex: act.atNoteIndex,
@@ -641,6 +968,7 @@ export const ScoreEditorCanvasOverlay: React.FC<ScoreEditorCanvasOverlayProps> =
               durationType: act.durationType,
               dots: act.dotted ? 1 : 0,
               isRest: false,
+              isTriplet: act.isTriplet,
               placementKind: useChord ? 'chord' : 'single',
               chordTargetNoteIndex: useChord ? chordAnchorIdx : undefined,
               atNoteIndex: !useChord ? act.atNoteIndex : undefined,
@@ -673,7 +1001,9 @@ export const ScoreEditorCanvasOverlay: React.FC<ScoreEditorCanvasOverlayProps> =
         }
       }
 
-      if (changed && nextXml !== xml) {
+      if (appliedViaCallback) {
+        showToast(labels.join(' · ') || t(lang, 'editor.inkRecognized'), true);
+      } else if (changed && nextXml !== xml) {
         if (previewMidi !== null) onPreviewMidi(previewMidi);
         onApplyXml(nextXml);
         showToast(labels.join(' · ') || t(lang, 'editor.inkRecognized'), true);
@@ -682,7 +1012,17 @@ export const ScoreEditorCanvasOverlay: React.FC<ScoreEditorCanvasOverlayProps> =
       }
       clearInk();
     },
-    [accidental, clearInk, lang, onActiveMeasureChange, onApplyXml, onPreviewMidi, showToast, xml]
+    [
+      accidental,
+      clearInk,
+      lang,
+      onActiveMeasureChange,
+      onApplyHairpin,
+      onApplyXml,
+      onPreviewMidi,
+      showToast,
+      xml,
+    ]
   );
 
   const runInkRecognition = useCallback(() => {
@@ -695,41 +1035,101 @@ export const ScoreEditorCanvasOverlay: React.FC<ScoreEditorCanvasOverlayProps> =
     commitInkActions(actions);
   }, [commitInkActions, geom]);
 
-  const handleInkDown = (e: React.PointerEvent<HTMLCanvasElement>) => {
-    if (e.button !== 0 && e.pointerType === 'mouse') return;
-    e.preventDefault();
-    e.stopPropagation();
+  const undoLastInkStroke = useCallback(() => {
     if (inkTimerRef.current !== null) {
       window.clearTimeout(inkTimerRef.current);
       inkTimerRef.current = null;
     }
+    if (inkStrokesRef.current.length === 0) return;
+    inkStrokesRef.current.pop();
+    const count = inkStrokesRef.current.length;
+    setInkStrokeCount(count);
+    if (count === 0) {
+      inkMeasureRef.current = null;
+      setActiveInkStaff(null);
+    }
+    redrawInk();
+    if (count > 0 && inkCommitMode === 'auto-slow') {
+      inkTimerRef.current = window.setTimeout(() => {
+        inkTimerRef.current = null;
+        if (inkCommitModeRef.current === 'auto-slow') {
+          runInkRecognition();
+        }
+      }, AUTO_SLOW_DELAY_MS);
+    }
+  }, [inkCommitMode, redrawInk, runInkRecognition]);
+
+  const cycleInkCommitMode = useCallback(() => {
+    if (inkTimerRef.current !== null) {
+      window.clearTimeout(inkTimerRef.current);
+      inkTimerRef.current = null;
+    }
+    const idx = INK_COMMIT_MODE_ORDER.indexOf(inkCommitMode);
+    const next = INK_COMMIT_MODE_ORDER[(idx + 1) % INK_COMMIT_MODE_ORDER.length];
+    inkCommitModeRef.current = next;
+    setInkCommitMode(next);
+    if (next === 'auto-slow' && inkStrokesRef.current.length > 0) {
+      inkTimerRef.current = window.setTimeout(() => {
+        inkTimerRef.current = null;
+        if (inkCommitModeRef.current === 'auto-slow') {
+          runInkRecognition();
+        }
+      }, AUTO_SLOW_DELAY_MS);
+    }
+  }, [inkCommitMode, runInkRecognition]);
+
+  const handleInkDown = (e: React.PointerEvent<HTMLCanvasElement>) => {
+    if (e.button !== 0 && e.pointerType === 'mouse') return;
+    e.preventDefault();
+    e.stopPropagation();
     try {
       e.currentTarget.setPointerCapture(e.pointerId);
     } catch {
       // ignore
     }
+    if (trackPointerDown(e)) return;
+
+    if (inkTimerRef.current !== null) {
+      window.clearTimeout(inkTimerRef.current);
+      inkTimerRef.current = null;
+    }
+
     const pt = toLocalCoords(e.clientX, e.clientY);
+    const hitStaff = geom
+      ? geom.measures.find(
+          (m) =>
+            pt.x >= m.x - 12 &&
+            pt.x <= m.x + m.width + 12 &&
+            pt.y >= m.staffTopY - m.lineSpacing * 3.5 &&
+            pt.y <= m.staffBottomY + m.lineSpacing * 3.5
+        )
+      : undefined;
+
+    // In 'measure-change' batch mode, starting a stroke in a different measure commits the previous measure first
+    if (
+      inkCommitMode === 'measure-change' &&
+      inkStrokesRef.current.length > 0 &&
+      inkMeasureRef.current !== null &&
+      hitStaff &&
+      hitStaff.measureNumber !== inkMeasureRef.current
+    ) {
+      runInkRecognition();
+    }
+
     inkDrawingRef.current = true;
     inkStrokesRef.current.push([{ x: pt.x, y: pt.y, t: Date.now() }]);
-    setHasInk(true);
+    setInkStrokeCount(inkStrokesRef.current.length);
 
-    if (geom) {
-      const hitStaff = geom.measures.find(
-        (m) =>
-          pt.x >= m.x - 12 &&
-          pt.x <= m.x + m.width + 12 &&
-          pt.y >= m.staffTopY - m.lineSpacing * 3.5 &&
-          pt.y <= m.staffBottomY + m.lineSpacing * 3.5
-      );
-      if (hitStaff) {
-        setActiveInkStaff(hitStaff);
-        onActiveMeasureChange?.(hitStaff.measureNumber);
-      }
+    if (hitStaff) {
+      inkMeasureRef.current = hitStaff.measureNumber;
+      setActiveInkStaff(hitStaff);
+      onActiveMeasureChange?.(hitStaff.measureNumber);
     }
     redrawInk();
   };
 
   const handleInkMove = (e: React.PointerEvent<HTMLCanvasElement>) => {
+    if (trackPointerMove(e)) return;
     if (!inkDrawingRef.current) return;
     e.preventDefault();
     const pt = toLocalCoords(e.clientX, e.clientY);
@@ -740,13 +1140,31 @@ export const ScoreEditorCanvasOverlay: React.FC<ScoreEditorCanvasOverlayProps> =
     redrawInk();
   };
 
-  const handleInkUp = () => {
+  const handleInkUp = (e: React.PointerEvent<HTMLCanvasElement>) => {
+    try {
+      if (e.currentTarget.hasPointerCapture(e.pointerId)) {
+        e.currentTarget.releasePointerCapture(e.pointerId);
+      }
+    } catch {
+      // ignore
+    }
+    if (trackPointerEnd(e, true)) return;
     if (!inkDrawingRef.current) return;
     inkDrawingRef.current = false;
-    if (inkTimerRef.current !== null) window.clearTimeout(inkTimerRef.current);
-    inkTimerRef.current = window.setTimeout(() => {
-      runInkRecognition();
-    }, AUTO_RECOGNIZE_DELAY_MS);
+    if (inkCommitMode === 'auto-slow') {
+      if (inkTimerRef.current !== null) window.clearTimeout(inkTimerRef.current);
+      inkTimerRef.current = window.setTimeout(() => {
+        inkTimerRef.current = null;
+        if (inkCommitModeRef.current === 'auto-slow') {
+          runInkRecognition();
+        }
+      }, AUTO_SLOW_DELAY_MS);
+    }
+  };
+
+  const handleInkCancel = (e: React.PointerEvent<HTMLCanvasElement>) => {
+    trackPointerEnd(e, false);
+    inkDrawingRef.current = false;
   };
 
   // ---------- SELECTION HIGHLIGHTING & CONTEXTUAL PILL ----------
@@ -756,11 +1174,27 @@ export const ScoreEditorCanvasOverlay: React.FC<ScoreEditorCanvasOverlayProps> =
     return geom.notes.filter((n) => set.has(`${n.measureNumber}:${n.noteIndex}`));
   }, [geom, selectedTargets]);
 
-  const selectionPillStyle = useMemo<React.CSSProperties | null>(() => {
-    if (mode !== 'select' || selectedTargets.length === 0 || !overlayRef.current) return null;
-    if (selectedHits.length === 0) {
-      return { left: '50%', bottom: 'calc(5.2rem + var(--safe-bottom))', transform: 'translateX(-50%)' };
+  const primarySelectedInfo = useMemo<{ dur: EditorDuration; dots: EditorDots }>(() => {
+    if (selectedTargets.length === 0 || !xml) return { dur: duration, dots: 0 };
+    const first = selectedTargets[0];
+    try {
+      const slots = getMeasureNoteSlots(xml, first.measureNumber);
+      const slot = slots.find((s) => s.noteIndex === first.noteIndex);
+      if (slot) {
+        return {
+          dur: slot.durationType ?? duration,
+          dots: (slot.dots ?? 0) as EditorDots,
+        };
+      }
+    } catch {
+      // ignore
     }
+    return { dur: selectedHits[0]?.durationType ?? duration, dots: 0 };
+  }, [duration, selectedHits, selectedTargets, xml]);
+
+  const selectionPillAnchor = useMemo<{ x: number; y: number } | null>(() => {
+    if (mode !== 'select' || selectedTargets.length === 0 || !overlayRef.current) return null;
+    if (selectedHits.length === 0) return null;
     const overlayRect = overlayRef.current.getBoundingClientRect();
     let minX = Infinity;
     let maxX = -Infinity;
@@ -775,12 +1209,42 @@ export const ScoreEditorCanvasOverlay: React.FC<ScoreEditorCanvasOverlayProps> =
     const vw = window.innerWidth;
     const clampedX = Math.max(150, Math.min(vw - 150, midClientX));
     const clampedY = Math.max(66, Math.min(window.innerHeight - 118, topClientY));
+    return { x: Math.round(clampedX), y: Math.round(clampedY) };
+  }, [liveScale, mode, selectedHits, selectedTargets.length]);
+
+  const selectionPillStyle = useMemo<React.CSSProperties | null>(() => {
+    if (mode !== 'select' || selectedTargets.length === 0 || !overlayRef.current) return null;
+    if (!selectionPillAnchor) {
+      return { left: '50%', bottom: 'calc(5.2rem + var(--safe-bottom))', transform: 'translateX(-50%)' };
+    }
     return {
-      left: `${Math.round(clampedX)}px`,
-      top: `${Math.round(clampedY)}px`,
+      left: `${selectionPillAnchor.x}px`,
+      top: `${selectionPillAnchor.y}px`,
       transform: 'translateX(-50%)',
     };
-  }, [liveScale, mode, selectedHits, selectedTargets.length]);
+  }, [mode, selectedTargets.length, selectionPillAnchor]);
+
+  const durPopoverStyle = useMemo<React.CSSProperties | null>(() => {
+    if (!durPopoverOpen || mode !== 'select' || selectedTargets.length === 0) return null;
+    if (!selectionPillAnchor) {
+      return { left: '50%', bottom: 'calc(8.4rem + var(--safe-bottom))', transform: 'translateX(-50%)' };
+    }
+    const vw = window.innerWidth;
+    const vh = window.innerHeight;
+    const left = Math.max(128, Math.min(vw - 128, selectionPillAnchor.x));
+    const openAbove = selectionPillAnchor.y > vh - 210;
+    return openAbove
+      ? {
+          left: `${Math.round(left)}px`,
+          top: `${Math.max(58, selectionPillAnchor.y - 8)}px`,
+          transform: 'translate(-50%, -100%)',
+        }
+      : {
+          left: `${Math.round(left)}px`,
+          top: `${Math.min(vh - 140, selectionPillAnchor.y + 42)}px`,
+          transform: 'translateX(-50%)',
+        };
+  }, [durPopoverOpen, mode, selectedTargets.length, selectionPillAnchor]);
 
   const handleBatchStepShift = (delta: number) => {
     if (selectedTargets.length === 0) return;
@@ -792,15 +1256,27 @@ export const ScoreEditorCanvasOverlay: React.FC<ScoreEditorCanvasOverlayProps> =
     onApplyXml(batchModifyNotes(xml, selectedTargets, { alter }));
   };
 
-  const handleBatchCycleDuration = () => {
+  const handleBatchSetDuration = (nextDur: EditorDuration) => {
     if (selectedTargets.length === 0) return;
-    const firstTarget = selectedTargets[0];
-    const slots = getMeasureNoteSlots(xml, firstTarget.measureNumber);
-    const currentSlot = slots.find((s) => s.noteIndex === firstTarget.noteIndex);
-    const currentDur = currentSlot?.durationType ?? selectedHits[0]?.durationType ?? duration;
-    const curIdx = DURATION_CYCLE.indexOf(currentDur);
-    const nextDur = DURATION_CYCLE[(curIdx >= 0 ? curIdx + 1 : 0) % DURATION_CYCLE.length];
     onApplyXml(batchModifyNotes(xml, selectedTargets, { durationType: nextDur }));
+    setDurPopoverOpen(false);
+  };
+
+  const handleBatchToggleDot = () => {
+    if (selectedTargets.length === 0) return;
+    const nextDots: EditorDots = primarySelectedInfo.dots > 0 ? 0 : 1;
+    onApplyXml(batchModifyNotes(xml, selectedTargets, { dots: nextDots }));
+    setDurPopoverOpen(false);
+  };
+
+  const handleBatchGroup = (dur: 'eighth' | '16th' | '32nd', asTriplet?: boolean) => {
+    if (selectedTargets.length < 2) return;
+    if (onBatchGroupSubdivision) {
+      onBatchGroupSubdivision(selectedTargets, dur, asTriplet);
+    } else {
+      onApplyXml(groupNotesIntoSubdivision(xml, selectedTargets, dur, asTriplet));
+    }
+    setDurPopoverOpen(false);
   };
 
   const handleDuplicateSelection = () => {
@@ -1000,11 +1476,7 @@ export const ScoreEditorCanvasOverlay: React.FC<ScoreEditorCanvasOverlayProps> =
           mode === 'manual'
             ? handleManualCancel
             : mode === 'select'
-              ? () => {
-                  selectDragRef.current = null;
-                  setMarquee(null);
-                  setPitchDragGhost(null);
-                }
+              ? handleSelectCancel
               : undefined
         }
         onPointerLeave={() => {
@@ -1063,7 +1535,7 @@ export const ScoreEditorCanvasOverlay: React.FC<ScoreEditorCanvasOverlayProps> =
             onPointerDown={handleInkDown}
             onPointerMove={handleInkMove}
             onPointerUp={handleInkUp}
-            onPointerCancel={handleInkUp}
+            onPointerCancel={handleInkCancel}
           />
         )}
       </div>
@@ -1125,11 +1597,12 @@ export const ScoreEditorCanvasOverlay: React.FC<ScoreEditorCanvasOverlayProps> =
             </button>
             <button
               type="button"
-              className="sec-pill-btn"
-              onClick={handleBatchCycleDuration}
+              className={`sec-pill-btn${durPopoverOpen ? ' is-accent' : ''}`}
+              onClick={() => setDurPopoverOpen((open) => !open)}
               title={t(lang, 'editor.selDuration')}
+              aria-expanded={durPopoverOpen}
             >
-              <span className="ned-sym">{DURATION_GLYPH[duration]}</span>
+              <span className="ned-sym">{DURATION_GLYPH[primarySelectedInfo.dur]}</span>
             </button>
             <button
               type="button"
@@ -1159,34 +1632,123 @@ export const ScoreEditorCanvasOverlay: React.FC<ScoreEditorCanvasOverlayProps> =
           document.body
         )}
 
-      {/* Floating Ink HUD (Handwriting Mode) */}
-      {mode === 'handwriting' &&
-        hasInk &&
+      {/* Inline Duration & Subdivision Grouping Popover (Select Mode) */}
+      {mode === 'select' &&
+        selectedTargets.length > 0 &&
+        durPopoverOpen &&
+        durPopoverStyle &&
         createPortal(
-          <div className="sec-ink-hud" role="toolbar" aria-label={t(lang, 'editor.modeHandwriting')}>
-            <button
-              type="button"
-              className="sec-pill-btn"
-              onClick={clearInk}
-              title={t(lang, 'editor.inkClear')}
-            >
-              <Eraser size={13} /> {t(lang, 'editor.inkClear')}
-            </button>
-            <button
-              type="button"
-              className="sec-pill-btn is-accent"
-              onClick={runInkRecognition}
-              title={t(lang, 'editor.inkRecognize')}
-            >
-              <Check size={13} /> {t(lang, 'editor.inkRecognize')}
-            </button>
+          <div
+            className="sec-dur-popover"
+            style={durPopoverStyle}
+            role="dialog"
+            aria-label={t(lang, 'editor.selDuration')}
+            onClick={(e) => e.stopPropagation()}
+          >
+            <div className="sec-dur-grid">
+              {(['whole', 'half', 'quarter', 'eighth', '16th', '32nd'] as const).map((durItem) => (
+                <button
+                  key={durItem}
+                  type="button"
+                  className={`sec-pill-btn${primarySelectedInfo.dur === durItem ? ' is-accent' : ''}`}
+                  onClick={() => handleBatchSetDuration(durItem)}
+                  title={t(lang, DURATION_LABEL_KEY[durItem])}
+                >
+                  <span className="ned-sym">{DURATION_GLYPH[durItem]}</span>
+                </button>
+              ))}
+              <button
+                type="button"
+                className={`sec-pill-btn${primarySelectedInfo.dots > 0 ? ' is-accent' : ''}`}
+                onClick={handleBatchToggleDot}
+                title={t(lang, 'editor.dot')}
+              >
+                •
+              </button>
+            </div>
+            {selectedTargets.length >= 2 && (
+              <div className="sec-group-row" aria-label={t(lang, 'editor.groupSubdivision')}>
+                <button
+                  type="button"
+                  className="sec-pill-btn"
+                  onClick={() => handleBatchGroup('eighth', false)}
+                  title={t(lang, 'editor.groupEighth')}
+                >
+                  ♫ {t(lang, 'editor.groupEighth')}
+                </button>
+                <button
+                  type="button"
+                  className="sec-pill-btn"
+                  onClick={() => handleBatchGroup('16th', false)}
+                  title={t(lang, 'editor.group16th')}
+                >
+                  ♬ {t(lang, 'editor.group16th')}
+                </button>
+                <button
+                  type="button"
+                  className="sec-pill-btn"
+                  onClick={() => handleBatchGroup('eighth', true)}
+                  title={t(lang, 'editor.groupTriplet')}
+                >
+                  ³ {t(lang, 'editor.groupTriplet')}
+                </button>
+              </div>
+            )}
           </div>,
           document.body
         )}
 
-      {/* Recognition Result Toast with Instant Undo */}
+      {/* Floating Ink HUD (Handwriting Batch Mode) */}
       {mode === 'handwriting' &&
-        inkToast &&
+        createPortal(
+          <div className="sec-ink-hud" role="toolbar" aria-label={t(lang, 'editor.modeHandwriting')}>
+            <button
+              type="button"
+              className="sec-pill-btn sec-ink-mode-btn"
+              onClick={cycleInkCommitMode}
+              title={t(lang, 'editor.modeHandwriting')}
+            >
+              {inkCommitMode === 'measure-change'
+                ? t(lang, 'editor.inkModeMeasure')
+                : inkCommitMode === 'manual'
+                  ? t(lang, 'editor.inkModeManual')
+                  : t(lang, 'editor.inkModeSlow')}
+            </button>
+            {inkStrokeCount > 0 && (
+              <>
+                <span className="sec-pill-count">{inkStrokeCount}</span>
+                <button
+                  type="button"
+                  className="sec-pill-btn"
+                  onClick={undoLastInkStroke}
+                  title={t(lang, 'editor.inkUndoStroke')}
+                >
+                  <Undo2 size={13} />
+                </button>
+                <button
+                  type="button"
+                  className="sec-pill-btn"
+                  onClick={clearInk}
+                  title={t(lang, 'editor.inkClear')}
+                >
+                  <X size={13} />
+                </button>
+                <button
+                  type="button"
+                  className="sec-pill-btn is-accent sec-ink-set-btn"
+                  onClick={runInkRecognition}
+                  title={t(lang, 'editor.inkRecognize')}
+                >
+                  <Check size={14} /> {t(lang, 'editor.inkSet')}
+                </button>
+              </>
+            )}
+          </div>,
+          document.body
+        )}
+
+      {/* Recognition & Gesture Result Toast with Optional Instant Undo */}
+      {inkToast &&
         createPortal(
           <div className="sec-ink-toast" role="status">
             <span>{inkToast.label}</span>
