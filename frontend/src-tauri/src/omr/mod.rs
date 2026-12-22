@@ -142,7 +142,7 @@ pub fn detect_capabilities() -> NativeCapabilities {
 
 pub fn detect_capabilities_with_dir(data_dir: Option<&Path>) -> NativeCapabilities {
     let has_precision = find_precision_omr_exe().is_some();
-    let has_hw_v4 = data_dir.map(models::has_handwriting_v4_weights).unwrap_or(false);
+    let has_hw_v6 = data_dir.map(models::has_handwriting_v6_weights).unwrap_or(false);
     let os_name = std::env::consts::OS;
 
     let mut engines = vec![
@@ -157,15 +157,15 @@ pub fn detect_capabilities_with_dir(data_dir: Option<&Path>) -> NativeCapabiliti
         },
         NativeEngineInfo {
             id: "handwriting".into(),
-            name: "Handschrift-Modus (v4)".into(),
+            name: "Handschrift-Modus (v6)".into(),
             short_label: "Handschrift".into(),
-            description: "Trainiertes Handschrift-Modell v4 (reale + synthetische Handschriftdaten) mit Tinten-Verstärkung, Wellen-Begradigung & Doppelpass-Abgleich.".into(),
+            description: "Trainiertes Handschrift-Modell v6 (reale + synthetische Grand-Staff-Handschriftdaten, Scheduled Sampling & Schatten-Robustheit) mit Tinten-Verstärkung & Wellen-Begradigung.".into(),
             available: true,
             recommended_for: "Handgeschriebene Notenblätter, Bleistift-Skizzen & Kugelschreiber-Notizen".into(),
-            status_message: Some(if has_hw_v4 {
-                format!("Handschrift v4 lokal bereit ({os_name})")
+            status_message: Some(if has_hw_v6 {
+                format!("Handschrift v6 lokal bereit ({os_name})")
             } else {
-                format!("Handschrift v4 bereit zum Download / Basis-Fallback ({os_name})")
+                format!("Handschrift v6 bereit zum Download / Basis-Fallback ({os_name})")
             }),
         },
     ];
@@ -227,7 +227,7 @@ pub fn recognize_image_native(
         .map_err(|e| format!("App-Speicherordner nicht verfügbar: {e}"))?;
 
     let is_handwriting = engine == "handwriting";
-    let (model_paths, using_v4) =
+    let (model_paths, using_v6) =
         models::ensure_models_downloaded_for_mode(&data_dir, is_handwriting, |pct, msg| {
             emit_progress(app, pct, &msg);
         })?;
@@ -236,8 +236,8 @@ pub fn recognize_image_native(
         emit_progress(
             app,
             29,
-            if using_v4 {
-                "Handschrift-Modell v4 aktiv…"
+            if using_v6 {
+                "Handschrift-Modell v6 aktiv…"
             } else {
                 "Standard-Basismodell + Handschrift-Pipeline aktiv…"
             },
@@ -272,8 +272,8 @@ pub fn recognize_image_native(
         shadow_normalized,
         measure_boxes,
         model_variant: Some(if is_handwriting {
-            if using_v4 {
-                "hw-v4".into()
+            if using_v6 {
+                "hw-v6".into()
             } else {
                 "hw-fallback-std".into()
             }
