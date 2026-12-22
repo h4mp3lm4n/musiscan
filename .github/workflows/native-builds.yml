@@ -158,11 +158,26 @@ jobs:
       - name: Install xcodegen
         run: brew install xcodegen || true
 
-      - name: Install frontend dependencies
-        working-directory: frontend
-        run: npm ci
+      - name: Download static ONNX Runtime 1.22.0 (iOS XCFramework)
+        run: |
+          mkdir -p /tmp/ort-ios/lib
+          curl -fL -o /tmp/ort-ios/ort.nupkg https://api.nuget.org/v3-flatcontainer/microsoft.ml.onnxruntime/1.22.0/microsoft.ml.onnxruntime.1.22.0.nupkg
+          unzip -qo /tmp/ort-ios/ort.nupkg runtimes/ios/native/onnxruntime.xcframework.zip -d /tmp/ort-ios
+          unzip -qo /tmp/ort-ios/runtimes/ios/native/onnxruntime.xcframework.zip -d /tmp/ort-ios
+          ORT_BIN="/tmp/ort-ios/onnxruntime.xcframework/ios-arm64/onnxruntime.framework/onnxruntime"
+          file "$ORT_BIN"
+          lipo -thin arm64 "$ORT_BIN" -output /tmp/ort-ios/lib/libonnxruntime.a || cp "$ORT_BIN" /tmp/ort-ios/lib/libonnxruntime.a
+          file /tmp/ort-ios/lib/libonnxruntime.a
+          ls -lh /tmp/ort-ios/lib/libonnxruntime.a
+          echo "ORT_IOS_LIB_DIR=/tmp/ort-ios/lib" >> $GITHUB_ENV
 
-      - name: Initialize iOS Project & Permissions
+      - name: Install frontend dependencies & build web dist
+        working-directory: frontend
+        run: |
+          npm ci
+          npm run build
+
+      - name: Initialize iOS Project, Permissions & Link ONNX Runtime
         working-directory: frontend
         run: |
           npx tauri ios init --ci
@@ -187,23 +202,109 @@ jobs:
               /usr/libexec/PlistBuddy -c "Set :LSSupportsOpeningDocumentsInPlace true" "$PLIST"
           fi
 
+          mkdir -p src-tauri/gen/apple/Frameworks
+          cp -R /tmp/ort-ios/onnxruntime.xcframework src-tauri/gen/apple/Frameworks/
+
+          python3 - <<'PY'
+          from pathlib import Path
+          import re
+
+          yml_path = Path("src-tauri/gen/apple/project.yml")
+          if yml_path.exists():
+              txt = yml_path.read_text(encoding="utf-8")
+              if "onnxruntime.xcframework" not in txt:
+                  dep_block = (
+                      "    dependencies:\n"
+                      "      - framework: Frameworks/onnxruntime.xcframework\n"
+                      "        embed: false\n"
+                      "      - sdk: Foundation.framework\n"
+                      "      - sdk: Accelerate.framework\n"
+                      "      - sdk: CoreML.framework\n"
+                      "        weak: true\n"
+                  )
+                  # Inject under existing `dependencies:` of the *_iOS target if present
+                  m = re.search(r"(\n  [^\n]*_iOS:\n(?:    .*\n)*?)(    dependencies:\n)", txt)
+                  if m:
+                      txt = txt[:m.end(2)] + (
+                          "      - framework: Frameworks/onnxruntime.xcframework\n"
+                          "        embed: false\n"
+                          "      - sdk: Foundation.framework\n"
+                          "      - sdk: Accelerate.framework\n"
+                          "      - sdk: CoreML.framework\n"
+                          "        weak: true\n"
+                      ) + txt[m.end(2):]
+                  else:
+                      m2 = re.search(r"(\n  [^\n]*_iOS:\n)", txt)
+                      if m2:
+                          txt = txt[:m2.end(1)] + dep_block + txt[m2.end(1):]
+              if "OTHER_LDFLAGS" in txt and "-lc++" not in txt:
+                  txt = re.sub(
+                      r"(OTHER_LDFLAGS:\s*\[)([^\]]*)\]",
+                      lambda mm: f"{mm.group(1)}{mm.group(2)}, \"-lc++\"]" if mm.group(2).strip() else f"{mm.group(1)}\"-lc++\"]",
+                      txt,
+                      count=1,
+                  )
+              elif "-lc++" not in txt:
+                  txt = re.sub(
+                      r"(settings:\n      base:\n)",
+                      r'\1        OTHER_LDFLAGS: ["$(inherited)", "-lc++"]\n',
+                      txt,
+                      count=1,
+                  )
+              yml_path.write_text(txt, encoding="utf-8")
+              print("Patched project.yml successfully")
+          PY
+
+          (cd src-tauri/gen/apple && xcodegen generate)
+
       - name: Check Rust iOS library compilation
         working-directory: frontend/src-tauri
         run: cargo check --target aarch64-apple-ios --lib
 
-      - name: Build iOS Simulator App (Debug)
+      - name: Build Unsigned ARM64 iOS Device IPA
         working-directory: frontend
         run: |
-          npx tauri ios build --target aarch64-sim --debug || true
-          mkdir -p ios-sim-out
-          APP_PATH=$(find src-tauri/gen/apple/build -name "*.app" -maxdepth 5 | head -n 1)
-          if [ -n "$APP_PATH" ]; then
-            cp -R "$APP_PATH" ios-sim-out/
+          set -euo pipefail
+          XCODEPROJ=$(find src-tauri/gen/apple -maxdepth 2 -name "*.xcodeproj" | head -n 1)
+          SCHEME=$(xcodebuild -list -project "$XCODEPROJ" | awk '/Schemes:/{flag=1;next} flag && /_iOS/{gsub(/^[ \t]+|[ \t]+$/,""); print; exit}')
+          if [ -z "$SCHEME" ]; then
+            SCHEME=$(xcodebuild -list -project "$XCODEPROJ" | awk '/Schemes:/{flag=1;next} flag && NF{gsub(/^[ \t]+|[ \t]+$/,""); print; exit}')
+          fi
+          echo "Using project=$XCODEPROJ scheme=$SCHEME"
+
+          DERIVED="src-tauri/gen/apple/build/DerivedData"
+          xcodebuild \
+            -project "$XCODEPROJ" \
+            -scheme "$SCHEME" \
+            -configuration Release \
+            -sdk iphoneos \
+            -arch arm64 \
+            -derivedDataPath "$DERIVED" \
+            CODE_SIGN_IDENTITY="" \
+            CODE_SIGNING_REQUIRED=NO \
+            CODE_SIGNING_ALLOWED=NO \
+            DEVELOPMENT_TEAM="" \
+            build
+
+          APP_PATH=$(find "$DERIVED/Build/Products/Release-iphoneos" -maxdepth 2 -name "*.app" | head -n 1)
+          echo "Built app: $APP_PATH"
+          if [ -z "$APP_PATH" ]; then
+            echo "ERROR: No .app found in Release-iphoneos"
+            exit 1
           fi
 
-      - name: Upload iOS Simulator Artifact
+          APP_NAME=$(basename "$APP_PATH" .app)
+          file "$APP_PATH/$APP_NAME" || true
+          rm -rf ios-ipa-out Payload
+          mkdir -p ios-ipa-out Payload
+          cp -R "$APP_PATH" Payload/
+          zip -qry ios-ipa-out/MusiScan-iOS-arm64-unsigned.ipa Payload
+          rm -rf Payload
+          ls -lh ios-ipa-out/MusiScan-iOS-arm64-unsigned.ipa
+
+      - name: Upload Unsigned iOS IPA Artifact
         uses: actions/upload-artifact@v4
         with:
-          name: MusiScan-iOS-Simulator
-          if-no-files-found: warn
-          path: frontend/ios-sim-out/*.app
+          name: MusiScan-iOS-Unsigned-IPA
+          if-no-files-found: error
+          path: frontend/ios-ipa-out/MusiScan-iOS-arm64-unsigned.ipa
