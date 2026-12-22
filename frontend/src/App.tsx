@@ -2405,6 +2405,9 @@ export const App: React.FC = () => {
                 ? `${activeProject.name} – ${activeProject.artist}`
                 : activeProject.name
             }
+            projectName={activeProject.name}
+            projectComposer={activeProject.artist || undefined}
+            projectSubtitle={activeProject.genre || undefined}
             musicXmlUrl={activeUrls.mergedXml}
             midiUrl={activeUrls.mergedMidi}
             originalPages={originalPages}

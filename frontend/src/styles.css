@@ -2396,6 +2396,97 @@ h1, h2, h3, p {
   min-width: 100%;
 }
 
+.score-notation-stage {
+  position: relative;
+  width: 100%;
+}
+
+/* Classical engraved sheet music header (centered title, left tempo, right composer) */
+.classical-score-header {
+  font-family: Georgia, 'Garamond', 'Times New Roman', serif;
+  color: #111827;
+  padding: 1.4rem 2.2rem 0.35rem;
+  user-select: none;
+  box-sizing: border-box;
+  width: 100%;
+}
+
+.classical-score-title {
+  margin: 0;
+  text-align: center;
+  font-size: clamp(1.3rem, 2.7vw, 1.95rem);
+  font-weight: 600;
+  letter-spacing: 0.02em;
+  line-height: 1.2;
+}
+
+.classical-score-subtitle {
+  margin: 0.22rem 0 0;
+  text-align: center;
+  font-size: clamp(0.88rem, 1.5vw, 1.05rem);
+  font-style: italic;
+  color: #374151;
+}
+
+.classical-score-meta-row {
+  display: flex;
+  justify-content: space-between;
+  align-items: baseline;
+  gap: 1rem;
+  margin-top: 0.85rem;
+  padding-bottom: 0.25rem;
+}
+
+.classical-score-tempo {
+  text-align: left;
+  font-size: clamp(0.9rem, 1.45vw, 1.04rem);
+  line-height: 1.2;
+  white-space: nowrap;
+}
+
+.classical-score-tempo strong {
+  font-weight: 700;
+}
+
+.classical-score-metronome {
+  font-weight: 400;
+  display: inline-flex;
+  align-items: baseline;
+  gap: 0.1rem;
+}
+
+.classical-score-quarter-svg {
+  display: inline-block;
+  vertical-align: -0.15em;
+  flex-shrink: 0;
+}
+
+.classical-score-composer {
+  text-align: right;
+  font-style: italic;
+  font-size: clamp(0.9rem, 1.5vw, 1.08rem);
+  color: #1f2937;
+}
+
+@media (max-width: 600px) {
+  .classical-score-header {
+    padding: 0.9rem 0.75rem 0.25rem;
+  }
+  .classical-score-meta-row {
+    margin-top: 0.6rem;
+    gap: 0.6rem;
+  }
+}
+
+html[data-invert-sheet='1'] .noble-paper .classical-score-header {
+  color: #f3f4f6;
+}
+
+html[data-invert-sheet='1'] .noble-paper .classical-score-subtitle,
+html[data-invert-sheet='1'] .noble-paper .classical-score-composer {
+  color: #d1d5db;
+}
+
 .score-surface-box.scan-zoom-surface {
   min-width: 0;
 }

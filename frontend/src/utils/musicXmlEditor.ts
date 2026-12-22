@@ -1843,6 +1843,388 @@ export interface BlankScoreSpec {
   beatType: number;
   keyFifths: number;
   measuresCount: number;
+  tempoBpm?: number;
+  tempoText?: string;
+}
+
+export interface ScoreHeaderMetadata {
+  title: string;
+  subtitle?: string;
+  composer?: string;
+  tempoText?: string;
+  tempoBpm?: number;
+}
+
+const GENERIC_TITLES = new Set([
+  'musiscan browser-omr',
+  'untitled',
+  'neues stück',
+  'new piece',
+  'score',
+  'musicxml',
+]);
+
+function isGenericTitle(val: string | undefined | null): boolean {
+  if (!val) return true;
+  const norm = val.trim().toLowerCase();
+  return !norm || GENERIC_TITLES.has(norm);
+}
+
+/**
+ * Extracts classical sheet header metadata from MusicXML with project-level fallbacks.
+ * Title priority: non-generic XML `<work-title>`/`<movement-title>` -> `fallback.title`.
+ * Composer is only populated when present in XML or fallback.
+ */
+export function extractScoreHeaderMetadata(
+  xml: string,
+  fallback?: { title?: string; subtitle?: string; composer?: string; bpm?: number }
+): ScoreHeaderMetadata {
+  const fbTitle = fallback?.title?.trim() || '';
+  const fbSub = fallback?.subtitle?.trim() || undefined;
+  const fbComp = fallback?.composer?.trim() || undefined;
+  const fbBpm =
+    typeof fallback?.bpm === 'number' && Number.isFinite(fallback.bpm) && fallback.bpm >= 20 && fallback.bpm <= 300
+      ? Math.round(fallback.bpm)
+      : undefined;
+
+  if (!xml || !xml.trim()) {
+    return {
+      title: fbTitle,
+      subtitle: fbSub,
+      composer: fbComp,
+      tempoBpm: fbBpm,
+    };
+  }
+
+  const doc = parseXmlDoc(xml);
+  if (!doc) {
+    return {
+      title: fbTitle,
+      subtitle: fbSub,
+      composer: fbComp,
+      tempoBpm: fbBpm,
+    };
+  }
+
+  const workTitle = doc.getElementsByTagName('work-title')[0]?.textContent?.trim() || '';
+  const moveTitle = doc.getElementsByTagName('movement-title')[0]?.textContent?.trim() || '';
+
+  let title = '';
+  let subtitle: string | undefined;
+
+  if (!isGenericTitle(workTitle)) {
+    title = workTitle;
+    if (!isGenericTitle(moveTitle) && moveTitle !== workTitle) {
+      subtitle = moveTitle;
+    } else {
+      subtitle = fbSub;
+    }
+  } else if (!isGenericTitle(moveTitle)) {
+    title = moveTitle;
+    subtitle = fbSub;
+  } else {
+    title = fbTitle || workTitle || moveTitle;
+    subtitle = fbSub;
+  }
+
+  let composer: string | undefined;
+  const creators = doc.getElementsByTagName('creator');
+  for (let i = 0; i < creators.length; i++) {
+    const c = creators[i];
+    if ((c.getAttribute('type') || '').toLowerCase() === 'composer') {
+      const txt = c.textContent?.trim();
+      if (txt) {
+        composer = txt;
+        break;
+      }
+    }
+  }
+  if (!composer) composer = fbComp;
+
+  let tempoText: string | undefined;
+  let tempoBpm: number | undefined;
+  const part = doc.getElementsByTagName('part')[0];
+  const m1 = part?.getElementsByTagName('measure')[0];
+  if (m1) {
+    const directions = m1.getElementsByTagName('direction');
+    for (let i = 0; i < directions.length; i++) {
+      const dir = directions[i];
+      if (!tempoText) {
+        const wordsEl = dir.getElementsByTagName('words')[0];
+        const w = wordsEl?.textContent?.trim();
+        if (w && !/^(pp+|p|mp|mf|f|ff+|sfz?|fp|cresc|dim|decresc|rit|accel|a tempo)\b\.?$/i.test(w)) {
+          tempoText = w;
+        }
+      }
+      if (tempoBpm === undefined) {
+        const perMin = dir.getElementsByTagName('per-minute')[0]?.textContent?.trim();
+        if (perMin) {
+          const parsed = parseFloat(perMin);
+          if (Number.isFinite(parsed) && parsed >= 20 && parsed <= 300) {
+            tempoBpm = Math.round(parsed);
+          }
+        }
+      }
+      if (tempoBpm === undefined) {
+        const soundTempo = dir.getElementsByTagName('sound')[0]?.getAttribute('tempo');
+        if (soundTempo) {
+          const parsed = parseFloat(soundTempo);
+          if (Number.isFinite(parsed) && parsed >= 20 && parsed <= 300) {
+            tempoBpm = Math.round(parsed);
+          }
+        }
+      }
+      if (tempoText && tempoBpm !== undefined) break;
+    }
+    if (tempoBpm === undefined) {
+      const anySound = m1.getElementsByTagName('sound')[0]?.getAttribute('tempo');
+      if (anySound) {
+        const parsed = parseFloat(anySound);
+        if (Number.isFinite(parsed) && parsed >= 20 && parsed <= 300) {
+          tempoBpm = Math.round(parsed);
+        }
+      }
+    }
+  }
+
+  return {
+    title,
+    subtitle,
+    composer,
+    tempoText,
+    tempoBpm: tempoBpm ?? fbBpm,
+  };
+}
+
+/**
+ * Removes redundant opening Measure-1 `<metronome>` / tempo `<words>` direction-types
+ * from a display-only XML copy so the engraved HTML sheet header owns the opening tempo line.
+ * `<sound tempo="..."/>` and all Measure 2+ tempo markings remain completely intact.
+ */
+export function stripOpeningMetronomeForDisplay(xml: string): string {
+  const doc = parseXmlDoc(xml);
+  if (!doc) return xml;
+  const part = doc.getElementsByTagName('part')[0];
+  const m1 = part?.getElementsByTagName('measure')[0];
+  if (!m1) return xml;
+
+  let changed = false;
+  const directions = Array.from(m1.getElementsByTagName('direction'));
+  for (const dir of directions) {
+    const dirTypes = Array.from(dir.getElementsByTagName('direction-type'));
+    let hadTempoVisual = false;
+    for (const dt of dirTypes) {
+      const met = dt.getElementsByTagName('metronome')[0];
+      if (met) {
+        dt.parentNode?.removeChild(dt);
+        hadTempoVisual = true;
+        changed = true;
+        continue;
+      }
+      const words = dt.getElementsByTagName('words')[0];
+      const w = words?.textContent?.trim() || '';
+      if (
+        w &&
+        !dt.getElementsByTagName('dynamics').length &&
+        !dt.getElementsByTagName('wedge').length &&
+        (hadTempoVisual ||
+          /^(larghissimo|largo|larghetto|adagio|andante|andantino|moderato|allegretto|allegro|vivace|presto|prestissimo|lento|grave|maestoso|langsam|m[äa]ssig|m[äa]ßig|gem[äa]ßigt|lebhaft|schnell|sehr)/i.test(
+            w
+          ))
+      ) {
+        dt.parentNode?.removeChild(dt);
+        changed = true;
+      }
+    }
+    const remainingTypes = dir.getElementsByTagName('direction-type').length;
+    const hasSound = dir.getElementsByTagName('sound').length > 0;
+    if (remainingTypes === 0 && !hasSound) {
+      dir.parentNode?.removeChild(dir);
+      changed = true;
+    } else if (remainingTypes === 0 && hasSound) {
+      // Keep `<sound tempo="..."/>` directly in the measure so playback/OSMD BPM detection keeps working
+      const sound = dir.getElementsByTagName('sound')[0];
+      if (sound && dir.parentNode) {
+        dir.parentNode.insertBefore(sound, dir);
+        dir.parentNode.removeChild(dir);
+        changed = true;
+      }
+    }
+  }
+  return changed ? serializeXmlDoc(doc) : xml;
+}
+
+/**
+ * Applies classical MusicXML 4.0 header metadata:
+ * centered `<work-title>`/`<movement-title>`, right-aligned `<creator type="composer">`
+ * in `<credit page="1">` elements, and an opening Measure-1 tempo `<direction>`.
+ */
+export function applyClassicalHeaderToXml(xml: string, meta: ScoreHeaderMetadata): string {
+  const doc = parseXmlDoc(xml);
+  if (!doc) return xml;
+  const root = doc.documentElement;
+  if (!root || root.tagName !== 'score-partwise') return xml;
+
+  const partList = root.getElementsByTagName('part-list')[0];
+  const insertBeforeRef = partList || root.firstChild;
+
+  // <work><work-title>
+  const cleanTitle = meta.title?.trim() || 'Neues Stück';
+  let workEl = root.getElementsByTagName('work')[0];
+  if (!workEl) {
+    workEl = doc.createElement('work');
+    root.insertBefore(workEl, insertBeforeRef);
+  }
+  let workTitleEl = workEl.getElementsByTagName('work-title')[0];
+  if (!workTitleEl) {
+    workTitleEl = doc.createElement('work-title');
+    workEl.appendChild(workTitleEl);
+  }
+  workTitleEl.textContent = cleanTitle;
+
+  // Optional <movement-title> when distinct from title
+  const cleanSub = meta.subtitle?.trim() || '';
+  let moveEl = root.getElementsByTagName('movement-title')[0];
+  if (cleanSub && cleanSub !== cleanTitle) {
+    if (!moveEl) {
+      moveEl = doc.createElement('movement-title');
+      root.insertBefore(moveEl, workEl.nextSibling || insertBeforeRef);
+    }
+    moveEl.textContent = cleanSub;
+  } else if (moveEl) {
+    moveEl.parentNode?.removeChild(moveEl);
+  }
+
+  // <identification><creator type="composer">
+  const cleanComposer = meta.composer?.trim() || '';
+  let idEl = root.getElementsByTagName('identification')[0];
+  if (cleanComposer) {
+    if (!idEl) {
+      idEl = doc.createElement('identification');
+      root.insertBefore(idEl, insertBeforeRef);
+    }
+    let compEl = Array.from(idEl.getElementsByTagName('creator')).find(
+      (c) => (c.getAttribute('type') || '').toLowerCase() === 'composer'
+    );
+    if (!compEl) {
+      compEl = doc.createElement('creator');
+      compEl.setAttribute('type', 'composer');
+      idEl.insertBefore(compEl, idEl.firstChild);
+    }
+    compEl.textContent = cleanComposer;
+  } else if (idEl) {
+    const compEl = Array.from(idEl.getElementsByTagName('creator')).find(
+      (c) => (c.getAttribute('type') || '').toLowerCase() === 'composer'
+    );
+    if (compEl) compEl.parentNode?.removeChild(compEl);
+  }
+
+  // Replace page 1 <credit> elements with clean classical layout
+  for (const cr of Array.from(root.getElementsByTagName('credit'))) {
+    if ((cr.getAttribute('page') || '1') === '1') {
+      cr.parentNode?.removeChild(cr);
+    }
+  }
+  const makeCredit = (
+    text: string,
+    attrs: { justify: 'center' | 'right' | 'left'; halign: 'center' | 'right' | 'left'; fontSize: string; defaultX: string; defaultY: string; italic?: boolean; weight?: 'normal' | 'bold' }
+  ) => {
+    const cr = doc.createElement('credit');
+    cr.setAttribute('page', '1');
+    const cw = doc.createElement('credit-words');
+    cw.setAttribute('default-x', attrs.defaultX);
+    cw.setAttribute('default-y', attrs.defaultY);
+    cw.setAttribute('justify', attrs.justify);
+    cw.setAttribute('valign', 'top');
+    cw.setAttribute('halign', attrs.halign);
+    cw.setAttribute('font-family', 'Georgia, serif');
+    cw.setAttribute('font-size', attrs.fontSize);
+    if (attrs.weight) cw.setAttribute('font-weight', attrs.weight);
+    if (attrs.italic) cw.setAttribute('font-style', 'italic');
+    cw.textContent = text;
+    cr.appendChild(cw);
+    root.insertBefore(cr, insertBeforeRef);
+  };
+
+  makeCredit(cleanTitle, {
+    justify: 'center',
+    halign: 'center',
+    fontSize: '24',
+    defaultX: '595',
+    defaultY: '1580',
+    weight: 'bold',
+  });
+  if (cleanSub && cleanSub !== cleanTitle) {
+    makeCredit(cleanSub, {
+      justify: 'center',
+      halign: 'center',
+      fontSize: '13',
+      defaultX: '595',
+      defaultY: '1542',
+      italic: true,
+    });
+  }
+  if (cleanComposer) {
+    makeCredit(cleanComposer, {
+      justify: 'right',
+      halign: 'right',
+      fontSize: '12',
+      defaultX: '1120',
+      defaultY: '1512',
+      italic: true,
+    });
+  }
+
+  // Opening Measure-1 tempo direction (avoid duplicating existing metronome)
+  const tempoBpm =
+    typeof meta.tempoBpm === 'number' && Number.isFinite(meta.tempoBpm) && meta.tempoBpm >= 20 && meta.tempoBpm <= 300
+      ? Math.round(meta.tempoBpm)
+      : undefined;
+  const tempoText = meta.tempoText?.trim() || undefined;
+  const part = root.getElementsByTagName('part')[0];
+  const m1 = part?.getElementsByTagName('measure')[0];
+  if (m1 && (tempoBpm !== undefined || tempoText)) {
+    const existingDirs = Array.from(m1.getElementsByTagName('direction'));
+    const hasMet = existingDirs.some((d) => d.getElementsByTagName('metronome').length > 0);
+    if (!hasMet) {
+      const dir = doc.createElement('direction');
+      dir.setAttribute('placement', 'above');
+      if (tempoText) {
+        const dtW = doc.createElement('direction-type');
+        const w = doc.createElement('words');
+        w.setAttribute('font-family', 'Georgia, serif');
+        w.setAttribute('font-weight', 'bold');
+        w.setAttribute('font-size', '11');
+        w.textContent = tempoText;
+        dtW.appendChild(w);
+        dir.appendChild(dtW);
+      }
+      if (tempoBpm !== undefined) {
+        const dtM = doc.createElement('direction-type');
+        const met = doc.createElement('metronome');
+        met.setAttribute('parentheses', 'yes');
+        const bu = doc.createElement('beat-unit');
+        bu.textContent = 'quarter';
+        const pm = doc.createElement('per-minute');
+        pm.textContent = String(tempoBpm);
+        met.appendChild(bu);
+        met.appendChild(pm);
+        dtM.appendChild(met);
+        dir.appendChild(dtM);
+        const sound = doc.createElement('sound');
+        sound.setAttribute('tempo', String(tempoBpm));
+        dir.appendChild(sound);
+      }
+      const attrs = m1.getElementsByTagName('attributes')[0];
+      if (attrs && attrs.nextSibling) {
+        m1.insertBefore(dir, attrs.nextSibling);
+      } else {
+        m1.appendChild(dir);
+      }
+    }
+  }
+
+  return serializeXmlDoc(doc);
 }
 
 /** Generates a clean MusicXML 4.0 blank score ready for immediate notation editing. */
@@ -1855,15 +2237,34 @@ export function createBlankMusicXml(spec: BlankScoreSpec): string {
     Math.round((spec.beats * divisions * 4) / Math.max(1, spec.beatType))
   );
   const count = Math.max(1, Math.min(64, Math.round(spec.measuresCount)));
+  const cleanTitle = spec.title?.trim() || 'Neues Stück';
+  const cleanComposer = spec.composer?.trim() || '';
+  const tempoBpm =
+    typeof spec.tempoBpm === 'number' && Number.isFinite(spec.tempoBpm) && spec.tempoBpm >= 20 && spec.tempoBpm <= 300
+      ? Math.round(spec.tempoBpm)
+      : 100;
+  const tempoText = spec.tempoText?.trim() || 'Moderato';
 
   const lines: string[] = [
     '<?xml version="1.0" encoding="utf-8"?>',
     '<score-partwise version="4.0">',
-    `  <work><work-title>${esc(spec.title || 'Neues Stück')}</work-title></work>`,
+    `  <work><work-title>${esc(cleanTitle)}</work-title></work>`,
   ];
-  if (spec.composer?.trim()) {
+  if (cleanComposer) {
     lines.push(
-      `  <identification><creator type="composer">${esc(spec.composer.trim())}</creator></identification>`
+      `  <identification><creator type="composer">${esc(cleanComposer)}</creator></identification>`
+    );
+  }
+  lines.push(
+    '  <credit page="1">',
+    `    <credit-words default-x="595" default-y="1580" justify="center" valign="top" halign="center" font-family="Georgia, serif" font-size="24" font-weight="bold">${esc(cleanTitle)}</credit-words>`,
+    '  </credit>'
+  );
+  if (cleanComposer) {
+    lines.push(
+      '  <credit page="1">',
+      `    <credit-words default-x="1120" default-y="1512" justify="right" valign="top" halign="right" font-family="Georgia, serif" font-size="12" font-style="italic">${esc(cleanComposer)}</credit-words>`,
+      '  </credit>'
     );
   }
   lines.push(
@@ -1893,6 +2294,15 @@ export function createBlankMusicXml(spec: BlankScoreSpec): string {
         );
       }
       lines.push('      </attributes>');
+      lines.push('      <direction placement="above">');
+      lines.push(
+        `        <direction-type><words font-family="Georgia, serif" font-weight="bold" font-size="11">${esc(tempoText)}</words></direction-type>`
+      );
+      lines.push(
+        `        <direction-type><metronome parentheses="yes"><beat-unit>quarter</beat-unit><per-minute>${tempoBpm}</per-minute></metronome></direction-type>`
+      );
+      lines.push(`        <sound tempo="${tempoBpm}"/>`);
+      lines.push('      </direction>');
     }
     lines.push(
       `      <note><rest measure="yes"/><duration>${barTicks}</duration><voice>1</voice><staff>1</staff></note>`

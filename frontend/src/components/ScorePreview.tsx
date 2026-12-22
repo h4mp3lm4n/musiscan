@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useRef, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
 import { OpenSheetMusicDisplay, TransposeCalculator } from 'opensheetmusicdisplay';
 import { Soundfont } from 'smplr';
@@ -68,6 +68,9 @@ import {
   batchApplyArticulation,
   toggleNoteSlur,
   toggleNoteTie,
+  applyClassicalHeaderToXml,
+  extractScoreHeaderMetadata,
+  stripOpeningMetronomeForDisplay,
   type ChordPlacementMode,
   type EditorAccidental,
   type EditorDots,
@@ -332,6 +335,9 @@ export interface SetlistNavProps {
 interface ScorePreviewProps {
   projectId?: string;
   title: string;
+  projectName?: string;
+  projectComposer?: string;
+  projectSubtitle?: string;
   musicXmlUrl: string | null;
   midiUrl: string | null;
   originalPages: OriginalPageAsset[];
@@ -613,6 +619,9 @@ function computeSmartZoom(width: number): number {
 export const ScorePreview: React.FC<ScorePreviewProps> = ({
   projectId,
   title,
+  projectName,
+  projectComposer,
+  projectSubtitle,
   musicXmlUrl,
   midiUrl: _midiUrl,
   originalPages,
@@ -1640,9 +1649,11 @@ export const ScorePreview: React.FC<ScorePreviewProps> = ({
         containerRef.current.innerHTML = '';
         const osmd = new OpenSheetMusicDisplay(containerRef.current, {
           autoResize: true,
-          drawTitle: true,
-          drawSubtitle: true,
-          drawComposer: true,
+          drawTitle: false,
+          drawSubtitle: false,
+          drawComposer: false,
+          drawLyricist: false,
+          drawCredits: false,
           drawPartNames: !isNarrowMobile,
           drawMeasureNumbers: true,
           drawMeasureNumbersOnlyAtSystemStart: true,
@@ -1661,7 +1672,7 @@ export const ScorePreview: React.FC<ScorePreviewProps> = ({
         osmd.EngravingRules.DefaultFontFamily = 'Georgia, "Times New Roman", serif';
         if (isNarrowMobile) {
           osmd.EngravingRules.CompactMode = true;
-          osmd.EngravingRules.PageTopMargin = 1.6;
+          osmd.EngravingRules.PageTopMargin = 1.1;
           osmd.EngravingRules.PageLeftMargin = 0.6;
           osmd.EngravingRules.PageRightMargin = 0.6;
           osmd.EngravingRules.StaffDistance = 6.2;
@@ -1670,7 +1681,7 @@ export const ScorePreview: React.FC<ScorePreviewProps> = ({
           osmd.EngravingRules.VoiceSpacingMultiplierVexflow = 0.74;
           osmd.EngravingRules.VoiceSpacingAddendVexflow = 1.8;
         } else {
-          osmd.EngravingRules.PageTopMargin = 3.0;
+          osmd.EngravingRules.PageTopMargin = 1.5;
           osmd.EngravingRules.PageLeftMargin = 2.2;
           osmd.EngravingRules.PageRightMargin = 2.2;
           osmd.EngravingRules.StaffDistance = 7.0;
@@ -1679,7 +1690,9 @@ export const ScorePreview: React.FC<ScorePreviewProps> = ({
         }
 
         osmdRef.current = osmd;
-        await osmd.load(xmlText);
+        // Strip redundant Measure-1 opening tempo/metronome ONLY from the OSMD display copy
+        // because the classical engraved header owns the opening tempo line above the staves.
+        await osmd.load(stripOpeningMetronomeForDisplay(xmlText));
         if (cancelled || !containerRef.current) return;
         if (containerRef.current.clientWidth === 0) {
           await new Promise((r) => requestAnimationFrame(r));
@@ -3350,11 +3363,30 @@ export const ScorePreview: React.FC<ScorePreviewProps> = ({
     });
   };
 
+  const scoreHeader = useMemo(() => {
+    const activeXml = editedXml ?? rawXmlRef.current ?? '';
+    return extractScoreHeaderMetadata(activeXml, {
+      title: projectName || title,
+      composer: projectComposer,
+      subtitle: projectSubtitle,
+      bpm,
+    });
+  }, [editedXml, scoreRenderVersion, projectName, title, projectComposer, projectSubtitle, bpm]);
+
   const handleSaveEditor = async () => {
     if (!onSaveMusicXml || !rawXmlRef.current) return;
     setEditorSaving(true);
     try {
-      await onSaveMusicXml(rawXmlRef.current);
+      const xmlWithHeader = applyClassicalHeaderToXml(rawXmlRef.current, {
+        title: scoreHeader.title || projectName || title,
+        subtitle: scoreHeader.subtitle,
+        composer: scoreHeader.composer,
+        tempoText: scoreHeader.tempoText || classicalTempoLabel(scoreHeader.tempoBpm ?? bpm),
+        tempoBpm: scoreHeader.tempoBpm ?? bpm,
+      });
+      rawXmlRef.current = xmlWithHeader;
+      setEditedXml(xmlWithHeader);
+      await onSaveMusicXml(xmlWithHeader);
       setEditorDirty(false);
       onDirtyChange?.(false);
       setEditorUndoStack([]);
@@ -4130,6 +4162,47 @@ export const ScorePreview: React.FC<ScorePreviewProps> = ({
                   : undefined
               }
             >
+              {scoreHeader.title && (
+                <header className="classical-score-header" aria-label="Partiturkopf">
+                  <h1 className="classical-score-title">{scoreHeader.title}</h1>
+                  {scoreHeader.subtitle && (
+                    <p className="classical-score-subtitle">{scoreHeader.subtitle}</p>
+                  )}
+                  <div className="classical-score-meta-row">
+                    <span className="classical-score-tempo">
+                      <strong>{scoreHeader.tempoText || classicalTempoLabel(bpm)}</strong>{' '}
+                      <span className="classical-score-metronome">
+                        (
+                        <svg
+                          className="classical-score-quarter-svg"
+                          viewBox="0 0 12 20"
+                          width="9"
+                          height="15"
+                          aria-hidden="true"
+                        >
+                          <ellipse
+                            cx="4.5"
+                            cy="15.5"
+                            rx="3.7"
+                            ry="2.6"
+                            transform="rotate(-22 4.5 15.5)"
+                            fill="currentColor"
+                          />
+                          <rect x="7.1" y="2" width="1.25" height="13.2" fill="currentColor" />
+                        </svg>
+                        {' = '}
+                        {bpm})
+                      </span>
+                    </span>
+                    {scoreHeader.composer ? (
+                      <span className="classical-score-composer">{scoreHeader.composer}</span>
+                    ) : (
+                      <span aria-hidden="true" />
+                    )}
+                  </div>
+                </header>
+              )}
+              <div className="score-notation-stage">
               <div
                 ref={containerRef}
                 className="osmd-container clickable-score"
@@ -4255,6 +4328,7 @@ export const ScorePreview: React.FC<ScorePreviewProps> = ({
                   {renderResizeFrame('score')}
                 </svg>
               )}
+              </div>
             </div>
           </div>
         )}
