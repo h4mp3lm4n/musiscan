@@ -943,6 +943,427 @@ function buildRemainderRestElements(
 }
 
 /**
+ * Generates beat-aligned rest `<note>` elements covering `[startTicks, startTicks + spanTicks)`
+ * inside a measure of `barTicks`, merging consecutive rests into the cleanest engraved rest values
+ * without awkwardly straddling major beats or half-measure boundaries.
+ */
+function buildBeatAlignedRestElements(
+  doc: Document,
+  divisions: number,
+  startTicks: number,
+  spanTicks: number,
+  beats: number,
+  beatType: number,
+  barTicks: number,
+  voice: string,
+  staff: number
+): Element[] {
+  const safeSpan = Math.max(0, Math.round(spanTicks));
+  if (safeSpan === 0) return [];
+  if (startTicks === 0 && safeSpan >= barTicks) {
+    const restNote = doc.createElement('note');
+    const r = doc.createElement('rest');
+    r.setAttribute('measure', 'yes');
+    restNote.appendChild(r);
+    restNote.appendChild(createTextEl(doc, 'duration', String(barTicks)));
+    restNote.appendChild(createTextEl(doc, 'voice', voice));
+    restNote.appendChild(createTextEl(doc, 'staff', String(staff)));
+    return [restNote];
+  }
+
+  const beatTicks = Math.max(1, Math.round((divisions * 4) / Math.max(1, beatType)));
+  const isCompound = beatType === 8 && beats >= 6 && beats % 3 === 0;
+  const alignUnit = isCompound ? beatTicks * 3 : beatTicks;
+  const allowDottedHalfInSimple = beats === 3 && beatType === 4;
+  const halfTicks = computeTicks(divisions, 'half', 0);
+
+  const candidates: Array<{ type: EditorDuration; dots: EditorDots; ticks: number }> = [
+    { type: 'whole', dots: 0, ticks: computeTicks(divisions, 'whole', 0) },
+    ...(isCompound || allowDottedHalfInSimple
+      ? [{ type: 'half' as EditorDuration, dots: 1 as EditorDots, ticks: computeTicks(divisions, 'half', 1) }]
+      : []),
+    { type: 'half', dots: 0, ticks: halfTicks },
+    ...(isCompound
+      ? [{ type: 'quarter' as EditorDuration, dots: 1 as EditorDots, ticks: computeTicks(divisions, 'quarter', 1) }]
+      : []),
+    { type: 'quarter', dots: 0, ticks: computeTicks(divisions, 'quarter', 0) },
+    { type: 'eighth', dots: 1, ticks: computeTicks(divisions, 'eighth', 1) },
+    { type: 'eighth', dots: 0, ticks: computeTicks(divisions, 'eighth', 0) },
+    { type: '16th', dots: 0, ticks: computeTicks(divisions, '16th', 0) },
+    { type: '32nd', dots: 0, ticks: computeTicks(divisions, '32nd', 0) },
+    { type: '64th', dots: 0, ticks: computeTicks(divisions, '64th', 0) },
+  ];
+
+  const out: Element[] = [];
+  let pos = Math.max(0, Math.round(startTicks));
+  const endPos = pos + safeSpan;
+  let guard = 0;
+
+  while (pos < endPos && guard < 16) {
+    guard++;
+    const rem = endPos - pos;
+    const modAlign = pos % alignUnit;
+
+    if (modAlign !== 0) {
+      // Finish the current beat first so rests never drift off-beat
+      const toNextBeat = Math.min(rem, alignUnit - modAlign);
+      const exact = candidates.find((c) => c.ticks === toNextBeat);
+      if (exact) {
+        out.push(
+          buildNoteElement(doc, divisions, {
+            staff,
+            voice,
+            step: 'C',
+            octave: 4,
+            alter: null,
+            durationType: exact.type,
+            dots: exact.dots,
+            isRest: true,
+            isChord: false,
+          })
+        );
+        pos += exact.ticks;
+      } else {
+        const parts = buildRemainderRestElements(doc, divisions, toNextBeat, voice, staff);
+        out.push(...parts);
+        pos += toNextBeat;
+      }
+      continue;
+    }
+
+    // On a beat boundary: pick largest cleanly aligned rest
+    const canPlaceHalf =
+      !isCompound &&
+      beats % 2 === 0 &&
+      (pos === 0 || pos % (beatTicks * 2) === 0);
+    const match = candidates.find((c) => {
+      if (c.ticks > rem) return false;
+      if (c.type === 'whole' && pos !== 0) return false;
+      if (c.type === 'half' && c.dots === 0 && !isCompound && beats % 2 === 0 && !canPlaceHalf) {
+        return false;
+      }
+      if (c.type === 'half' && c.dots === 0 && beats === 3 && beatType === 4 && pos !== 0) {
+        return false;
+      }
+      return true;
+    });
+
+    if (match) {
+      const restEl = buildNoteElement(doc, divisions, {
+        staff,
+        voice,
+        step: 'C',
+        octave: 4,
+        alter: null,
+        durationType: match.type,
+        dots: match.dots,
+        isRest: true,
+        isChord: false,
+      });
+      const dEl = restEl.getElementsByTagName('duration')[0];
+      if (dEl) dEl.textContent = String(match.ticks);
+      out.push(restEl);
+      pos += match.ticks;
+    } else {
+      const chunk = Math.min(rem, alignUnit);
+      const parts = buildRemainderRestElements(doc, divisions, chunk, voice, staff);
+      out.push(...parts);
+      pos += chunk;
+    }
+  }
+
+  return out;
+}
+
+/**
+ * Sets the duration/type/dots of every note in a pitched chord column to match `ticks`
+ * (using the largest standard duration fitting `ticks`, dropping tuplet tags if clamped).
+ */
+function setColumnTicks(
+  doc: Document,
+  columnElements: Element[],
+  divisions: number,
+  targetTicks: number
+): void {
+  const safeTicks = Math.max(1, Math.round(targetTicks));
+  const seg = decomposeTicksToStandardDurations(divisions, safeTicks)[0];
+  for (const el of columnElements) {
+    const durEl = el.getElementsByTagName('duration')[0];
+    if (durEl) durEl.textContent = String(safeTicks);
+    else {
+      el.insertBefore(
+        createTextEl(doc, 'duration', String(safeTicks)),
+        el.getElementsByTagName('voice')[0] || null
+      );
+    }
+    const typeEl = el.getElementsByTagName('type')[0];
+    if (typeEl) typeEl.textContent = seg.type;
+    else {
+      el.insertBefore(
+        createTextEl(doc, 'type', seg.type),
+        el.getElementsByTagName('staff')[0] || null
+      );
+    }
+    for (const d of Array.from(el.getElementsByTagName('dot'))) {
+      el.removeChild(d);
+    }
+    const dotAnchor =
+      el.getElementsByTagName('type')[0]?.nextSibling ||
+      el.getElementsByTagName('staff')[0] ||
+      null;
+    for (let i = 0; i < seg.dots; i++) {
+      el.insertBefore(doc.createElement('dot'), dotAnchor);
+    }
+    for (const tm of Array.from(el.children).filter((c) => c.tagName === 'time-modification')) {
+      el.removeChild(tm);
+    }
+  }
+}
+
+/**
+ * Normalizes the rhythm of one `(staff, voice)` stream inside `measureEl` so that:
+ * - Case A (all rests): collapses to a single `<rest measure="yes"/>` of `barTicks`.
+ * - Case B (has pitched notes): strictly enforces `sum(ticks) == barTicks` (shrinking/dropping
+ *   trailing rests, then interior rests, then clamping overflowing pitched columns), merges
+ *   consecutive rests into beat-aligned rest symbols, fills underfull measures up to `barTicks`,
+ *   and keeps grand-staff `<backup><duration>` aligned to `barTicks`.
+ */
+function normalizeVoiceRhythmInMeasureDoc(
+  doc: Document,
+  measureEl: Element,
+  measureNumber: number,
+  staff: number,
+  voice: string
+): void {
+  const { divisions, beats, beatType, barTicks, stavesCount } = getMeasureTimeInfoDoc(
+    doc,
+    measureNumber,
+    measureEl.parentElement
+  );
+  const directNotes = Array.from(measureEl.children).filter((c) => c.tagName === 'note');
+
+  interface VoiceCol {
+    elements: Element[];
+    isRest: boolean;
+    isGrace: boolean;
+    ticks: number;
+  }
+
+  const columns: VoiceCol[] = [];
+  for (let i = 0; i < directNotes.length; i++) {
+    const n = directNotes[i];
+    if (getNoteStaff(n) !== staff || getNoteVoice(n, staff) !== voice) continue;
+    if (isChordNoteEl(n) && columns.length > 0 && !columns[columns.length - 1].isRest) {
+      columns[columns.length - 1].elements.push(n);
+      continue;
+    }
+    const isRest = isRestNoteEl(n);
+    const isGrace = n.getElementsByTagName('grace').length > 0;
+    const rawTicks = isGrace
+      ? 0
+      : Math.max(
+          0,
+          parseInt(n.getElementsByTagName('duration')[0]?.textContent || '0', 10) || 0
+        );
+    columns.push({ elements: [n], isRest, isGrace, ticks: rawTicks });
+  }
+
+  if (columns.length === 0) return;
+
+  const hasPitched = columns.some((c) => !c.isRest);
+  const insertAnchorBeforeFirst = columns[0].elements[0];
+
+  // Case A: All rests -> single full-measure rest
+  if (!hasPitched) {
+    const firstEl = columns[0].elements[0];
+    const isAlreadyClean =
+      columns.length === 1 &&
+      columns[0].elements.length === 1 &&
+      firstEl.getElementsByTagName('rest')[0]?.getAttribute('measure') === 'yes' &&
+      columns[0].ticks === barTicks;
+    if (!isAlreadyClean) {
+      const fullRest = buildBeatAlignedRestElements(
+        doc,
+        divisions,
+        0,
+        barTicks,
+        beats,
+        beatType,
+        barTicks,
+        voice,
+        staff
+      )[0];
+      measureEl.insertBefore(fullRest, insertAnchorBeforeFirst);
+      for (const col of columns) {
+        for (const el of col.elements) {
+          if (el.parentNode === measureEl) measureEl.removeChild(el);
+        }
+      }
+    }
+  } else {
+    // Case B: Pitched notes present -> strictly enforce sum(ticks) <= barTicks
+    const activeCols = columns.filter((c) => !c.isGrace);
+    const sumTicks = () => activeCols.reduce((acc, c) => acc + c.ticks, 0);
+
+    let total = sumTicks();
+    if (total > barTicks) {
+      // 1) Shrink / drop trailing rests from the end
+      let excess = total - barTicks;
+      for (let i = activeCols.length - 1; i >= 0 && excess > 0; i--) {
+        if (!activeCols[i].isRest) break;
+        const drop = Math.min(activeCols[i].ticks, excess);
+        activeCols[i].ticks -= drop;
+        excess -= drop;
+      }
+      // 2) Shrink / drop interior rests from the end
+      for (let i = activeCols.length - 1; i >= 0 && excess > 0; i--) {
+        if (!activeCols[i].isRest || activeCols[i].ticks <= 0) continue;
+        const drop = Math.min(activeCols[i].ticks, excess);
+        activeCols[i].ticks -= drop;
+        excess -= drop;
+      }
+      // 3) Clamp overflowing pitched columns so measure NEVER exceeds barTicks
+      if (excess > 0) {
+        let cursor = 0;
+        const pitchedCount = activeCols.filter((c) => !c.isRest).length;
+        for (let i = 0; i < activeCols.length; i++) {
+          const col = activeCols[i];
+          if (col.ticks <= 0) continue;
+          if (cursor >= barTicks) {
+            if (pitchedCount > 1 || col.isRest) {
+              col.ticks = 0;
+            }
+          } else if (cursor + col.ticks > barTicks) {
+            const clamped = Math.max(1, barTicks - cursor);
+            col.ticks = clamped;
+            if (!col.isRest) {
+              setColumnTicks(doc, col.elements, divisions, clamped);
+            }
+            cursor = barTicks;
+          } else {
+            cursor += col.ticks;
+          }
+        }
+      }
+    }
+
+    // Rebuild stream in place, merging consecutive rests into beat-aligned rests
+    // and appending remainder rests if underfull.
+    const removedZeroCols: Element[] = [];
+    const liveCols: VoiceCol[] = [];
+    for (const col of columns) {
+      if (!col.isGrace && col.ticks <= 0) {
+        removedZeroCols.push(...col.elements);
+      } else {
+        liveCols.push(col);
+      }
+    }
+
+    let cursor = 0;
+    let i = 0;
+    while (i < liveCols.length) {
+      const col = liveCols[i];
+      if (!col.isRest) {
+        if (!col.isGrace) cursor += col.ticks;
+        i++;
+        continue;
+      }
+
+      // Collect consecutive rest run
+      let j = i;
+      let runTicks = 0;
+      const runEls: Element[] = [];
+      while (j < liveCols.length && liveCols[j].isRest) {
+        runTicks += liveCols[j].ticks;
+        runEls.push(...liveCols[j].elements);
+        j++;
+      }
+
+      const alignedRests = buildBeatAlignedRestElements(
+        doc,
+        divisions,
+        cursor,
+        runTicks,
+        beats,
+        beatType,
+        barTicks,
+        voice,
+        staff
+      );
+
+      // Check if existing rest run already matches exact count/durations/types
+      const sameRun =
+        runEls.length === alignedRests.length &&
+        runEls.every((oldEl, idx) => {
+          const newEl = alignedRests[idx];
+          const oldDur = oldEl.getElementsByTagName('duration')[0]?.textContent || '';
+          const newDur = newEl.getElementsByTagName('duration')[0]?.textContent || '';
+          const oldType = oldEl.getElementsByTagName('type')[0]?.textContent || '';
+          const newType = newEl.getElementsByTagName('type')[0]?.textContent || '';
+          const oldMeas = oldEl.getElementsByTagName('rest')[0]?.getAttribute('measure') || '';
+          const newMeas = newEl.getElementsByTagName('rest')[0]?.getAttribute('measure') || '';
+          const oldDots = oldEl.getElementsByTagName('dot').length;
+          const newDots = newEl.getElementsByTagName('dot').length;
+          return (
+            oldDur === newDur &&
+            oldType === newType &&
+            oldMeas === newMeas &&
+            oldDots === newDots
+          );
+        });
+
+      if (!sameRun) {
+        const anchor = runEls[0];
+        for (const nr of alignedRests) {
+          measureEl.insertBefore(nr, anchor);
+        }
+        for (const oldEl of runEls) {
+          if (oldEl.parentNode === measureEl) measureEl.removeChild(oldEl);
+        }
+      }
+
+      cursor += runTicks;
+      i = j;
+    }
+
+    for (const el of removedZeroCols) {
+      if (el.parentNode === measureEl) measureEl.removeChild(el);
+    }
+
+    // Fill underfull measure cleanly up to barTicks
+    if (cursor < barTicks) {
+      const remRests = buildBeatAlignedRestElements(
+        doc,
+        divisions,
+        cursor,
+        barTicks - cursor,
+        beats,
+        beatType,
+        barTicks,
+        voice,
+        staff
+      );
+      const anchor = findStaffAppendAnchor(measureEl, staff);
+      for (const rr of remRests) {
+        if (anchor) measureEl.insertBefore(rr, anchor);
+        else measureEl.appendChild(rr);
+      }
+    }
+  }
+
+  // Sync grand-staff <backup><duration> to barTicks
+  if (stavesCount > 1) {
+    for (const child of Array.from(measureEl.children)) {
+      if (child.tagName === 'backup') {
+        const dEl = child.getElementsByTagName('duration')[0];
+        if (dEl) dEl.textContent = String(barTicks);
+        else child.appendChild(createTextEl(doc, 'duration', String(barTicks)));
+      }
+    }
+  }
+}
+
+/**
  * Finds the DOM node right after the last `<note>` of `staff` (respecting `<backup>` in grand staves
  * and `<barline>` at the end of a measure).
  */
@@ -1073,7 +1494,22 @@ function rebalanceTrailingRestsForVoice(
 
   const remTicks = barTicks - usedTicks;
   if (remTicks > 0) {
-    const remRests = buildRemainderRestElements(doc, divisions, remTicks, voice, staff);
+    const { beats, beatType } = getMeasureTimeInfoDoc(
+      doc,
+      getMeasureNumberAttr(measureEl, 0),
+      measureEl.parentElement
+    );
+    const remRests = buildBeatAlignedRestElements(
+      doc,
+      divisions,
+      usedTicks,
+      remTicks,
+      beats,
+      beatType,
+      barTicks,
+      voice,
+      staff
+    );
     const anchor = lastPitchedEl.nextSibling;
     for (const rr of remRests) {
       if (anchor) measureEl.insertBefore(rr, anchor);
@@ -1296,17 +1732,17 @@ function insertSingleNoteIntoMeasureDoc(
         if (nextInsertAnchor) nextMeasureEl.insertBefore(cel, nextInsertAnchor);
         else nextMeasureEl.appendChild(cel);
       }
-      rebalanceTrailingRestsForVoice(
+      normalizeVoiceRhythmInMeasureDoc(
         doc,
         nextMeasureEl,
+        nextNum,
         opts.staff,
-        nextVoice,
-        nextInfo.divisions,
-        nextInfo.barTicks
+        nextVoice
       );
       ensureTrailingBlankMeasuresDoc(doc, nextNum, 2);
     }
 
+    normalizeVoiceRhythmInMeasureDoc(doc, measureEl, measureNumber, opts.staff, voice);
     return true;
   }
 
@@ -1459,6 +1895,7 @@ function insertSingleNoteIntoMeasureDoc(
     }
   }
 
+  normalizeVoiceRhythmInMeasureDoc(doc, measureEl, measureNumber, opts.staff, voice);
   ensureTrailingBlankMeasuresDoc(doc, measureNumber, 2);
   return true;
 }
@@ -2205,8 +2642,15 @@ export function batchModifyNotes(
       }
     }
     if (wantsDuration) {
+      const affectedVoices = new Set<string>();
       for (const el of durationSyncedElements) {
         applyModifyPatchToNoteEl(doc, el, divisions, patch, false, true, measureNumber);
+        const st = getNoteStaff(el);
+        affectedVoices.add(`${st}:${getNoteVoice(el, st)}`);
+      }
+      for (const sv of affectedVoices) {
+        const [stStr, v] = sv.split(':');
+        normalizeVoiceRhythmInMeasureDoc(doc, measureEl, measureNumber, parseInt(stStr, 10) || 1, v);
       }
     }
   }
@@ -2359,8 +2803,8 @@ export function groupNotesIntoSubdivision(
         }
       }
 
-      // Keep trailing remainder rests aligned to measure capacity
-      rebalanceTrailingRestsForVoice(doc, measureEl, staff, voice, divisions, barTicks);
+      // Keep measure rhythm aligned to measure capacity and merge rests cleanly
+      normalizeVoiceRhythmInMeasureDoc(doc, measureEl, measureNumber, staff, voice);
     }
   }
 
@@ -2456,6 +2900,19 @@ export function batchDeleteNotes(xml: string, targets: NoteTarget[]): string {
         }
         rootEl.insertBefore(doc.createElement('rest'), rootEl.firstChild);
       }
+    }
+
+    // Merge consecutive rests, collapse all-rest measures to full-measure rest, and sync <backup>
+    const affectedVoices = new Set<string>();
+    for (const ch of Array.from(measureEl.children)) {
+      if (ch.tagName === 'note') {
+        const st = getNoteStaff(ch);
+        affectedVoices.add(`${st}:${getNoteVoice(ch, st)}`);
+      }
+    }
+    for (const sv of affectedVoices) {
+      const [stStr, v] = sv.split(':');
+      normalizeVoiceRhythmInMeasureDoc(doc, measureEl, measureNumber, parseInt(stStr, 10) || 1, v);
     }
   }
 
@@ -3601,4 +4058,160 @@ export function createBlankMusicXml(spec: BlankScoreSpec): string {
 
   lines.push('</score-partwise>');
   return lines.join('\n');
+}
+
+/**
+ * Repairs common structural MusicXML defects (orphaned `<chord/>` tags, invalid/zero durations,
+ * missing `<type>`, empty expected staves, mismatched `<backup>` durations) so the score can
+ * always be loaded and edited without becoming unrecoverable.
+ */
+export function repairBrokenMusicXml(xml: string): string {
+  if (!xml || !xml.trim()) return xml;
+  const cleaned = xml.replace(/[\x00-\x08\x0B\x0C\x0E-\x1F]/g, '');
+  const doc = parseXmlDoc(cleaned);
+  if (!doc) return xml;
+
+  const validTypes = new Set<string>(['whole', 'half', 'quarter', 'eighth', '16th', '32nd', '64th', '128th', 'breve', 'long']);
+  let modified = cleaned !== xml;
+
+  const parts = Array.from(doc.getElementsByTagName('part'));
+  for (const part of parts) {
+    const measures = Array.from(part.children).filter((c) => c.tagName === 'measure');
+    for (let mIdx = 0; mIdx < measures.length; mIdx++) {
+      const measureEl = measures[mIdx];
+      const measureNumber = getMeasureNumberAttr(measureEl, mIdx);
+      const { divisions, barTicks, stavesCount } = getMeasureTimeInfoDoc(doc, measureNumber, part);
+
+      const children = Array.from(measureEl.children);
+      const seenBySv = new Map<string, boolean>();
+      const prevWasRestBySv = new Map<string, boolean>();
+      const staffHasAnyNote = new Set<number>();
+
+      for (const ch of children) {
+        if (ch.tagName === 'forward') {
+          const dEl = ch.getElementsByTagName('duration')[0];
+          const val = dEl ? parseInt(dEl.textContent || '', 10) : NaN;
+          if (!Number.isFinite(val) || val < 0) {
+            if (dEl) dEl.textContent = '0';
+            else ch.appendChild(createTextEl(doc, 'duration', '0'));
+            modified = true;
+          }
+          continue;
+        }
+        if (ch.tagName === 'backup') {
+          const dEl = ch.getElementsByTagName('duration')[0];
+          const val = dEl ? parseInt(dEl.textContent || '', 10) : NaN;
+          if (!Number.isFinite(val) || val <= 0 || (stavesCount > 1 && val !== barTicks)) {
+            if (dEl) dEl.textContent = String(barTicks);
+            else ch.appendChild(createTextEl(doc, 'duration', String(barTicks)));
+            modified = true;
+          }
+          continue;
+        }
+        if (ch.tagName !== 'note') continue;
+
+        const hasPitch = ch.getElementsByTagName('pitch').length > 0;
+        const hasRest = ch.getElementsByTagName('rest').length > 0;
+        const hasUnpitched = ch.getElementsByTagName('unpitched').length > 0;
+        if (!hasPitch && !hasRest && !hasUnpitched) {
+          const rawDur = parseInt(ch.getElementsByTagName('duration')[0]?.textContent || '0', 10);
+          if (Number.isFinite(rawDur) && rawDur > 0) {
+            ch.insertBefore(doc.createElement('rest'), ch.firstChild);
+          } else {
+            measureEl.removeChild(ch);
+          }
+          modified = true;
+          continue;
+        }
+
+        const staff = Math.min(Math.max(1, getNoteStaff(ch)), Math.max(1, stavesCount));
+        const staffEl = ch.getElementsByTagName('staff')[0];
+        if (staffEl && parseInt(staffEl.textContent || '1', 10) !== staff) {
+          staffEl.textContent = String(staff);
+          modified = true;
+        }
+        const voice = getNoteVoice(ch, staff);
+        const svKey = `${staff}:${voice}`;
+        staffHasAnyNote.add(staff);
+
+        // Strip orphaned <chord/> on the first note of a (staff, voice), after a rest, or on a rest
+        const chordEl = Array.from(ch.children).find((c) => c.tagName === 'chord');
+        if (chordEl && (!seenBySv.get(svKey) || hasRest || prevWasRestBySv.get(svKey))) {
+          ch.removeChild(chordEl);
+          modified = true;
+        }
+        seenBySv.set(svKey, true);
+        prevWasRestBySv.set(svKey, hasRest);
+
+        // Ensure positive integer <duration> on non-grace notes
+        const isGrace = ch.getElementsByTagName('grace').length > 0;
+        if (!isGrace) {
+          const dEl = ch.getElementsByTagName('duration')[0];
+          const durVal = dEl ? parseInt(dEl.textContent || '', 10) : NaN;
+          if (!Number.isFinite(durVal) || durVal <= 0) {
+            const typeTxt = ch.getElementsByTagName('type')[0]?.textContent?.trim() || 'quarter';
+            const dots = Math.min(2, ch.getElementsByTagName('dot').length) as EditorDots;
+            const safeDur = validTypes.has(typeTxt) && typeTxt !== '128th' && typeTxt !== 'breve' && typeTxt !== 'long'
+              ? computeTicks(divisions, typeTxt as EditorDuration, dots)
+              : Math.max(1, divisions);
+            if (dEl) dEl.textContent = String(safeDur);
+            else {
+              ch.insertBefore(
+                createTextEl(doc, 'duration', String(safeDur)),
+                ch.getElementsByTagName('voice')[0] || null
+              );
+            }
+            modified = true;
+          }
+
+          // Ensure valid <type> unless full-measure rest
+          const isFullRest =
+            hasRest && ch.getElementsByTagName('rest')[0]?.getAttribute('measure') === 'yes';
+          if (!isFullRest) {
+            const typeEl = ch.getElementsByTagName('type')[0];
+            const typeTxt = typeEl?.textContent?.trim() || '';
+            if (!validTypes.has(typeTxt)) {
+              const effDur = parseInt(ch.getElementsByTagName('duration')[0]?.textContent || String(divisions), 10) || divisions;
+              const guessed = durationNameForTicks(effDur / Math.max(1, divisions));
+              if (typeEl) typeEl.textContent = guessed;
+              else {
+                ch.insertBefore(
+                  createTextEl(doc, 'type', guessed),
+                  ch.getElementsByTagName('staff')[0] ||
+                    ch.getElementsByTagName('notations')[0] ||
+                    null
+                );
+              }
+              modified = true;
+            }
+          }
+        }
+      }
+
+      // Fill any missing expected staff with a valid full-measure rest
+      for (let st = 1; st <= stavesCount; st++) {
+        if (staffHasAnyNote.has(st)) continue;
+        const barlineAnchor =
+          Array.from(measureEl.children).find((c) => c.tagName === 'barline' && c.getAttribute('location') === 'right') ||
+          null;
+        if (st > 1) {
+          const backupEl = doc.createElement('backup');
+          backupEl.appendChild(createTextEl(doc, 'duration', String(barTicks)));
+          measureEl.insertBefore(backupEl, barlineAnchor);
+        }
+        const voice = st === 2 ? '5' : st === 3 ? '9' : String(st);
+        const restNote = doc.createElement('note');
+        const r = doc.createElement('rest');
+        r.setAttribute('measure', 'yes');
+        restNote.appendChild(r);
+        restNote.appendChild(createTextEl(doc, 'duration', String(barTicks)));
+        restNote.appendChild(createTextEl(doc, 'voice', voice));
+        restNote.appendChild(createTextEl(doc, 'staff', String(st)));
+        measureEl.insertBefore(restNote, barlineAnchor);
+        modified = true;
+      }
+    }
+  }
+
+  return modified ? serializeXmlDoc(doc) : xml;
 }

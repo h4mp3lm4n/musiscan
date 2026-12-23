@@ -2062,12 +2062,13 @@ dependencies = [
 
 [[package]]
 name = "musiscan"
-version = "0.7.1"
+version = "0.9.17"
 dependencies = [
  "base64 0.22.1",
  "image",
  "ndarray",
  "ort",
+ "ort-sys",
  "serde",
  "serde_json",
  "tauri",

@@ -206,6 +206,7 @@ jobs:
           python3 -c "import yaml" 2>/dev/null || python3 -m pip install --break-system-packages -q pyyaml
           python3 - <<'PY'
           from pathlib import Path
+          import shutil
           import yaml
 
           yml_path = Path("src-tauri/gen/apple/project.yml")
@@ -227,6 +228,28 @@ jobs:
           tgt = targets[ios_target_name]
           settings = tgt.setdefault("settings", {})
           base = settings.setdefault("base", {})
+          configs = settings.setdefault("configs", {})
+          release_cfg = configs.setdefault("release", {})
+
+          node_bin = shutil.which("node")
+          node_dir = str(Path(node_bin).parent) if node_bin else "/usr/local/bin"
+          path_prefix = (
+              f'export PATH="{node_dir}:$HOME/.cargo/bin:/opt/homebrew/bin:/usr/local/bin:$PATH"\n'
+              'export ORT_IOS_LIB_DIR="/tmp/ort-ios/lib"\n'
+          )
+
+          def patch_scripts(obj, key):
+              scripts = obj.get(key)
+              if not isinstance(scripts, list):
+                  return
+              for sc in scripts:
+                  if isinstance(sc, dict) and isinstance(sc.get("script"), str):
+                      s = sc["script"]
+                      if "ORT_IOS_LIB_DIR" not in s:
+                          sc["script"] = path_prefix + s
+
+          patch_scripts(tgt, "preBuildScripts")
+          patch_scripts(tgt, "postBuildScripts")
 
           def as_flag_list(val):
               if val is None:
@@ -237,19 +260,40 @@ jobs:
                   return [x for x in val.split() if x]
               return [str(val)]
 
-          lib_paths = as_flag_list(base.get("LIBRARY_SEARCH_PATHS"))
-          for p in ("$(inherited)", "/tmp/ort-ios/lib"):
-              if p not in lib_paths:
-                  lib_paths.append(p)
-          base["LIBRARY_SEARCH_PATHS"] = lib_paths
+          def patch_link_settings(cfg):
+              # Patch base AND any architecture-conditional LIBRARY_SEARCH_PATHS* / OTHER_LDFLAGS* keys
+              lib_keys = {"LIBRARY_SEARCH_PATHS"} | {
+                  k for k in list(cfg.keys()) if str(k).startswith("LIBRARY_SEARCH_PATHS[")
+              }
+              for k in lib_keys:
+                  lib_paths = as_flag_list(cfg.get(k))
+                  for p in ("$(inherited)", "/tmp/ort-ios/lib"):
+                      if p not in lib_paths:
+                          lib_paths.append(p)
+                  cfg[k] = lib_paths
 
-          ld_flags = as_flag_list(base.get("OTHER_LDFLAGS"))
-          for f in ("$(inherited)", "-lonnxruntime", "-lc++", "-lz"):
-              if f not in ld_flags:
-                  ld_flags.append(f)
-          base["OTHER_LDFLAGS"] = ld_flags
+              ld_keys = {"OTHER_LDFLAGS"} | {
+                  k for k in list(cfg.keys()) if str(k).startswith("OTHER_LDFLAGS[")
+              }
+              for k in ld_keys:
+                  ld_flags = as_flag_list(cfg.get(k))
+                  for f in ("$(inherited)", "-lonnxruntime", "-lc++", "-lz"):
+                      if f not in ld_flags:
+                          ld_flags.append(f)
+                  cfg[k] = ld_flags
 
-          base["ENABLE_USER_SCRIPT_SANDBOXING"] = "NO"
+              cfg["ENABLE_USER_SCRIPT_SANDBOXING"] = "NO"
+              cfg["CODE_SIGN_STYLE"] = "Manual"
+              cfg["CODE_SIGNING_ALLOWED"] = "NO"
+              cfg["CODE_SIGNING_REQUIRED"] = "NO"
+              cfg["CODE_SIGN_IDENTITY"] = ""
+              cfg["DEVELOPMENT_TEAM"] = ""
+              cfg["PROVISIONING_PROFILE_SPECIFIER"] = ""
+
+          patch_link_settings(base)
+          patch_link_settings(release_cfg)
+          if "Release" in configs and isinstance(configs["Release"], dict):
+              patch_link_settings(configs["Release"])
 
           deps = tgt.setdefault("dependencies", [])
           existing_sdks = {d.get("sdk") for d in deps if isinstance(d, dict) and "sdk" in d}
@@ -264,15 +308,15 @@ jobs:
 
           out = yaml.safe_dump(data, sort_keys=False)
           yml_path.write_text(out, encoding="utf-8")
-          print(f"=== PATCHED project.yml (target={ios_target_name}) ===")
+          print(f"=== PATCHED project.yml (target={ios_target_name}, node_dir={node_dir}) ===")
           print(out)
           PY
 
           (cd src-tauri/gen/apple && xcodegen generate)
 
-      - name: Check Rust iOS library compilation
+      - name: Build Rust iOS static library (ARM64 release)
         working-directory: frontend/src-tauri
-        run: cargo check --target aarch64-apple-ios --lib
+        run: cargo build --release --target aarch64-apple-ios --lib
 
       - name: Build Unsigned ARM64 iOS Device IPA
         working-directory: frontend
@@ -318,6 +362,16 @@ jobs:
           zip -qry ios-ipa-out/MusiScan-iOS-arm64-unsigned.ipa Payload
           rm -rf Payload
           ls -lh ios-ipa-out/MusiScan-iOS-arm64-unsigned.ipa
+
+      - name: Upload iOS Debug Logs (on failure)
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: MusiScan-iOS-Debug-Logs
+          if-no-files-found: ignore
+          path: |
+            /tmp/xcodebuild.log
+            frontend/src-tauri/gen/apple/project.yml
 
       - name: Upload Unsigned iOS IPA Artifact
         uses: actions/upload-artifact@v4

@@ -94,6 +94,15 @@ export interface DirectInkAccidentalAction {
   label: string;
 }
 
+export interface DirectInkDotAction {
+  kind: 'dot';
+  target: NoteTarget;
+  x: number;
+  y: number;
+  confidence: number;
+  label: string;
+}
+
 export interface DirectInkBeamAction {
   kind: 'beam';
   targets: NoteTarget[];
@@ -123,6 +132,7 @@ export type DirectInkAction =
   | DirectInkDeleteAction
   | DirectInkSlurAction
   | DirectInkAccidentalAction
+  | DirectInkDotAction
   | DirectInkBeamAction
   | DirectInkHairpinAction;
 
@@ -541,6 +551,33 @@ function classifyNoteheadStroke(m: StrokeMetrics, ls: number): HeadCandidate | n
     if (m.aspect >= 2.1 && m.height <= ls * 0.55 && m.xReversals === 0) {
       return null;
     }
+    // Compact diagonal slash notehead (e.g. jazz/lead-sheet or quick handwritten chord stack `/`)
+    const diagLen = Math.hypot(m.width, m.height);
+    const diagSlope = m.height / Math.max(1, m.width);
+    const isCompactSlashHead =
+      m.width <= ls * 2.1 &&
+      m.height <= ls * 1.5 &&
+      m.height >= ls * 0.25 &&
+      m.width >= ls * 0.25 &&
+      diagLen >= ls * 0.35 &&
+      diagLen <= ls * 2.15 &&
+      m.pathLen <= diagLen * 1.45 &&
+      diagSlope >= 0.28 &&
+      diagSlope <= 3.2 &&
+      m.xReversals === 0 &&
+      m.yReversals === 0;
+    if (isCompactSlashHead) {
+      return {
+        cx: m.cx,
+        cy: m.cy,
+        width: m.width,
+        height: m.height,
+        isHollow: false,
+        hasAttachedStem: false,
+        strokeIndex: m.index,
+      };
+    }
+
     const isOpenStraightOrCurve =
       m.startEndDist >= Math.max(m.width, m.height) * 0.78 &&
       m.pathLen <= m.startEndDist * 1.45 &&
@@ -1262,11 +1299,32 @@ export function recognizeDirectInk(
     Array<DirectInkInsertAction | DirectInkChordAction>
   >();
   const orphanTripletStrokes: StrokeMetrics[] = [];
+  const pendingBatchAccidentals: Array<{
+    measureNumber: number;
+    staff: number;
+    x: number;
+    y: number;
+    alter: EditorAccidental;
+    ls: number;
+  }> = [];
+
+  // Precompute cluster bounding centers so cross-cluster batch accidentals can detect a right neighbor
+  const clusterMeta = clusters.map((c) => {
+    const minX = Math.min(...c.map((s) => s.minX));
+    const maxX = Math.max(...c.map((s) => s.maxX));
+    const minY = Math.min(...c.map((s) => s.minY));
+    const maxY = Math.max(...c.map((s) => s.maxY));
+    const cx = (minX + maxX) / 2;
+    const cy = (minY + maxY) / 2;
+    const m = findMeasureForPoint(geom, cx, cy);
+    return { cx, cy, measureNumber: m?.measureNumber ?? -1, staff: m?.staff ?? 1 };
+  });
 
   // =========================================================================
   // 5) Classify each stroke cluster into a musical notation action
   // =========================================================================
-  for (const cluster of clusters) {
+  for (let clusterIdx = 0; clusterIdx < clusters.length; clusterIdx++) {
+    const cluster = clusters[clusterIdx];
     const allMinX = Math.min(...cluster.map((s) => s.minX));
     const allMaxX = Math.max(...cluster.map((s) => s.maxX));
     const allMinY = Math.min(...cluster.map((s) => s.minY));
@@ -1291,12 +1349,13 @@ export function recognizeDirectInk(
     const beamHasTriplet = matchedBeamGroups.some((bg) => bg.hasTriplet);
 
     // -----------------------------------------------------------------------
-    // 5.0) Standalone Retroactive Accidental (`#`, `b`, `♮`) directly left of an existing note
+    // 5.0) Standalone Accidental (`#`, `b`, `♮`) — retroactive onto existing note
+    //      OR deferred for a chord/note drawn immediately to its right in this batch
     // -----------------------------------------------------------------------
     if (
       overlappingBeams === 0 &&
       allMaxX - allMinX <= ls * 2.8 &&
-      allMaxY - allMinY >= ls * 0.9 &&
+      allMaxY - allMinY >= ls * 0.75 &&
       allMaxY - allMinY <= ls * 4.2
     ) {
       let nearestRightHit: RenderedNoteHit | null = null;
@@ -1318,6 +1377,15 @@ export function recognizeDirectInk(
           }
         }
       }
+      const hasRightBatchCluster = clusterMeta.some(
+        (cm, otherIdx) =>
+          otherIdx !== clusterIdx &&
+          cm.measureNumber === measure.measureNumber &&
+          cm.staff === measure.staff &&
+          cm.cx > clusterCx + ls * 0.45 &&
+          cm.cx - clusterCx <= ls * 4.8 &&
+          Math.abs(cm.cy - clusterCy) <= ls * 3.8
+      );
       if (nearestRightHit) {
         const retroAlter = classifyAccidentalGroup(cluster, ls);
         if (retroAlter !== null) {
@@ -1333,6 +1401,59 @@ export function recognizeDirectInk(
             y: nearestRightHit.y,
             confidence: 0.87,
             label: `Vorzeichen ${sym}`,
+          });
+          continue;
+        }
+      } else if (hasRightBatchCluster) {
+        const batchAlter = classifyAccidentalGroup(cluster, ls);
+        if (batchAlter !== null) {
+          pendingBatchAccidentals.push({
+            measureNumber: measure.measureNumber,
+            staff: measure.staff,
+            x: clusterCx,
+            y: clusterCy,
+            alter: batchAlter,
+            ls,
+          });
+          continue;
+        }
+      }
+    }
+
+    // -----------------------------------------------------------------------
+    // 5.0b) Retroactive Augmentation Dot (`.` drawn right of an existing note)
+    // -----------------------------------------------------------------------
+    if (cluster.length === 1 && overlappingBeams === 0) {
+      const dotStroke = cluster[0];
+      const dotPred = isSmallDotStroke(dotStroke, ls)
+        ? { label: 'Dot' as const, confidence: 0.9 }
+        : classifyHomusCluster([dotStroke.points]);
+      if (dotPred && dotPred.label === 'Dot' && dotPred.confidence >= 0.65) {
+        let nearestLeftHit: RenderedNoteHit | null = null;
+        let bestDotScore = Infinity;
+        for (const h of measure.notes) {
+          if (h.isRest) continue;
+          const dx = dotStroke.cx - h.x;
+          const dy = Math.abs(dotStroke.cy - h.y);
+          if (dx >= ls * 0.32 && dx <= ls * 3.4 && dy <= ls * 1.6) {
+            const score = dx + dy * 1.8;
+            if (score < bestDotScore) {
+              bestDotScore = score;
+              nearestLeftHit = h;
+            }
+          }
+        }
+        if (nearestLeftHit) {
+          actions.push({
+            kind: 'dot',
+            target: {
+              measureNumber: nearestLeftHit.measureNumber,
+              noteIndex: nearestLeftHit.chordRootNoteIndex ?? nearestLeftHit.noteIndex,
+            },
+            x: dotStroke.cx,
+            y: nearestLeftHit.y,
+            confidence: dotPred.confidence,
+            label: 'Punktierung (.)',
           });
           continue;
         }
@@ -1565,27 +1686,35 @@ export function recognizeDirectInk(
     // (like `#` vertical bars or `b` stem) might have landed in `stems` or `heads`!
     // Identify primary note column X:
     if (heads.length === 0) {
-      // Fallback: if there are small dot-like strokes alongside a stem, treat compact stroke near stem end as filled head
+      // Fallback: collect ALL compact strokes hugging the stem (so chord stacks of slashes/blobs aren't reduced to 1 note)
       if (stems.length > 0 && unassigned.length > 0) {
         const mainStem = stems[0];
-        const nearEnd = unassigned.find(
+        const stemHugging = unassigned.filter(
           (u) =>
-            Math.abs(u.cx - mainStem.cx) <= ls * 1.4 &&
-            (Math.abs(u.cy - mainStem.maxY) <= ls * 1.1 ||
-              Math.abs(u.cy - mainStem.minY) <= ls * 1.1)
+            u.width <= ls * 2.1 &&
+            u.height <= ls * 1.5 &&
+            u.pathLen >= ls * 0.35 &&
+            Math.abs(u.cx - mainStem.cx) <= ls * 1.3 &&
+            u.cy >= mainStem.minY - ls * 0.65 &&
+            u.cy <= mainStem.maxY + ls * 0.65 &&
+            !(isSmallDotStroke(u, ls) && u.cx > mainStem.cx + ls * 0.45)
         );
-        if (nearEnd) {
-          heads.push({
-            cx: nearEnd.cx,
-            cy: nearEnd.cy,
-            width: nearEnd.width,
-            height: nearEnd.height,
-            isHollow: false,
-            hasAttachedStem: false,
-            strokeIndex: nearEnd.index,
-          });
-          const idx = unassigned.indexOf(nearEnd);
-          if (idx >= 0) unassigned.splice(idx, 1);
+        if (stemHugging.length > 0) {
+          const used = new Set(stemHugging);
+          for (const hStroke of stemHugging) {
+            heads.push({
+              cx: hStroke.cx,
+              cy: hStroke.cy,
+              width: hStroke.width,
+              height: hStroke.height,
+              isHollow: false,
+              hasAttachedStem: false,
+              strokeIndex: hStroke.index,
+            });
+          }
+          for (let ui = unassigned.length - 1; ui >= 0; ui--) {
+            if (used.has(unassigned[ui])) unassigned.splice(ui, 1);
+          }
         }
       }
       if (heads.length === 0) continue;
@@ -1746,7 +1875,29 @@ export function recognizeDirectInk(
     };
 
     const dotted = dotStrokes.length > 0;
-    const alter = classifyAccidentalGroup(leftAccidentalStrokes, ls);
+    // Vertically partition left-side accidental strokes so multiple accidentals on a chord
+    // each classify independently and attach strictly to the nearest chord notehead!
+    const accSubGroups: StrokeMetrics[][] = [];
+    if (leftAccidentalStrokes.length > 0) {
+      const sortedAcc = [...leftAccidentalStrokes].sort((a, b) => a.cy - b.cy);
+      for (const st of sortedAcc) {
+        const matchGroup = accSubGroups.find((grp) => {
+          const avgY = grp.reduce((acc, g) => acc + g.cy, 0) / grp.length;
+          return Math.abs(st.cy - avgY) <= ls * 1.9;
+        });
+        if (matchGroup) matchGroup.push(st);
+        else accSubGroups.push([st]);
+      }
+    }
+    const classifiedAccidentals: Array<{ alter: EditorAccidental; cy: number }> = [];
+    for (const grp of accSubGroups) {
+      const a = classifyAccidentalGroup(grp, ls);
+      if (a !== null) {
+        const cy = grp.reduce((acc, g) => acc + g.cy, 0) / grp.length;
+        classifiedAccidentals.push({ alter: a, cy });
+      }
+    }
+    const alter: EditorAccidental = classifiedAccidentals[0]?.alter ?? null;
     const flagOrBeamCount = flagCandidates.length + overlappingBeams;
     const allHollow = finalHeads.every((h) => h.isHollow);
 
@@ -1801,9 +1952,29 @@ export function recognizeDirectInk(
         chordNotes.push({
           step: p.step,
           octave: p.octave,
-          alter,
+          alter: null,
           y: p.snapY,
         });
+      }
+
+      // Attach each classified intra-cluster accidental strictly to its closest chord notehead (<= ls * 1.85)
+      const assignedNoteIndices = new Set<number>();
+      for (const acc of classifiedAccidentals) {
+        let bestIdx = -1;
+        let bestDist = Infinity;
+        for (let ni = 0; ni < chordNotes.length; ni++) {
+          const d = Math.abs(chordNotes[ni].y - acc.cy);
+          if (d <= ls * 1.85 && (!assignedNoteIndices.has(ni) || bestIdx === -1)) {
+            if (d < bestDist) {
+              bestDist = d;
+              bestIdx = ni;
+            }
+          }
+        }
+        if (bestIdx >= 0) {
+          chordNotes[bestIdx].alter = acc.alter;
+          assignedNoteIndices.add(bestIdx);
+        }
       }
 
       if (chordNotes.length >= 2) {
@@ -1916,12 +2087,12 @@ export function recognizeDirectInk(
     }
   }
 
-  // Order actions cleanly: existing-note edits first (delete, accidental, beam, slur, hairpin),
+  // Order actions cleanly: existing-note edits first (delete, accidental/dot, beam, slur, hairpin),
   // then new inserts/chords strictly left-to-right per measure
   actions.sort((a, b) => {
     const rank = (k: DirectInkAction['kind']) => {
       if (k === 'delete') return 0;
-      if (k === 'accidental') return 1;
+      if (k === 'accidental' || k === 'dot') return 1;
       if (k === 'beam') return 2;
       if (k === 'slur') return 3;
       if (k === 'hairpin') return 4;
@@ -2019,6 +2190,57 @@ export function recognizeDirectInk(
 
     mergedActions.push(cur);
     ai++;
+  }
+
+  // Attach any cross-cluster batch accidentals to the nearest emitted chord/insert notehead to their right
+  for (const pend of pendingBatchAccidentals) {
+    let bestAct: DirectInkInsertAction | DirectInkChordAction | null = null;
+    let bestScore = Infinity;
+    for (const act of mergedActions) {
+      if (act.kind !== 'insert' && act.kind !== 'chord') continue;
+      if (act.kind === 'insert' && act.isRest) continue;
+      if (act.measureNumber !== pend.measureNumber || act.staff !== pend.staff) continue;
+      const dx = act.x - pend.x;
+      if (dx < pend.ls * 0.25 || dx > pend.ls * 4.8) continue;
+      const dy =
+        act.kind === 'chord'
+          ? Math.min(...act.notes.map((n) => Math.abs(n.y - pend.y)))
+          : Math.abs(act.y - pend.y);
+      if (dy > pend.ls * 2.4) continue;
+      const score = dx + dy * 1.4;
+      if (score < bestScore) {
+        bestScore = score;
+        bestAct = act;
+      }
+    }
+    if (!bestAct) continue;
+
+    if (bestAct.kind === 'insert') {
+      bestAct.alter = pend.alter;
+      const pitchStr = formatPitchLabel(bestAct.step, bestAct.octave, bestAct.alter);
+      const glyph = DURATION_GLYPH[bestAct.durationType] ?? '♩';
+      const dotStr = bestAct.dotted ? '.' : '';
+      const chordSuffix = bestAct.placementKind === 'chord' ? ' (Akkord)' : '';
+      const tripletSuffix = bestAct.isTriplet ? ' ³' : '';
+      bestAct.label = `${pitchStr} ${glyph}${dotStr}${tripletSuffix}${chordSuffix}`;
+    } else {
+      let bestNoteIdx = -1;
+      let bestDy = Infinity;
+      for (let ni = 0; ni < bestAct.notes.length; ni++) {
+        const dy = Math.abs(bestAct.notes[ni].y - pend.y);
+        if (dy <= pend.ls * 1.85 && dy < bestDy) {
+          bestDy = dy;
+          bestNoteIdx = ni;
+        }
+      }
+      if (bestNoteIdx >= 0) {
+        bestAct.notes[bestNoteIdx].alter = pend.alter;
+        const pitchNames = bestAct.notes
+          .map((n) => formatPitchLabel(n.step, n.octave, n.alter))
+          .join('+');
+        bestAct.label = `${pitchNames} Akkord${bestAct.isTriplet ? ' ³' : ''}`;
+      }
+    }
   }
 
   return mergedActions;

@@ -66,6 +66,7 @@ import {
   insertMeasureDirection,
   insertMultiMeasureHairpin,
   listScoreHairpins,
+  repairBrokenMusicXml,
   resizeScoreHairpin,
   setMeasureBarlineRepeat,
   setMeasureClef,
@@ -379,8 +380,9 @@ function formatTime(sec: number): string {
  */
 function sanitizeScoreXml(xmlText: string): string {
   try {
-    const doc = new DOMParser().parseFromString(xmlText, 'application/xml');
-    let modified = false;
+    const repaired = repairBrokenMusicXml(xmlText);
+    const doc = new DOMParser().parseFromString(repaired, 'application/xml');
+    let modified = repaired !== xmlText;
     const parts = Array.from(doc.getElementsByTagName('part'));
     for (const part of parts) {
       const repeats = Array.from(part.getElementsByTagName('repeat'));
@@ -1872,19 +1874,67 @@ export const ScorePreview: React.FC<ScorePreviewProps> = ({
 
         // Strip redundant Measure-1 opening tempo/metronome ONLY from the OSMD display copy
         // because the classical engraved header owns the opening tempo line above the staves.
-        await osmd.load(stripOpeningMetronomeForDisplay(xmlText));
-        if (cancelled || !containerRef.current) return;
-        if (containerRef.current.clientWidth === 0) {
-          await new Promise((r) => requestAnimationFrame(r));
+        const loadAndRender = async (targetOsmd: OpenSheetMusicDisplay, sourceXml: string) => {
+          await targetOsmd.load(stripOpeningMetronomeForDisplay(sourceXml));
+          if (cancelled || !containerRef.current) return false;
+          if (containerRef.current.clientWidth === 0) {
+            await new Promise((r) => requestAnimationFrame(r));
+          }
+          if (cancelled || !containerRef.current || containerRef.current.clientWidth === 0) return false;
+          if (transposeSemitones !== 0 && targetOsmd.Sheet) {
+            targetOsmd.TransposeCalculator = new TransposeCalculator();
+            targetOsmd.Sheet.Transpose = transposeSemitones;
+            targetOsmd.updateGraphic();
+          }
+          targetOsmd.zoom = zoom;
+          targetOsmd.render();
+          return true;
+        };
+
+        let renderedOk = false;
+        try {
+          renderedOk = await loadAndRender(osmd, xmlText);
+        } catch (firstErr) {
+          console.warn('[ScorePreview] First OSMD render failed, retrying with fresh instance + repaired XML:', firstErr);
+          const repairedXml = repairBrokenMusicXml(xmlText);
+          rawXmlRef.current = repairedXml;
+          try {
+            osmdRef.current?.clear();
+          } catch {
+            // ignore
+          }
+          osmdRef.current = null;
+          containerEl.innerHTML = '';
+          const freshOsmd = new OpenSheetMusicDisplay(containerEl, {
+            autoResize: false,
+            drawTitle: false,
+            drawSubtitle: false,
+            drawComposer: false,
+            drawLyricist: false,
+            drawCredits: false,
+            drawPartNames: !isNarrowMobile,
+            drawMeasureNumbers: true,
+            drawMeasureNumbersOnlyAtSystemStart: true,
+            autoGenerateMultipleRestMeasuresFromRestMeasures: wantMultiRest,
+            followCursor: shouldFollow,
+            cursorsOptions: [
+              {
+                type: 0,
+                color: '#0284c7',
+                alpha: 0.42,
+                follow: shouldFollow,
+              },
+            ],
+            backend: 'svg',
+          });
+          freshOsmd.EngravingRules.DefaultFontFamily = 'Georgia, "Times New Roman", serif';
+          freshOsmd.EngravingRules.AutoGenerateMultipleRestMeasuresFromRestMeasures = wantMultiRest;
+          freshOsmd.EngravingRules.RenderMultipleRestMeasures = wantMultiRest;
+          osmd = freshOsmd;
+          osmdRef.current = freshOsmd;
+          renderedOk = await loadAndRender(freshOsmd, repairedXml);
         }
-        if (cancelled || !containerRef.current || containerRef.current.clientWidth === 0) return;
-        if (transposeSemitones !== 0 && osmd.Sheet) {
-          osmd.TransposeCalculator = new TransposeCalculator();
-          osmd.Sheet.Transpose = transposeSemitones;
-          osmd.updateGraphic();
-        }
-        osmd.zoom = zoom;
-        osmd.render();
+        if (!renderedOk) return;
         osmdNeedsDeferredRenderRef.current = false;
         setScoreRenderVersion((v) => v + 1);
         if (preservePlayback && scoreScrollRef.current) {
@@ -4529,7 +4579,36 @@ export const ScorePreview: React.FC<ScorePreviewProps> = ({
                 <span>Notensatz wird gestochen…</span>
               </div>
             )}
-            {error && <div className="alert-error">{error}</div>}
+            {error && (
+              <div className="alert-error" style={{ display: 'flex', flexWrap: 'wrap', alignItems: 'center', gap: 10, justifyContent: 'space-between' }}>
+                <span>{error}</span>
+                {rawXmlRef.current && (
+                  <button
+                    type="button"
+                    className="btn btn-secondary btn-xs"
+                    onClick={() => {
+                      const src = rawXmlRef.current;
+                      if (!src) return;
+                      const repaired = repairBrokenMusicXml(src);
+                      rawXmlRef.current = repaired;
+                      setError(null);
+                      try {
+                        osmdRef.current?.clear();
+                      } catch {
+                        // ignore
+                      }
+                      osmdRef.current = null;
+                      setEditedXml(repaired);
+                      if (onSaveMusicXml) {
+                        void onSaveMusicXml(repaired);
+                      }
+                    }}
+                  >
+                    Notensatz reparieren &amp; neu laden
+                  </button>
+                )}
+              </div>
+            )}
             <div
               className="score-surface-box"
               style={

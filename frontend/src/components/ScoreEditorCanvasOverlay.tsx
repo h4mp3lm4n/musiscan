@@ -503,10 +503,50 @@ export const ScoreEditorCanvasOverlay: React.FC<ScoreEditorCanvasOverlayProps> =
     }
   }, [redrawInk]);
 
+  const resetMultiTouchState = useCallback(() => {
+    activePointersRef.current.clear();
+    multiTouchLockRef.current = false;
+    multiTouchStateRef.current = {
+      maxTouches: 0,
+      startTime: 0,
+      lastMidX: null,
+      lastMidY: null,
+      maxMovePx: 0,
+    };
+    abortActiveSingleTouch();
+  }, [abortActiveSingleTouch]);
+
+  useEffect(() => {
+    const handleReset = () => resetMultiTouchState();
+    const handleVisibility = () => {
+      if (document.visibilityState !== 'visible') resetMultiTouchState();
+    };
+    window.addEventListener('blur', handleReset);
+    window.addEventListener('resize', handleReset);
+    window.addEventListener('orientationchange', handleReset);
+    document.addEventListener('visibilitychange', handleVisibility);
+    return () => {
+      window.removeEventListener('blur', handleReset);
+      window.removeEventListener('resize', handleReset);
+      window.removeEventListener('orientationchange', handleReset);
+      document.removeEventListener('visibilitychange', handleVisibility);
+    };
+  }, [resetMultiTouchState]);
+
   const trackPointerDown = useCallback(
     (e: React.PointerEvent): boolean => {
       const now = Date.now();
       const map = activePointersRef.current;
+      // Prune stale ghost pointers (e.g. dropped pointerup after mobile app switch / rotation)
+      for (const [pid, ptr] of map.entries()) {
+        if (now - ptr.t > 3500) {
+          map.delete(pid);
+        }
+      }
+      if (map.size < 2 && multiTouchLockRef.current) {
+        multiTouchLockRef.current = false;
+      }
+
       map.set(e.pointerId, {
         startX: e.clientX,
         startY: e.clientY,
@@ -554,6 +594,7 @@ export const ScoreEditorCanvasOverlay: React.FC<ScoreEditorCanvasOverlayProps> =
       if (entry) {
         entry.x = e.clientX;
         entry.y = e.clientY;
+        entry.t = Date.now();
         const moved = Math.hypot(entry.x - entry.startX, entry.y - entry.startY);
         if (moved > multiTouchStateRef.current.maxMovePx) {
           multiTouchStateRef.current.maxMovePx = moved;
@@ -969,6 +1010,20 @@ export const ScoreEditorCanvasOverlay: React.FC<ScoreEditorCanvasOverlayProps> =
             changed = true;
             stepXmls.push(nextXml);
             lastCursorTarget = { measureNumber: act.target.measureNumber };
+          }
+          onActiveMeasureChange?.(act.target.measureNumber);
+        } else if (act.kind === 'dot') {
+          const slots = getMeasureNoteSlots(nextXml, act.target.measureNumber);
+          const targetSlot = slots.find((s) => s.noteIndex === act.target.noteIndex);
+          const nextDots: EditorDots = targetSlot && targetSlot.dots > 0 ? 0 : 1;
+          nextXml = batchModifyNotes(nextXml, [act.target], { dots: nextDots });
+          if (nextXml !== xmlBefore) {
+            changed = true;
+            stepXmls.push(nextXml);
+            lastCursorTarget = {
+              measureNumber: act.target.measureNumber,
+              beatOffset: targetSlot?.beatOffset,
+            };
           }
           onActiveMeasureChange?.(act.target.measureNumber);
         } else if (act.kind === 'beam') {
