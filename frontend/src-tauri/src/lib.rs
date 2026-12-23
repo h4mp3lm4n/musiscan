@@ -53,7 +53,7 @@ async fn download_native_models(
             let _ = app.emit("omr-progress", omr::OmrProgressPayload::simple(pct, msg));
         };
         if mode == "handwriting" {
-            omr::models::download_handwriting_v6_strict(&data_dir, emit_cb)?;
+            omr::models::download_handwriting_v7_strict(&data_dir, emit_cb)?;
         } else {
             omr::models::ensure_models_downloaded(&data_dir, emit_cb)?;
         }

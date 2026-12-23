@@ -5,6 +5,8 @@ use std::path::{Path, PathBuf};
 const BASE_URL: &str = "https://github.com/liebharc/homr/releases/download/onnx_checkpoints/";
 pub const HW_V6_BASE_URL: &str = "https://github.com/h4mp3lm4n/musiscan/releases/download/hw-v6/";
 pub const HW_V6_SUBDIR: &str = "handwriting_v6";
+pub const HW_V7_BASE_URL: &str = "https://github.com/h4mp3lm4n/musiscan/releases/download/hw-v7/";
+pub const HW_V7_SUBDIR: &str = "handwriting_v7";
 
 pub const SEGNET_STEM: &str = "segnet_308-3296ccd40960f90ca6ab9c035cca945675d30a0f";
 pub const ENCODER_STEM: &str = "encoder_pytorch_model_509-2293bba14bfea47d9d28411339362af15fce4c31";
@@ -12,8 +14,11 @@ pub const DECODER_STEM: &str = "decoder_pytorch_model_509-2293bba14bfea47d9d2841
 
 pub const HW_V6_ENCODER_STEM: &str = "encoder_handwriting_v6";
 pub const HW_V6_DECODER_STEM: &str = "decoder_handwriting_v6";
-const HW_V6_ENCODER_ALT: &str = "encoder_handwriting.onnx";
-const HW_V6_DECODER_ALT: &str = "decoder_handwriting.onnx";
+pub const HW_V7_SEGNET_STEM: &str = "segnet_handwriting_v2";
+pub const HW_V7_ENCODER_STEM: &str = "encoder_handwriting_v7";
+pub const HW_V7_DECODER_STEM: &str = "decoder_handwriting_v7";
+const HW_ENCODER_ALT: &str = "encoder_handwriting.onnx";
+const HW_DECODER_ALT: &str = "decoder_handwriting.onnx";
 
 #[derive(Debug, Clone)]
 pub struct HomrModelPaths {
@@ -61,14 +66,43 @@ pub fn expected_handwriting_v6_paths(cache_dir: &Path) -> HomrModelPaths {
     let hw_dir = std_dir.join(HW_V6_SUBDIR);
     HomrModelPaths {
         segnet: std_dir.join(format!("{SEGNET_STEM}.onnx")),
-        encoder: resolve_hw_file(&hw_dir, HW_V6_ENCODER_STEM, HW_V6_ENCODER_ALT),
-        decoder: resolve_hw_file(&hw_dir, HW_V6_DECODER_STEM, HW_V6_DECODER_ALT),
+        encoder: resolve_hw_file(&hw_dir, HW_V6_ENCODER_STEM, HW_ENCODER_ALT),
+        decoder: resolve_hw_file(&hw_dir, HW_V6_DECODER_STEM, HW_DECODER_ALT),
+    }
+}
+
+/// Model paths for the dedicated `v7` real-handwriting stack (FP32 ONNX):
+/// `SegNet-HW v2` + `encoder_handwriting_v7` + `decoder_handwriting_v7` stored under
+/// `homr_models/handwriting_v7/` (never overwrites printed `homr`).
+/// Falls back to standard `segnet_308` if `segnet_handwriting_v2.onnx` is not yet cached.
+pub fn expected_handwriting_v7_paths(cache_dir: &Path) -> HomrModelPaths {
+    let std_dir = cache_dir.join("homr_models");
+    let hw_dir = std_dir.join(HW_V7_SUBDIR);
+    let hw_segnet = hw_dir.join(format!("{HW_V7_SEGNET_STEM}.onnx"));
+    let std_segnet = std_dir.join(format!("{SEGNET_STEM}.onnx"));
+    HomrModelPaths {
+        segnet: if is_valid_onnx(&hw_segnet) { hw_segnet } else { std_segnet },
+        encoder: resolve_hw_file(&hw_dir, HW_V7_ENCODER_STEM, HW_ENCODER_ALT),
+        decoder: resolve_hw_file(&hw_dir, HW_V7_DECODER_STEM, HW_DECODER_ALT),
     }
 }
 
 pub fn has_handwriting_v6_weights(cache_dir: &Path) -> bool {
     let hw = expected_handwriting_v6_paths(cache_dir);
     is_valid_onnx(&hw.encoder) && is_valid_onnx(&hw.decoder)
+}
+
+pub fn has_handwriting_v7_weights(cache_dir: &Path) -> bool {
+    let hw = expected_handwriting_v7_paths(cache_dir);
+    is_valid_onnx(&hw.encoder) && is_valid_onnx(&hw.decoder)
+}
+
+pub fn has_segnet_hw_v2_weight(cache_dir: &Path) -> bool {
+    let hw_seg = cache_dir
+        .join("homr_models")
+        .join(HW_V7_SUBDIR)
+        .join(format!("{HW_V7_SEGNET_STEM}.onnx"));
+    is_valid_onnx(&hw_seg)
 }
 
 fn download_and_extract_onnx<F>(
@@ -211,10 +245,10 @@ where
 
 /// Mode-aware model loader:
 /// - `handwriting == false`: standard official `homr` models (for printed scores).
-/// - `handwriting == true`: standard `segnet` + dedicated `v6` handwriting encoder/decoder
-///   under `homr_models/handwriting_v6/`. If `v6` is not yet cached and download fails
-///   (e.g. offline or Release `hw-v6` not yet published), falls back gracefully to standard
-///   `homr` weights + handwriting pipeline and returns `using_v6 = false`.
+/// - `handwriting == true`: dedicated `hw-v7` stack (`segnet_handwriting_v2` +
+///   `encoder_handwriting_v7` + `decoder_handwriting_v7`) under `homr_models/handwriting_v7/`.
+///   If `hw-v7` is not yet cached and download fails (e.g. offline or Release `hw-v7` not yet
+///   published), falls back cleanly to cached `v6`, then standard `homr`, returning `using_hw_v7`.
 pub fn ensure_models_downloaded_for_mode<F>(
     cache_dir: &Path,
     handwriting: bool,
@@ -228,60 +262,87 @@ where
         return Ok((paths, false));
     }
 
-    let hw_paths = expected_handwriting_v6_paths(cache_dir);
-    if !is_valid_onnx(&hw_paths.segnet) {
-        download_and_extract_onnx(
-            BASE_URL,
-            SEGNET_STEM,
-            &hw_paths.segnet,
-            "Notenlinien-Erkennung",
-            1,
-            3,
-            0,
-            3,
-            &mut on_progress,
-        )?;
+    let v7_dir = cache_dir.join("homr_models").join(HW_V7_SUBDIR);
+    let v7_target = HomrModelPaths {
+        segnet: v7_dir.join(format!("{HW_V7_SEGNET_STEM}.onnx")),
+        encoder: resolve_hw_file(&v7_dir, HW_V7_ENCODER_STEM, HW_ENCODER_ALT),
+        decoder: resolve_hw_file(&v7_dir, HW_V7_DECODER_STEM, HW_DECODER_ALT),
+    };
+
+    if v7_target.all_exist() {
+        return Ok((v7_target, true));
     }
 
-    if hw_paths.all_exist() {
-        return Ok((hw_paths, true));
-    }
-
-    let hw_specs = [
-        (HW_V6_ENCODER_STEM, &hw_paths.encoder, "Handschrift v6 Encoder", 2usize),
-        (HW_V6_DECODER_STEM, &hw_paths.decoder, "Handschrift v6 Decoder", 3usize),
+    let v7_specs = [
+        (HW_V7_BASE_URL, HW_V7_SEGNET_STEM, &v7_target.segnet, "Handschrift SegNet-HW v2", 1usize),
+        (HW_V7_BASE_URL, HW_V7_ENCODER_STEM, &v7_target.encoder, "Handschrift v7 Encoder", 2usize),
+        (HW_V7_BASE_URL, HW_V7_DECODER_STEM, &v7_target.decoder, "Handschrift v7 Decoder", 3usize),
     ];
-    let missing = hw_specs.iter().filter(|(_, p, _, _)| !is_valid_onnx(p)).count();
-    let mut done = 0usize;
-    let mut v6_ok = true;
+    let missing_v7 = v7_specs.iter().filter(|(_, _, p, _, _)| !is_valid_onnx(p)).count();
+    let mut done_v7 = 0usize;
+    let mut v7_ok = true;
 
-    for (stem, target_onnx, label, idx) in hw_specs {
+    for (base_url, stem, target_onnx, label, idx) in v7_specs {
         if is_valid_onnx(target_onnx) {
             continue;
         }
         if let Err(err) = download_and_extract_onnx(
-            HW_V6_BASE_URL,
+            base_url,
             stem,
             target_onnx,
             label,
             idx,
             3,
-            done,
-            missing,
+            done_v7,
+            missing_v7,
             &mut on_progress,
         ) {
             on_progress(
                 28,
-                format!("Handschrift-Modell v6 noch nicht erreichbar – nutze Basismodell + Handschrift-Pipeline ({err})"),
+                format!("Handschrift-Paket v7 noch nicht erreichbar – prüfe Fallback ({err})"),
             );
-            v6_ok = false;
+            v7_ok = false;
             break;
         }
-        done += 1;
+        done_v7 += 1;
     }
 
-    if v6_ok && hw_paths.all_exist() {
-        return Ok((hw_paths, true));
+    if v7_ok && v7_target.all_exist() {
+        return Ok((v7_target, true));
+    }
+
+    // If v7 encoder+decoder are present, reuse standard segnet_308 cleanly
+    if is_valid_onnx(&v7_target.encoder) && is_valid_onnx(&v7_target.decoder) {
+        let std_p = expected_model_paths(cache_dir);
+        if !is_valid_onnx(&std_p.segnet) {
+            let _ = download_and_extract_onnx(
+                BASE_URL,
+                SEGNET_STEM,
+                &std_p.segnet,
+                "Notenlinien-Erkennung",
+                1,
+                3,
+                0,
+                1,
+                &mut on_progress,
+            );
+        }
+        if is_valid_onnx(&std_p.segnet) {
+            return Ok((
+                HomrModelPaths {
+                    segnet: std_p.segnet,
+                    encoder: v7_target.encoder,
+                    decoder: v7_target.decoder,
+                },
+                true,
+            ));
+        }
+    }
+
+    // Fallback to cached v6 if available
+    let v6_paths = expected_handwriting_v6_paths(cache_dir);
+    if has_handwriting_v6_weights(cache_dir) && is_valid_onnx(&v6_paths.segnet) {
+        return Ok((v6_paths, false));
     }
 
     let std_paths = ensure_models_downloaded(cache_dir, on_progress)?;
@@ -319,10 +380,11 @@ fn extract_onnx_from_zip(zip_path: &Path, target_onnx: &Path) -> Result<(), Stri
 pub struct NativeModelStatus {
     pub standard_installed: bool,
     pub standard_size_mb: f32,
-    pub handwriting_v6_installed: bool,
-    pub handwriting_v6_size_mb: f32,
+    pub handwriting_v7_installed: bool,
+    pub handwriting_v7_size_mb: f32,
+    pub segnet_hw_v2_installed: bool,
     pub models_dir: String,
-    pub hw_v6_release_url: String,
+    pub hw_v7_release_url: String,
 }
 
 fn file_size_bytes(path: &Path) -> u64 {
@@ -331,39 +393,45 @@ fn file_size_bytes(path: &Path) -> u64 {
 
 pub fn inspect_model_status(cache_dir: &Path) -> NativeModelStatus {
     let std_paths = expected_model_paths(cache_dir);
-    let hw_paths = expected_handwriting_v6_paths(cache_dir);
+    let v7_dir = cache_dir.join("homr_models").join(HW_V7_SUBDIR);
+    let v7_seg = v7_dir.join(format!("{HW_V7_SEGNET_STEM}.onnx"));
+    let v7_enc = resolve_hw_file(&v7_dir, HW_V7_ENCODER_STEM, HW_ENCODER_ALT);
+    let v7_dec = resolve_hw_file(&v7_dir, HW_V7_DECODER_STEM, HW_DECODER_ALT);
 
     let std_bytes = file_size_bytes(&std_paths.segnet)
         + file_size_bytes(&std_paths.encoder)
         + file_size_bytes(&std_paths.decoder);
-    let hw_bytes = file_size_bytes(&hw_paths.encoder) + file_size_bytes(&hw_paths.decoder);
+    let v7_bytes = file_size_bytes(&v7_seg) + file_size_bytes(&v7_enc) + file_size_bytes(&v7_dec);
 
     NativeModelStatus {
         standard_installed: std_paths.all_exist(),
         standard_size_mb: ((std_bytes as f64) / (1024.0 * 1024.0) * 10.0).round() as f32 / 10.0,
-        handwriting_v6_installed: is_valid_onnx(&hw_paths.encoder)
-            && is_valid_onnx(&hw_paths.decoder),
-        handwriting_v6_size_mb: ((hw_bytes as f64) / (1024.0 * 1024.0) * 10.0).round() as f32 / 10.0,
+        handwriting_v7_installed: is_valid_onnx(&v7_enc) && is_valid_onnx(&v7_dec),
+        handwriting_v7_size_mb: ((v7_bytes as f64) / (1024.0 * 1024.0) * 10.0).round() as f32 / 10.0,
+        segnet_hw_v2_installed: is_valid_onnx(&v7_seg),
         models_dir: cache_dir.join("homr_models").to_string_lossy().to_string(),
-        hw_v6_release_url: HW_V6_BASE_URL.to_string(),
+        hw_v7_release_url: HW_V7_BASE_URL.to_string(),
     }
 }
 
-/// Explicitly downloads the `v6` handwriting ONNX pair (plus `segnet` if absent) and
-/// returns the exact HTTP/IO error instead of silently falling back.
-pub fn download_handwriting_v6_strict<F>(cache_dir: &Path, mut on_progress: F) -> Result<(), String>
+/// Explicitly downloads the `hw-v7` handwriting package (`segnet_handwriting_v2` +
+/// `encoder_handwriting_v7` + `decoder_handwriting_v7`) and returns the exact HTTP/IO error.
+pub fn download_handwriting_v7_strict<F>(cache_dir: &Path, mut on_progress: F) -> Result<(), String>
 where
     F: FnMut(u8, String),
 {
-    let hw_paths = expected_handwriting_v6_paths(cache_dir);
+    let v7_dir = cache_dir.join("homr_models").join(HW_V7_SUBDIR);
+    let v7_seg = v7_dir.join(format!("{HW_V7_SEGNET_STEM}.onnx"));
+    let v7_enc = resolve_hw_file(&v7_dir, HW_V7_ENCODER_STEM, HW_ENCODER_ALT);
+    let v7_dec = resolve_hw_file(&v7_dir, HW_V7_DECODER_STEM, HW_DECODER_ALT);
     let specs = [
-        (BASE_URL, SEGNET_STEM, &hw_paths.segnet, "Notenlinien-Erkennung", 1usize),
-        (HW_V6_BASE_URL, HW_V6_ENCODER_STEM, &hw_paths.encoder, "Handschrift v6 Encoder", 2usize),
-        (HW_V6_BASE_URL, HW_V6_DECODER_STEM, &hw_paths.decoder, "Handschrift v6 Decoder", 3usize),
+        (HW_V7_BASE_URL, HW_V7_SEGNET_STEM, &v7_seg, "Handschrift SegNet-HW v2", 1usize),
+        (HW_V7_BASE_URL, HW_V7_ENCODER_STEM, &v7_enc, "Handschrift v7 Encoder", 2usize),
+        (HW_V7_BASE_URL, HW_V7_DECODER_STEM, &v7_dec, "Handschrift v7 Decoder", 3usize),
     ];
     let total_missing = specs.iter().filter(|(_, _, p, _, _)| !is_valid_onnx(p)).count();
     if total_missing == 0 {
-        on_progress(100, "Handschrift-Paket v6 ist bereits vollständig installiert.".into());
+        on_progress(100, "Handschrift-Paket v7 ist bereits vollständig installiert.".into());
         return Ok(());
     }
 
@@ -386,7 +454,7 @@ where
         done_count += 1;
     }
 
-    on_progress(100, "Handschrift-Paket v6 erfolgreich installiert!".into());
+    on_progress(100, "Handschrift-Paket v7 erfolgreich installiert!".into());
     Ok(())
 }
 
@@ -416,17 +484,36 @@ mod tests {
     }
 
     #[test]
+    fn handwriting_v7_uses_segnet_hw_v2_when_present_and_stays_separate_from_standard() {
+        let tmp = tempfile::tempdir().unwrap();
+        let std_p = expected_model_paths(tmp.path());
+        let v7_dir = tmp.path().join("homr_models").join(HW_V7_SUBDIR);
+
+        // Falls back to std segnet before segnet_handwriting_v2 is downloaded
+        let v7_before = expected_handwriting_v7_paths(tmp.path());
+        assert_eq!(v7_before.segnet, std_p.segnet);
+        assert!(v7_before.encoder.to_string_lossy().contains(HW_V7_SUBDIR));
+        assert!(v7_before.decoder.to_string_lossy().contains(HW_V7_SUBDIR));
+
+        let v7_seg = v7_dir.join(format!("{HW_V7_SEGNET_STEM}.onnx"));
+        write_dummy_onnx(&v7_seg);
+        let v7_after = expected_handwriting_v7_paths(tmp.path());
+        assert_eq!(v7_after.segnet, v7_seg);
+        assert!(has_segnet_hw_v2_weight(tmp.path()));
+    }
+
+    #[test]
     fn handwriting_v6_accepts_sideloaded_alt_filenames_only_when_both_valid() {
         let tmp = tempfile::tempdir().unwrap();
         let hw_dir = tmp.path().join("homr_models").join(HW_V6_SUBDIR);
 
         assert!(!has_handwriting_v6_weights(tmp.path()));
 
-        let enc_alt = hw_dir.join(HW_V6_ENCODER_ALT);
+        let enc_alt = hw_dir.join(HW_ENCODER_ALT);
         write_dummy_onnx(&enc_alt);
         assert!(!has_handwriting_v6_weights(tmp.path()));
 
-        let dec_alt = hw_dir.join(HW_V6_DECODER_ALT);
+        let dec_alt = hw_dir.join(HW_DECODER_ALT);
         write_dummy_onnx(&dec_alt);
         assert!(has_handwriting_v6_weights(tmp.path()));
 

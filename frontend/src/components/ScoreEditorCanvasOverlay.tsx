@@ -37,6 +37,11 @@ import type { UiLanguage } from '../utils/uiTheme';
 
 export type InkCommitMode = 'measure-change' | 'manual' | 'auto-slow';
 
+export interface EditorCursorTarget {
+  measureNumber: number;
+  beatOffset?: number;
+}
+
 export interface ScoreEditorCanvasOverlayProps {
   lang: UiLanguage;
   containerRef: React.RefObject<HTMLDivElement | null>;
@@ -56,7 +61,8 @@ export interface ScoreEditorCanvasOverlayProps {
   selectedTargets: NoteTarget[];
   onSelectedTargetsChange: (targets: NoteTarget[]) => void;
   onActiveMeasureChange?: (measureNumber: number) => void;
-  onApplyXml: (nextXml: string) => void;
+  onApplyXml: (nextXml: string, cursorTarget?: EditorCursorTarget) => void;
+  onApplyXmlBatch?: (stepXmls: string[], cursorTarget?: EditorCursorTarget) => void;
   onUndo: () => void;
   onRedo?: () => void;
   onAccidentalConsumed?: () => void;
@@ -176,6 +182,7 @@ export const ScoreEditorCanvasOverlay: React.FC<ScoreEditorCanvasOverlayProps> =
   onSelectedTargetsChange,
   onActiveMeasureChange,
   onApplyXml,
+  onApplyXmlBatch,
   onUndo,
   onRedo,
   onAccidentalConsumed,
@@ -693,6 +700,7 @@ export const ScoreEditorCanvasOverlay: React.FC<ScoreEditorCanvasOverlayProps> =
       return;
     }
 
+    const beforeSlots = getMeasureNoteSlots(xml, placement.measureNumber);
     const nextXml = insertNoteSmart(xml, placement.measureNumber, {
       staff: placement.staff,
       step: placement.step,
@@ -707,13 +715,34 @@ export const ScoreEditorCanvasOverlay: React.FC<ScoreEditorCanvasOverlayProps> =
         placement.placementKind === 'chord' ? placement.chordTargetNoteIndex : undefined,
       atNoteIndex:
         placement.placementKind === 'single' ? placement.insertAtNoteIndex : undefined,
+      targetBeatOffset:
+        placement.placementKind === 'single' ? placement.targetBeatOffset : undefined,
     });
+    const afterSlots = getMeasureNoteSlots(nextXml, placement.measureNumber);
+    const insertedSlot =
+      (placement.placementKind === 'chord' && placement.chordTargetNoteIndex !== undefined
+        ? afterSlots.find((s) => s.noteIndex === placement.chordTargetNoteIndex)
+        : undefined) ??
+      afterSlots.find(
+        (s) =>
+          s.staff === placement.staff &&
+          s.isRest === isRest &&
+          (isRest || (s.step === placement.step && s.octave === placement.octave)) &&
+          (s.noteIndex >= beforeSlots.length ||
+            beforeSlots[s.noteIndex]?.isRest !== isRest ||
+            beforeSlots[s.noteIndex]?.step !== s.step ||
+            beforeSlots[s.noteIndex]?.octave !== s.octave)
+      );
+    const cursorTarget: EditorCursorTarget = {
+      measureNumber: placement.measureNumber,
+      beatOffset: insertedSlot?.beatOffset ?? placement.targetBeatOffset,
+    };
     if (!isRest) {
       onPreviewMidi(pitchToMidi(placement.step, placement.octave, accidental));
       onAccidentalConsumed?.();
     }
     onActiveMeasureChange?.(placement.measureNumber);
-    onApplyXml(nextXml);
+    onApplyXml(nextXml, cursorTarget);
     if (e.pointerType === 'touch') {
       setGhost(null);
     }
@@ -892,22 +921,55 @@ export const ScoreEditorCanvasOverlay: React.FC<ScoreEditorCanvasOverlayProps> =
       let nextXml = xml;
       let changed = false;
       let appliedViaCallback = false;
+      const stepXmls: string[] = [];
+      const insertedCountByMeasure = new Map<number, number>();
+      const seqInsertCursorByKey = new Map<
+        string,
+        { origAtIdx: number | undefined; nextAtIdx: number }
+      >();
+      let lastCursorTarget: EditorCursorTarget | undefined;
       const labels: string[] = [];
       let previewMidi: number | null = null;
 
+      const resolveSequentialAtIdx = (
+        measureNumber: number,
+        staff: number,
+        origAtIdx: number | undefined
+      ): number | undefined => {
+        const key = `${measureNumber}:${staff}`;
+        const prevSeq = seqInsertCursorByKey.get(key);
+        if (prevSeq && prevSeq.origAtIdx === origAtIdx) {
+          return prevSeq.nextAtIdx;
+        }
+        if (origAtIdx === undefined) return undefined;
+        return origAtIdx + (insertedCountByMeasure.get(measureNumber) ?? 0);
+      };
+
       for (const act of actions) {
         if (act.label) labels.push(act.label);
+        const xmlBefore = nextXml;
         if (act.kind === 'delete') {
           if (act.targets.length > 0) {
             nextXml = batchDeleteNotes(nextXml, act.targets);
-            changed = true;
+            if (nextXml !== xmlBefore) {
+              changed = true;
+              stepXmls.push(nextXml);
+              lastCursorTarget = { measureNumber: act.targets[0].measureNumber };
+            }
           }
         } else if (act.kind === 'slur') {
           nextXml = addSlurBetweenNotes(nextXml, act.from, act.to);
-          changed = true;
+          if (nextXml !== xmlBefore) {
+            changed = true;
+            stepXmls.push(nextXml);
+          }
         } else if (act.kind === 'accidental') {
           nextXml = batchModifyNotes(nextXml, [act.target], { alter: act.alter });
-          changed = true;
+          if (nextXml !== xmlBefore) {
+            changed = true;
+            stepXmls.push(nextXml);
+            lastCursorTarget = { measureNumber: act.target.measureNumber };
+          }
           onActiveMeasureChange?.(act.target.measureNumber);
         } else if (act.kind === 'beam') {
           if (act.targets.length > 0) {
@@ -917,7 +979,11 @@ export const ScoreEditorCanvasOverlay: React.FC<ScoreEditorCanvasOverlayProps> =
               act.durationType,
               act.isTriplet
             );
-            changed = true;
+            if (nextXml !== xmlBefore) {
+              changed = true;
+              stepXmls.push(nextXml);
+              lastCursorTarget = { measureNumber: act.targets[0].measureNumber };
+            }
             onActiveMeasureChange?.(act.targets[0].measureNumber);
           }
         } else if (act.kind === 'hairpin') {
@@ -931,11 +997,19 @@ export const ScoreEditorCanvasOverlay: React.FC<ScoreEditorCanvasOverlayProps> =
               Math.max(1, act.endMeasure - act.startMeasure + 1),
               act.hairpinType
             );
-            changed = true;
+            if (nextXml !== xmlBefore) {
+              changed = true;
+              stepXmls.push(nextXml);
+            }
           }
           onActiveMeasureChange?.(act.startMeasure);
         } else if (act.kind === 'insert') {
           const effAlter = act.alter ?? (act.isRest ? null : accidental);
+          const beforeSlots = getMeasureNoteSlots(nextXml, act.measureNumber);
+          const effAtIdx =
+            act.placementKind === 'single'
+              ? resolveSequentialAtIdx(act.measureNumber, act.staff, act.atNoteIndex)
+              : undefined;
           nextXml = insertNoteSmart(nextXml, act.measureNumber, {
             staff: act.staff,
             step: act.step,
@@ -947,15 +1021,62 @@ export const ScoreEditorCanvasOverlay: React.FC<ScoreEditorCanvasOverlayProps> =
             isTriplet: act.isTriplet,
             placementKind: act.placementKind,
             chordTargetNoteIndex: act.chordTargetNoteIndex,
-            atNoteIndex: act.atNoteIndex,
+            atNoteIndex: effAtIdx,
+            targetBeatOffset: act.placementKind === 'single' ? act.targetBeatOffset : undefined,
           });
-          changed = true;
+          if (nextXml !== xmlBefore) {
+            const afterSlots = getMeasureNoteSlots(nextXml, act.measureNumber);
+            const delta = Math.max(0, afterSlots.length - beforeSlots.length);
+            insertedCountByMeasure.set(
+              act.measureNumber,
+              (insertedCountByMeasure.get(act.measureNumber) ?? 0) + delta
+            );
+            const newSlot =
+              (effAtIdx !== undefined
+                ? afterSlots.find(
+                    (s) =>
+                      s.noteIndex === effAtIdx &&
+                      s.staff === act.staff &&
+                      s.isRest === act.isRest
+                  )
+                : undefined) ??
+              afterSlots.find(
+                (s) =>
+                  s.staff === act.staff &&
+                  s.isRest === act.isRest &&
+                  (act.isRest || (s.step === act.step && s.octave === act.octave)) &&
+                  (s.noteIndex >= beforeSlots.length ||
+                    beforeSlots[s.noteIndex]?.isRest !== act.isRest ||
+                    beforeSlots[s.noteIndex]?.step !== s.step ||
+                    beforeSlots[s.noteIndex]?.octave !== s.octave)
+              );
+            if (newSlot && act.placementKind === 'single') {
+              seqInsertCursorByKey.set(`${act.measureNumber}:${act.staff}`, {
+                origAtIdx: act.atNoteIndex,
+                nextAtIdx: newSlot.noteIndex + 1,
+              });
+            }
+            lastCursorTarget = {
+              measureNumber: act.measureNumber,
+              beatOffset: newSlot?.beatOffset ?? act.targetBeatOffset,
+            };
+            changed = true;
+            stepXmls.push(nextXml);
+          }
           if (!act.isRest && previewMidi === null) {
             previewMidi = pitchToMidi(act.step, act.octave, effAlter);
           }
           onActiveMeasureChange?.(act.measureNumber);
         } else if (act.kind === 'chord') {
+          const chordXmlBefore = nextXml;
+          const chordBeforeSlots = getMeasureNoteSlots(nextXml, act.measureNumber);
+          const effAtIdx =
+            act.chordTargetNoteIndex === undefined
+              ? resolveSequentialAtIdx(act.measureNumber, act.staff, act.atNoteIndex)
+              : undefined;
           let chordAnchorIdx: number | undefined = act.chordTargetNoteIndex;
+          let rootBeatOffset: number | undefined = act.targetBeatOffset;
+
           act.notes.forEach((n, idx) => {
             const effAlter = n.alter ?? accidental;
             const useChord = idx > 0 || chordAnchorIdx !== undefined;
@@ -971,13 +1092,19 @@ export const ScoreEditorCanvasOverlay: React.FC<ScoreEditorCanvasOverlayProps> =
               isTriplet: act.isTriplet,
               placementKind: useChord ? 'chord' : 'single',
               chordTargetNoteIndex: useChord ? chordAnchorIdx : undefined,
-              atNoteIndex: !useChord ? act.atNoteIndex : undefined,
+              atNoteIndex: !useChord ? effAtIdx : undefined,
+              targetBeatOffset: !useChord ? act.targetBeatOffset : undefined,
             });
             if (idx === 0 && chordAnchorIdx === undefined && beforeSlots) {
               const afterSlots = getMeasureNoteSlots(nextXml, act.measureNumber);
               const target =
-                (act.atNoteIndex !== undefined
-                  ? afterSlots.find((s) => s.noteIndex === act.atNoteIndex && !s.isRest && s.staff === act.staff)
+                (effAtIdx !== undefined
+                  ? afterSlots.find(
+                      (s) =>
+                        s.noteIndex === effAtIdx &&
+                        !s.isRest &&
+                        s.staff === act.staff
+                    )
                   : undefined) ??
                 afterSlots.find(
                   (s) =>
@@ -990,13 +1117,44 @@ export const ScoreEditorCanvasOverlay: React.FC<ScoreEditorCanvasOverlayProps> =
                       beforeSlots[s.noteIndex]?.step !== n.step ||
                       beforeSlots[s.noteIndex]?.octave !== n.octave)
                 );
-              if (target) chordAnchorIdx = target.noteIndex;
+              if (target) {
+                chordAnchorIdx = target.noteIndex;
+                rootBeatOffset = target.beatOffset;
+              }
             }
-            changed = true;
             if (previewMidi === null) {
               previewMidi = pitchToMidi(n.step, n.octave, effAlter);
             }
           });
+
+          if (nextXml !== chordXmlBefore) {
+            const chordAfterSlots = getMeasureNoteSlots(nextXml, act.measureNumber);
+            const delta = Math.max(0, chordAfterSlots.length - chordBeforeSlots.length);
+            insertedCountByMeasure.set(
+              act.measureNumber,
+              (insertedCountByMeasure.get(act.measureNumber) ?? 0) + delta
+            );
+            if (chordAnchorIdx !== undefined && act.chordTargetNoteIndex === undefined) {
+              const rootSlot = chordAfterSlots.find((s) => s.noteIndex === chordAnchorIdx);
+              if (rootSlot) {
+                rootBeatOffset = rootSlot.beatOffset;
+                const lastInGroup = chordAfterSlots
+                  .filter((s) => s.chordRootNoteIndex === rootSlot.chordRootNoteIndex)
+                  .reduce((mx, s) => Math.max(mx, s.noteIndex), chordAnchorIdx);
+                seqInsertCursorByKey.set(`${act.measureNumber}:${act.staff}`, {
+                  origAtIdx: act.atNoteIndex,
+                  nextAtIdx: lastInGroup + 1,
+                });
+              }
+            }
+            lastCursorTarget = {
+              measureNumber: act.measureNumber,
+              beatOffset: rootBeatOffset,
+            };
+            changed = true;
+            // Push ONE undo snapshot for the entire chord
+            stepXmls.push(nextXml);
+          }
           onActiveMeasureChange?.(act.measureNumber);
         }
       }
@@ -1005,7 +1163,11 @@ export const ScoreEditorCanvasOverlay: React.FC<ScoreEditorCanvasOverlayProps> =
         showToast(labels.join(' · ') || t(lang, 'editor.inkRecognized'), true);
       } else if (changed && nextXml !== xml) {
         if (previewMidi !== null) onPreviewMidi(previewMidi);
-        onApplyXml(nextXml);
+        if (stepXmls.length > 1 && onApplyXmlBatch) {
+          onApplyXmlBatch(stepXmls, lastCursorTarget);
+        } else {
+          onApplyXml(nextXml, lastCursorTarget);
+        }
         showToast(labels.join(' · ') || t(lang, 'editor.inkRecognized'), true);
       } else {
         showToast(t(lang, 'editor.inkNone'), false);
@@ -1019,6 +1181,7 @@ export const ScoreEditorCanvasOverlay: React.FC<ScoreEditorCanvasOverlayProps> =
       onActiveMeasureChange,
       onApplyHairpin,
       onApplyXml,
+      onApplyXmlBatch,
       onPreviewMidi,
       showToast,
       xml,

@@ -94,10 +94,11 @@ export async function getTauriCapabilities(): Promise<SystemCapabilities | null>
 export interface NativeModelStatus {
   standard_installed: boolean;
   standard_size_mb: number;
-  handwriting_v6_installed: boolean;
-  handwriting_v6_size_mb: number;
+  handwriting_v7_installed: boolean;
+  handwriting_v7_size_mb: number;
+  segnet_hw_v2_installed: boolean;
   models_dir: string;
-  hw_v6_release_url: string;
+  hw_v7_release_url: string;
 }
 
 export async function getTauriModelStatus(): Promise<NativeModelStatus | null> {

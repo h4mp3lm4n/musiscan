@@ -5385,6 +5385,25 @@ button:focus:not(:focus-visible) {
   gap: 0.45rem;
 }
 
+.score-template-preview {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 0.25rem;
+  padding: 0.55rem 0.65rem;
+  border-radius: 10px;
+  background: var(--surface);
+  border: 1px solid var(--border);
+  color: var(--text);
+}
+
+.score-template-preview-svg {
+  width: 100%;
+  max-width: 340px;
+  height: auto;
+  display: block;
+}
+
 .layer-menu-popover {
   position: relative;
 }

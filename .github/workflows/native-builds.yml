@@ -203,9 +203,6 @@ jobs:
               /usr/libexec/PlistBuddy -c "Set :LSSupportsOpeningDocumentsInPlace true" "$PLIST"
           fi
 
-          mkdir -p src-tauri/gen/apple/Frameworks
-          cp -R /tmp/ort-ios/onnxruntime.xcframework src-tauri/gen/apple/Frameworks/
-
           python3 - <<'PY'
           from pathlib import Path
           import re
@@ -213,47 +210,66 @@ jobs:
           yml_path = Path("src-tauri/gen/apple/project.yml")
           if yml_path.exists():
               txt = yml_path.read_text(encoding="utf-8")
-              if "onnxruntime.xcframework" not in txt:
-                  dep_block = (
-                      "    dependencies:\n"
-                      "      - framework: Frameworks/onnxruntime.xcframework\n"
-                      "        embed: false\n"
-                      "      - sdk: Foundation.framework\n"
-                      "      - sdk: Accelerate.framework\n"
-                      "      - sdk: CoreML.framework\n"
-                      "        weak: true\n"
-                  )
-                  # Inject under existing `dependencies:` of the *_iOS target if present
+
+              # Link static /tmp/ort-ios/lib/libonnxruntime.a ONCE (avoid xcframework duplicate symbols)
+              sdk_deps = (
+                  "      - sdk: Foundation.framework\n"
+                  "      - sdk: Accelerate.framework\n"
+                  "      - sdk: CoreML.framework\n"
+                  "        weak: true\n"
+                  "      - sdk: Security.framework\n"
+              )
+              if "CoreML.framework" not in txt:
                   m = re.search(r"(\n  [^\n]*_iOS:\n(?:    .*\n)*?)(    dependencies:\n)", txt)
                   if m:
-                      txt = txt[:m.end(2)] + (
-                          "      - framework: Frameworks/onnxruntime.xcframework\n"
-                          "        embed: false\n"
-                          "      - sdk: Foundation.framework\n"
-                          "      - sdk: Accelerate.framework\n"
-                          "      - sdk: CoreML.framework\n"
-                          "        weak: true\n"
-                      ) + txt[m.end(2):]
+                      txt = txt[:m.end(2)] + sdk_deps + txt[m.end(2):]
                   else:
                       m2 = re.search(r"(\n  [^\n]*_iOS:\n)", txt)
                       if m2:
-                          txt = txt[:m2.end(1)] + dep_block + txt[m2.end(1):]
-              if "OTHER_LDFLAGS" in txt and "-lc++" not in txt:
+                          txt = txt[:m2.end(1)] + "    dependencies:\n" + sdk_deps + txt[m2.end(1):]
+
+              # Add LIBRARY_SEARCH_PATHS, OTHER_LDFLAGS, and disable script sandboxing
+              if "LIBRARY_SEARCH_PATHS" in txt and "/tmp/ort-ios/lib" not in txt:
                   txt = re.sub(
-                      r"(OTHER_LDFLAGS:\s*\[)([^\]]*)\]",
-                      lambda mm: f"{mm.group(1)}{mm.group(2)}, \"-lc++\"]" if mm.group(2).strip() else f"{mm.group(1)}\"-lc++\"]",
+                      r"(LIBRARY_SEARCH_PATHS:\s*\[)([^\]]*)\]",
+                      lambda mm: f'{mm.group(1)}{mm.group(2)}, "/tmp/ort-ios/lib"]' if mm.group(2).strip() else f'{mm.group(1)}"/tmp/ort-ios/lib"]',
                       txt,
                       count=1,
                   )
-              elif "-lc++" not in txt:
+              elif "/tmp/ort-ios/lib" not in txt:
                   txt = re.sub(
                       r"(settings:\n      base:\n)",
-                      r'\1        OTHER_LDFLAGS: ["$(inherited)", "-lc++"]\n',
+                      r'\1        LIBRARY_SEARCH_PATHS: ["$(inherited)", "/tmp/ort-ios/lib"]\n',
                       txt,
                       count=1,
                   )
+
+              if "OTHER_LDFLAGS" in txt and "-lonnxruntime" not in txt:
+                  txt = re.sub(
+                      r"(OTHER_LDFLAGS:\s*\[)([^\]]*)\]",
+                      lambda mm: f'{mm.group(1)}{mm.group(2)}, "-lonnxruntime", "-lc++", "-lz"]' if mm.group(2).strip() else f'{mm.group(1)}"-lonnxruntime", "-lc++", "-lz"]',
+                      txt,
+                      count=1,
+                  )
+              elif "-lonnxruntime" not in txt:
+                  txt = re.sub(
+                      r"(settings:\n      base:\n)",
+                      r'\1        OTHER_LDFLAGS: ["$(inherited)", "-lonnxruntime", "-lc++", "-lz"]\n',
+                      txt,
+                      count=1,
+                  )
+
+              if "ENABLE_USER_SCRIPT_SANDBOXING" not in txt:
+                  txt = re.sub(
+                      r"(settings:\n      base:\n)",
+                      r'\1        ENABLE_USER_SCRIPT_SANDBOXING: "NO"\n',
+                      txt,
+                      count=1,
+                  )
+
               yml_path.write_text(txt, encoding="utf-8")
-              print("Patched project.yml successfully")
+              print("=== PATCHED project.yml ===")
+              print(txt)
           PY
 
           (cd src-tauri/gen/apple && xcodegen generate)
@@ -274,18 +290,22 @@ jobs:
           echo "Using project=$XCODEPROJ scheme=$SCHEME"
 
           DERIVED="src-tauri/gen/apple/build/DerivedData"
-          xcodebuild \
+          if ! xcodebuild \
             -project "$XCODEPROJ" \
             -scheme "$SCHEME" \
             -configuration Release \
-            -sdk iphoneos \
-            -arch arm64 \
+            -destination "generic/platform=iOS" \
             -derivedDataPath "$DERIVED" \
             CODE_SIGN_IDENTITY="" \
             CODE_SIGNING_REQUIRED=NO \
             CODE_SIGNING_ALLOWED=NO \
             DEVELOPMENT_TEAM="" \
-            build
+            ENABLE_USER_SCRIPT_SANDBOXING=NO \
+            build 2>&1 | tee /tmp/xcodebuild.log; then
+            echo "=== XCODEBUILD ERROR SUMMARY ==="
+            grep -iE "error:|Undefined symbols|duplicate symbol|ld:|FAILED" /tmp/xcodebuild.log | tail -n 120 || tail -n 120 /tmp/xcodebuild.log
+            exit 1
+          fi
 
           APP_PATH=$(find "$DERIVED/Build/Products/Release-iphoneos" -maxdepth 2 -name "*.app" | head -n 1)
           echo "Built app: $APP_PATH"

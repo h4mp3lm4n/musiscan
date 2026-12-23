@@ -12,6 +12,7 @@ import {
   type RenderedNoteHit,
   type ScoreGeometryMap,
 } from './scoreGeometry';
+import { classifyHomusCluster } from './homusClassifier';
 
 export interface InkPoint {
   x: number;
@@ -35,6 +36,7 @@ export interface DirectInkInsertAction {
   isTriplet?: boolean;
   chordTargetNoteIndex?: number;
   atNoteIndex?: number;
+  targetBeatOffset?: number;
   x: number;
   y: number;
   confidence: number;
@@ -56,6 +58,7 @@ export interface DirectInkChordAction {
   isTriplet?: boolean;
   chordTargetNoteIndex?: number;
   atNoteIndex?: number;
+  targetBeatOffset?: number;
   x: number;
   y: number;
   confidence: number;
@@ -649,6 +652,15 @@ function classifyNoteheadStroke(m: StrokeMetrics, ls: number): HeadCandidate | n
 function classifyAccidentalGroup(strokes: StrokeMetrics[], ls: number): EditorAccidental {
   if (strokes.length === 0) return null;
 
+  // Learned HOMUS-2.0 online pen-stroke classifier (96.98% Top-1) takes priority when confident
+  const homusPred = classifyHomusCluster(strokes.map((s) => s.points));
+  if (homusPred && homusPred.confidence >= 0.65) {
+    if (homusPred.label === 'Sharp') return 1;
+    if (homusPred.label === 'Flat') return -1;
+    if (homusPred.label === 'Natural') return 0;
+    if (homusPred.label === 'Double-Sharp') return 2;
+  }
+
   // Sharp `#`: 3-5 strokes (at least 1 vertical-ish + at least 1 horizontal-ish crossing)
   if (strokes.length >= 3 && strokes.length <= 5) {
     let vertCount = 0;
@@ -1214,9 +1226,9 @@ export function recognizeDirectInk(
         if (curRole.isStem && candRole.isStem && cxDiff > ls * 1.15) continue;
 
         // Allow vertical chord stacks at similar X even across a wider interval
-        const sameColumn = cxDiff <= Math.max(12, ls * 1.25);
+        const sameColumn = cxDiff <= Math.max(16, ls * 1.85);
         const hGap = Math.max(11, ls * 1.4);
-        const vGap = sameColumn ? Math.max(36, ls * 4.5) : Math.max(20, ls * 2.5);
+        const vGap = sameColumn ? Math.max(44, ls * 5.2) : Math.max(20, ls * 2.5);
         if (boxesClose(cur, cand, hGap, vGap)) {
           visited.add(cand.index);
           queue.push(cand);
@@ -1345,8 +1357,50 @@ export function recognizeDirectInk(
     }
 
     // -----------------------------------------------------------------------
-    // 5a) Check Rest gestures first when single stroke or clear rest pattern
+    // 5a) Check Rest gestures first (HOMUS classifier + geometric fallbacks)
     // -----------------------------------------------------------------------
+    if (cluster.length <= 2 && overlappingBeams === 0) {
+      const restPred = classifyHomusCluster(cluster.map((s) => s.points));
+      if (restPred && restPred.confidence >= 0.72) {
+        let restDur: EditorDuration | null = null;
+        if (restPred.label === 'Quarter-Rest') restDur = 'quarter';
+        else if (restPred.label === 'Eighth-Rest') restDur = 'eighth';
+        else if (restPred.label === 'Sixteenth-Rest') restDur = '16th';
+        else if (restPred.label === 'Thirty-Two-Rest') restDur = '32nd';
+        else if (
+          restPred.label === 'Whole-Half-Rest' &&
+          clusterCy >= measure.staffTopY - ls * 0.5 &&
+          clusterCy <= measure.staffBottomY + ls * 0.5
+        ) {
+          const staffStep = Math.round((measure.staffBottomY - clusterCy) / (ls / 2));
+          restDur = staffStep >= 5 ? 'whole' : 'half';
+        }
+        if (restDur) {
+          const placement = resolvePointerPlacement(geom, clusterCx, clusterCy, 'single', true);
+          if (placement) {
+            actions.push({
+              kind: 'insert',
+              measureNumber: placement.measureNumber,
+              staff: placement.staff,
+              placementKind: 'single',
+              step: placement.step,
+              octave: placement.octave,
+              alter: null,
+              durationType: restDur,
+              dotted: false,
+              isRest: true,
+              atNoteIndex: placement.insertAtNoteIndex,
+              x: clusterCx,
+              y: clusterCy,
+              confidence: restPred.confidence,
+              label: REST_LABEL[restDur],
+            });
+            continue;
+          }
+        }
+      }
+    }
+
     if (cluster.length === 1 && overlappingBeams === 0) {
       const s = cluster[0];
 
@@ -1562,12 +1616,16 @@ export function recognizeDirectInk(
     const dotStrokes: StrokeMetrics[] = [];
     const leftAccidentalStrokes: StrokeMetrics[] = [];
     const flagCandidates: StrokeMetrics[] = [];
+    const ledgerLineStrokes: StrokeMetrics[] = [];
 
     for (const h of heads) {
       const m = cluster.find((s) => s.index === h.strokeIndex)!;
       if (h.cx > primaryHeadX + ls * 0.65 && isSmallDotStroke(m, ls)) {
         dotStrokes.push(m);
-      } else if (h.cx < primaryHeadX - ls * 1.05) {
+      } else if (
+        h.cx < primaryHeadX - ls * 1.55 &&
+        heads.some((o) => o !== h && Math.abs(o.cy - h.cy) <= ls * 0.75)
+      ) {
         leftAccidentalStrokes.push(m);
       } else {
         finalHeads.push(h);
@@ -1605,7 +1663,16 @@ export function recognizeDirectInk(
     }
 
     for (const u of unassigned) {
-      if (
+      const isLedger =
+        isHorizontalBarStroke(u, ls) &&
+        u.width <= ls * 2.8 &&
+        (u.cy > measure.staffBottomY + ls * 0.35 || u.cy < measure.staffTopY - ls * 0.35) &&
+        finalHeads.some(
+          (fh) => Math.abs(u.cx - fh.cx) <= ls * 1.4 && Math.abs(u.cy - fh.cy) <= ls * 0.9
+        );
+      if (isLedger) {
+        ledgerLineStrokes.push(u);
+      } else if (
         isSmallDotStroke(u, ls) &&
         u.cx > headAvgX + ls * 0.45 &&
         u.cy >= headMinY - ls * 1.1 &&
@@ -1624,6 +1691,60 @@ export function recognizeDirectInk(
       }
     }
 
+    // Ledger-line-aware pitch resolution:
+    // A notehead drawn below the bottom staff line WITHOUT a ledger line snaps to the space just
+    // beneath the staff (Treble D4 / Bass F2) instead of drifting down to C4 / B3.
+    const resolveInkHeadPitch = (
+      headCx: number,
+      headCy: number
+    ): ReturnType<typeof staffYToPitch> => {
+      const nearLedger = ledgerLineStrokes.find(
+        (l) => Math.abs(l.cx - headCx) <= ls * 1.4 && Math.abs(l.cy - headCy) <= ls * 0.9
+      );
+      if (headCy > measure.staffBottomY + ls * 0.15) {
+        if (!nearLedger && headCy <= measure.staffBottomY + ls * 1.4) {
+          return staffYToPitch(
+            measure.staffBottomY + ls * 0.5,
+            measure.clef,
+            measure.staffBottomY,
+            ls
+          );
+        }
+        if (nearLedger && Math.abs(headCy - nearLedger.cy) <= ls * 0.35) {
+          const raw = staffYToPitch(nearLedger.cy, measure.clef, measure.staffBottomY, ls);
+          const evenStep =
+            raw.staffStepOffset % 2 !== 0
+              ? raw.staffStepOffset <= -1
+                ? raw.staffStepOffset - 1
+                : raw.staffStepOffset
+              : raw.staffStepOffset;
+          const evenY = measure.staffBottomY - evenStep * (ls / 2);
+          return staffYToPitch(evenY, measure.clef, measure.staffBottomY, ls);
+        }
+      } else if (headCy < measure.staffTopY - ls * 0.15) {
+        if (!nearLedger && headCy >= measure.staffTopY - ls * 1.4) {
+          return staffYToPitch(
+            measure.staffTopY - ls * 0.5,
+            measure.clef,
+            measure.staffBottomY,
+            ls
+          );
+        }
+        if (nearLedger && Math.abs(headCy - nearLedger.cy) <= ls * 0.35) {
+          const raw = staffYToPitch(nearLedger.cy, measure.clef, measure.staffBottomY, ls);
+          const evenStep =
+            raw.staffStepOffset % 2 !== 0
+              ? raw.staffStepOffset >= 9
+                ? raw.staffStepOffset + 1
+                : raw.staffStepOffset
+              : raw.staffStepOffset;
+          const evenY = measure.staffBottomY - evenStep * (ls / 2);
+          return staffYToPitch(evenY, measure.clef, measure.staffBottomY, ls);
+        }
+      }
+      return staffYToPitch(headCy, measure.clef, measure.staffBottomY, ls);
+    };
+
     const dotted = dotStrokes.length > 0;
     const alter = classifyAccidentalGroup(leftAccidentalStrokes, ls);
     const flagOrBeamCount = flagCandidates.length + overlappingBeams;
@@ -1636,6 +1757,27 @@ export function recognizeDirectInk(
       durationType = 'half';
     } else {
       durationType = durationFromFlagsOrBeams(flagOrBeamCount);
+    }
+
+    // Refine single-note duration via HOMUS-2.0 online stroke classifier when confident
+    if (
+      finalHeads.length === 1 &&
+      overlappingBeams === 0 &&
+      leftAccidentalStrokes.length === 0
+    ) {
+      const notePred = classifyHomusCluster(cluster.map((s) => s.points));
+      if (notePred && notePred.confidence >= 0.75) {
+        const durMap: Partial<Record<typeof notePred.label, EditorDuration>> = {
+          'Whole-Note': 'whole',
+          'Half-Note': 'half',
+          'Quarter-Note': 'quarter',
+          'Eighth-Note': 'eighth',
+          'Sixteenth-Note': '16th',
+          'Thirty-Two-Note': '32nd',
+        };
+        const mapped = durMap[notePred.label];
+        if (mapped) durationType = mapped;
+      }
     }
 
     // -----------------------------------------------------------------------
@@ -1652,7 +1794,7 @@ export function recognizeDirectInk(
       const sortedHeads = [...finalHeads].sort((a, b) => b.cy - a.cy); // low to high pitch
 
       for (const h of sortedHeads) {
-        const p = staffYToPitch(h.cy, measure.clef, measure.staffBottomY, ls);
+        const p = resolveInkHeadPitch(h.cx, h.cy);
         const key = `${p.step}:${p.octave}`;
         if (seenPitch.has(key)) continue;
         seenPitch.add(key);
@@ -1691,6 +1833,10 @@ export function recognizeDirectInk(
             anchorPlacement?.placementKind === 'single'
               ? anchorPlacement.insertAtNoteIndex
               : undefined,
+          targetBeatOffset:
+            anchorPlacement?.placementKind === 'single'
+              ? anchorPlacement.targetBeatOffset
+              : undefined,
           x: headAvgX,
           y: (headMinY + headMaxY) / 2,
           confidence: 0.86,
@@ -1708,10 +1854,11 @@ export function recognizeDirectInk(
 
     // Single notehead
     const head = finalHeads[0];
-    const placement = resolvePointerPlacement(geom, head.cx, head.cy, 'auto', false);
+    const resolvedPitch = resolveInkHeadPitch(head.cx, head.cy);
+    const placement = resolvePointerPlacement(geom, head.cx, resolvedPitch.snapY, 'auto', false);
     if (!placement) continue;
 
-    const pitchStr = formatPitchLabel(placement.step, placement.octave, alter);
+    const pitchStr = formatPitchLabel(resolvedPitch.step, resolvedPitch.octave, alter);
     const glyph = DURATION_GLYPH[durationType] ?? '♩';
     const dotStr = dotted ? '.' : '';
     const chordSuffix = placement.placementKind === 'chord' ? ' (Akkord)' : '';
@@ -1722,8 +1869,8 @@ export function recognizeDirectInk(
       measureNumber: placement.measureNumber,
       staff: placement.staff,
       placementKind: placement.placementKind,
-      step: placement.step,
-      octave: placement.octave,
+      step: resolvedPitch.step,
+      octave: resolvedPitch.octave,
       alter,
       durationType,
       dotted,
@@ -1731,8 +1878,10 @@ export function recognizeDirectInk(
       isTriplet: beamHasTriplet || undefined,
       chordTargetNoteIndex: placement.chordTargetNoteIndex,
       atNoteIndex: placement.insertAtNoteIndex,
+      targetBeatOffset:
+        placement.placementKind === 'single' ? placement.targetBeatOffset : undefined,
       x: placement.snapX,
-      y: placement.snapY,
+      y: resolvedPitch.snapY,
       confidence: hasStem || allHollow ? 0.88 : 0.78,
       label: `${pitchStr} ${glyph}${dotStr}${tripletSuffix}${chordSuffix}`,
     };
@@ -1787,5 +1936,90 @@ export function recognizeDirectInk(
     return a.x - b.x;
   });
 
-  return actions;
+  // Post-merge pass: combine any vertically aligned pitched `insert` actions in the same
+  // measure & staff (drawn as separate noteheads in one column) into a single `DirectInkChordAction`
+  const mergedActions: DirectInkAction[] = [];
+  let ai = 0;
+  while (ai < actions.length) {
+    const cur = actions[ai];
+    if (cur.kind !== 'insert' || cur.isRest) {
+      mergedActions.push(cur);
+      ai++;
+      continue;
+    }
+
+    const colLs =
+      geom.measures.find(
+        (m) => m.measureNumber === cur.measureNumber && m.staff === cur.staff
+      )?.lineSpacing ?? avgLs;
+    const colTol = Math.max(16, colLs * 1.85);
+    const colGroup: DirectInkInsertAction[] = [cur];
+    let aj = ai + 1;
+    while (aj < actions.length) {
+      const nxt = actions[aj];
+      if (
+        nxt.kind === 'insert' &&
+        !nxt.isRest &&
+        nxt.measureNumber === cur.measureNumber &&
+        nxt.staff === cur.staff &&
+        Math.abs(nxt.x - cur.x) <= colTol &&
+        nxt.chordTargetNoteIndex === cur.chordTargetNoteIndex
+      ) {
+        colGroup.push(nxt);
+        aj++;
+      } else {
+        break;
+      }
+    }
+
+    if (colGroup.length >= 2) {
+      const seenPitch = new Set<string>();
+      const sortedNotes = [...colGroup]
+        .sort((p, q) => q.y - p.y)
+        .filter((n) => {
+          const k = `${n.step}:${n.octave}`;
+          if (seenPitch.has(k)) return false;
+          seenPitch.add(k);
+          return true;
+        })
+        .map((n) => ({
+          step: n.step,
+          octave: n.octave,
+          alter: n.alter,
+          y: n.y,
+        }));
+
+      if (sortedNotes.length >= 2) {
+        const pitchNames = sortedNotes
+          .map((n) => formatPitchLabel(n.step, n.octave, n.alter))
+          .join('+');
+        const hasTrip = colGroup.some((n) => n.isTriplet);
+        const avgX = colGroup.reduce((s, n) => s + n.x, 0) / colGroup.length;
+        const avgY = colGroup.reduce((s, n) => s + n.y, 0) / colGroup.length;
+        mergedActions.push({
+          kind: 'chord',
+          measureNumber: cur.measureNumber,
+          staff: cur.staff,
+          notes: sortedNotes,
+          durationType: cur.durationType,
+          dotted: colGroup.some((n) => n.dotted),
+          isTriplet: hasTrip || undefined,
+          chordTargetNoteIndex: cur.chordTargetNoteIndex,
+          atNoteIndex: cur.atNoteIndex,
+          targetBeatOffset: cur.targetBeatOffset,
+          x: avgX,
+          y: avgY,
+          confidence: Math.min(...colGroup.map((n) => n.confidence)),
+          label: `${pitchNames} Akkord${hasTrip ? ' ³' : ''}`,
+        });
+        ai = aj;
+        continue;
+      }
+    }
+
+    mergedActions.push(cur);
+    ai++;
+  }
+
+  return mergedActions;
 }

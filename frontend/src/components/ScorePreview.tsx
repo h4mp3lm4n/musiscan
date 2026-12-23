@@ -88,7 +88,7 @@ import type { UiLanguage } from '../utils/uiTheme';
 import { KeyboardRoll, type PlaybackKeyHighlight } from './KeyboardRoll';
 import { ColorDotPickerButton } from './ChromaticWheel';
 import { NotationEditorBar } from './NotationEditorBar';
-import { ScoreEditorCanvasOverlay } from './ScoreEditorCanvasOverlay';
+import { ScoreEditorCanvasOverlay, type EditorCursorTarget } from './ScoreEditorCanvasOverlay';
 import {
   GM_PROGRAM_BY_INSTRUMENT,
   loadMidiBindings,
@@ -240,7 +240,7 @@ const INSTRUMENT_GROUPS: { group: string; items: { id: InstrumentId; label: stri
   },
 ];
 
-const ZOOM_PRESETS = [0.4, 0.48, 0.56, 0.68, 0.82, 0.95, 1.1, 1.35];
+const ZOOM_PRESETS = [0.4, 0.55, 0.72, 0.9, 1.1, 1.35, 1.7, 2.1, 2.6, 3.2];
 
 const STAMP_PRESETS = ['p', 'mp', 'mf', 'f', '𝄐', '👓', "'", '∨', '∏', '1', '2', '3', '4', '5'];
 
@@ -333,7 +333,7 @@ export interface SetlistNavProps {
   name: string;
   index: number;
   total: number;
-  onPrev: () => void;
+  onPrev: (openLastPage?: boolean) => void;
   onNext: () => void;
   onExit: () => void;
 }
@@ -782,7 +782,7 @@ export const ScorePreview: React.FC<ScorePreviewProps> = ({
   const [practiceExactOctave, setPracticeExactOctave] = useState(false);
   const pendingScrollRestoreRef = useRef<{ top: number; left: number } | null>(null);
   const editorTargetMeasureRef = useRef<number>(1);
-  const pendingEditorAnchorRef = useRef<{ measure: number; stepIdx: number } | null>(null);
+  const pendingEditorAnchorRef = useRef<{ measure: number; beatOffset?: number; stepIdx: number } | null>(null);
   const lastLoadedProjectIdRef = useRef<string | undefined>(undefined);
   const osmdNeedsDeferredRenderRef = useRef<boolean>(false);
   const displayModeRef = useRef<DisplayMode>(displayMode);
@@ -790,8 +790,35 @@ export const ScorePreview: React.FC<ScorePreviewProps> = ({
   const editorActiveRef = useRef(editorActive);
   useEffect(() => {
     editorActiveRef.current = editorActive;
-    if (osmdRef.current) {
-      osmdRef.current.FollowCursor = !editorActive && displayModeRef.current !== 'scan';
+    const osmd = osmdRef.current;
+    if (!osmd) return;
+    const shouldFollow = !editorActive && displayModeRef.current !== 'scan';
+    osmd.FollowCursor = shouldFollow;
+    if (osmd.cursor?.CursorOptions) {
+      osmd.cursor.CursorOptions.follow = shouldFollow;
+    }
+    const wantMultiRest = !editorActive;
+    if (
+      osmd.EngravingRules.AutoGenerateMultipleRestMeasuresFromRestMeasures !== wantMultiRest ||
+      osmd.EngravingRules.RenderMultipleRestMeasures !== wantMultiRest
+    ) {
+      osmd.EngravingRules.AutoGenerateMultipleRestMeasuresFromRestMeasures = wantMultiRest;
+      osmd.EngravingRules.RenderMultipleRestMeasures = wantMultiRest;
+      if (displayModeRef.current !== 'scan' && containerRef.current && osmd.Sheet) {
+        const sTop = scoreScrollRef.current?.scrollTop ?? 0;
+        const sLeft = scoreScrollRef.current?.scrollLeft ?? 0;
+        try {
+          osmd.updateGraphic();
+          osmd.render();
+          setScoreRenderVersion((v) => v + 1);
+          if (scoreScrollRef.current) {
+            scoreScrollRef.current.scrollTop = sTop;
+            scoreScrollRef.current.scrollLeft = sLeft;
+          }
+        } catch {
+          // ignore if sheet is not ready yet
+        }
+      }
     }
   }, [editorActive]);
   const [editorTargetStaff, setEditorTargetStaff] = useState<number>(1);
@@ -910,7 +937,7 @@ export const ScorePreview: React.FC<ScorePreviewProps> = ({
     ref: scoreScrollRef,
     zoom,
     min: 0.4,
-    max: 1.8,
+    max: 3.2,
     enabled: displayMode !== 'scan' && drawTool === 'off',
     commitOnEnd: true,
     onLiveScale: setLiveScoreScale,
@@ -925,7 +952,7 @@ export const ScorePreview: React.FC<ScorePreviewProps> = ({
     ref: scanScrollRef,
     zoom: scanZoom,
     min: 0.6,
-    max: 3.0,
+    max: 4.0,
     enabled: (displayMode === 'scan' || displayMode === 'split') && drawTool === 'off',
     commitOnEnd: false,
     onZoomChange: setScanZoom,
@@ -1472,9 +1499,11 @@ export const ScorePreview: React.FC<ScorePreviewProps> = ({
     const cursor = osmd?.cursor;
     if (!cursor) return;
     const prevFollow = osmd.FollowCursor;
+    const prevCursorOptFollow = cursor.CursorOptions?.follow;
     const shouldFollow = allowFollow && !editorActiveRef.current && displayModeRef.current !== 'scan';
     try {
       osmd.FollowCursor = shouldFollow;
+      if (cursor.CursorOptions) cursor.CursorOptions.follow = shouldFollow;
       cursor.reset();
       for (let i = 0; i < targetIdx && !cursor.Iterator.EndReached; i++) {
         cursor.next();
@@ -1485,6 +1514,9 @@ export const ScorePreview: React.FC<ScorePreviewProps> = ({
       // ignore
     } finally {
       osmd.FollowCursor = prevFollow;
+      if (cursor.CursorOptions && prevCursorOptFollow !== undefined) {
+        cursor.CursorOptions.follow = prevCursorOptFollow;
+      }
     }
   }, []);
 
@@ -1714,54 +1746,76 @@ export const ScorePreview: React.FC<ScorePreviewProps> = ({
           : 4;
         if (cancelled || !containerRef.current) return;
 
-        const containerW = containerRef.current.clientWidth || window.innerWidth;
+        const containerEl = containerRef.current;
+        const containerW = containerEl.clientWidth || window.innerWidth;
         const isNarrowMobile = containerW < 560;
-
-        containerRef.current.innerHTML = '';
         const shouldFollow = !editorActiveRef.current && displayModeRef.current !== 'scan';
-        const osmd = new OpenSheetMusicDisplay(containerRef.current, {
-          autoResize: true,
-          drawTitle: false,
-          drawSubtitle: false,
-          drawComposer: false,
-          drawLyricist: false,
-          drawCredits: false,
-          drawPartNames: !isNarrowMobile,
-          drawMeasureNumbers: true,
-          drawMeasureNumbersOnlyAtSystemStart: true,
-          followCursor: shouldFollow,
-          cursorsOptions: [
-            {
-              type: 0,
-              color: '#0284c7',
-              alpha: 0.42,
-              follow: shouldFollow,
-            },
-          ],
-          backend: 'svg',
-        });
+        const wantMultiRest = !editorActiveRef.current;
 
-        osmd.EngravingRules.DefaultFontFamily = 'Georgia, "Times New Roman", serif';
-        if (isNarrowMobile) {
-          osmd.EngravingRules.CompactMode = true;
-          osmd.EngravingRules.PageTopMargin = 1.1;
-          osmd.EngravingRules.PageLeftMargin = 0.6;
-          osmd.EngravingRules.PageRightMargin = 0.6;
-          osmd.EngravingRules.StaffDistance = 6.2;
-          osmd.EngravingRules.BetweenStaffDistance = 5.0;
-          osmd.EngravingRules.MinSkyBottomDistBetweenSystems = 3.2;
-          osmd.EngravingRules.VoiceSpacingMultiplierVexflow = 0.74;
-          osmd.EngravingRules.VoiceSpacingAddendVexflow = 1.8;
-        } else {
-          osmd.EngravingRules.PageTopMargin = 1.5;
-          osmd.EngravingRules.PageLeftMargin = 2.2;
-          osmd.EngravingRules.PageRightMargin = 2.2;
-          osmd.EngravingRules.StaffDistance = 7.0;
-          osmd.EngravingRules.BetweenStaffDistance = 6.0;
-          osmd.EngravingRules.MinSkyBottomDistBetweenSystems = 4.2;
+        const lockedPrevHeight = preservePlayback ? containerEl.offsetHeight : 0;
+        const lockedPrevWidth = preservePlayback ? containerEl.offsetWidth : 0;
+        if (preservePlayback && lockedPrevHeight > 0) {
+          containerEl.style.minHeight = `${lockedPrevHeight}px`;
+          containerEl.style.minWidth = `${lockedPrevWidth}px`;
         }
 
-        osmdRef.current = osmd;
+        let osmd = preservePlayback ? osmdRef.current : null;
+        if (osmd) {
+          osmd.FollowCursor = shouldFollow;
+          if (osmd.cursor?.CursorOptions) {
+            osmd.cursor.CursorOptions.follow = shouldFollow;
+          }
+          osmd.EngravingRules.AutoGenerateMultipleRestMeasuresFromRestMeasures = wantMultiRest;
+          osmd.EngravingRules.RenderMultipleRestMeasures = wantMultiRest;
+        } else {
+          containerEl.innerHTML = '';
+          osmd = new OpenSheetMusicDisplay(containerEl, {
+            autoResize: true,
+            drawTitle: false,
+            drawSubtitle: false,
+            drawComposer: false,
+            drawLyricist: false,
+            drawCredits: false,
+            drawPartNames: !isNarrowMobile,
+            drawMeasureNumbers: true,
+            drawMeasureNumbersOnlyAtSystemStart: true,
+            autoGenerateMultipleRestMeasuresFromRestMeasures: wantMultiRest,
+            followCursor: shouldFollow,
+            cursorsOptions: [
+              {
+                type: 0,
+                color: '#0284c7',
+                alpha: 0.42,
+                follow: shouldFollow,
+              },
+            ],
+            backend: 'svg',
+          });
+
+          osmd.EngravingRules.DefaultFontFamily = 'Georgia, "Times New Roman", serif';
+          osmd.EngravingRules.AutoGenerateMultipleRestMeasuresFromRestMeasures = wantMultiRest;
+          osmd.EngravingRules.RenderMultipleRestMeasures = wantMultiRest;
+          if (isNarrowMobile) {
+            osmd.EngravingRules.CompactMode = true;
+            osmd.EngravingRules.PageTopMargin = 1.1;
+            osmd.EngravingRules.PageLeftMargin = 0.6;
+            osmd.EngravingRules.PageRightMargin = 0.6;
+            osmd.EngravingRules.StaffDistance = 6.2;
+            osmd.EngravingRules.BetweenStaffDistance = 5.0;
+            osmd.EngravingRules.MinSkyBottomDistBetweenSystems = 3.2;
+            osmd.EngravingRules.VoiceSpacingMultiplierVexflow = 0.74;
+            osmd.EngravingRules.VoiceSpacingAddendVexflow = 1.8;
+          } else {
+            osmd.EngravingRules.PageTopMargin = 1.5;
+            osmd.EngravingRules.PageLeftMargin = 2.2;
+            osmd.EngravingRules.PageRightMargin = 2.2;
+            osmd.EngravingRules.StaffDistance = 7.0;
+            osmd.EngravingRules.BetweenStaffDistance = 6.0;
+            osmd.EngravingRules.MinSkyBottomDistBetweenSystems = 4.2;
+          }
+          osmdRef.current = osmd;
+        }
+
         // Strip redundant Measure-1 opening tempo/metronome ONLY from the OSMD display copy
         // because the classical engraved header owns the opening tempo line above the staves.
         await osmd.load(stripOpeningMetronomeForDisplay(xmlText));
@@ -1780,8 +1834,9 @@ export const ScorePreview: React.FC<ScorePreviewProps> = ({
         osmdNeedsDeferredRenderRef.current = false;
         setScoreRenderVersion((v) => v + 1);
         if (preservePlayback && scoreScrollRef.current) {
-          scoreScrollRef.current.scrollTop = savedScrollTop;
-          scoreScrollRef.current.scrollLeft = savedScrollLeft;
+          const tScroll = pendingScrollRestoreRef.current ?? { top: savedScrollTop, left: savedScrollLeft };
+          scoreScrollRef.current.scrollTop = tScroll.top;
+          scoreScrollRef.current.scrollLeft = tScroll.left;
         }
 
         // Auto-apply tempo from MusicXML `<sound tempo="..."/>`, `<per-minute>`, or OSMD sheet tempo
@@ -1869,12 +1924,27 @@ export const ScorePreview: React.FC<ScorePreviewProps> = ({
           pendingEditorAnchorRef.current = null;
           let restoredIdx = Math.max(0, Math.min(steps.length - 1, stepIndexRef.current));
           if (anchor) {
-            let lastInMeasure = -1;
+            const matchingIndices: number[] = [];
             for (let si = 0; si < steps.length; si++) {
-              if (steps[si].measureNumber === anchor.measure) lastInMeasure = si;
+              if (steps[si].measureNumber === anchor.measure) matchingIndices.push(si);
             }
-            if (lastInMeasure >= 0) {
-              restoredIdx = lastInMeasure;
+            if (matchingIndices.length > 0) {
+              if (typeof anchor.beatOffset === 'number' && Number.isFinite(anchor.beatOffset)) {
+                const baseBeat = steps[matchingIndices[0]].beat;
+                let bestIdx = matchingIndices[0];
+                let bestDiff = Infinity;
+                for (const si of matchingIndices) {
+                  const relBeat = steps[si].beat - baseBeat;
+                  const diff = Math.abs(relBeat - anchor.beatOffset);
+                  if (diff < bestDiff) {
+                    bestDiff = diff;
+                    bestIdx = si;
+                  }
+                }
+                restoredIdx = bestIdx;
+              } else {
+                restoredIdx = matchingIndices[matchingIndices.length - 1];
+              }
             } else {
               const firstAfter = steps.findIndex((s) => s.measureNumber >= anchor.measure);
               restoredIdx =
@@ -1902,10 +1972,18 @@ export const ScorePreview: React.FC<ScorePreviewProps> = ({
           pendingScrollRestoreRef.current ??
           (preservePlayback ? { top: savedScrollTop, left: savedScrollLeft } : { top: 0, left: 0 });
         pendingScrollRestoreRef.current = null;
+        if (scoreScrollRef.current) {
+          scoreScrollRef.current.scrollTop = targetScroll.top;
+          scoreScrollRef.current.scrollLeft = targetScroll.left;
+        }
         window.requestAnimationFrame(() => {
           if (scoreScrollRef.current) {
             scoreScrollRef.current.scrollTop = targetScroll.top;
             scoreScrollRef.current.scrollLeft = targetScroll.left;
+          }
+          if (containerRef.current) {
+            containerRef.current.style.minHeight = '';
+            containerRef.current.style.minWidth = '';
           }
           window.requestAnimationFrame(() => {
             if (scoreScrollRef.current) {
@@ -1915,6 +1993,10 @@ export const ScorePreview: React.FC<ScorePreviewProps> = ({
           });
         });
       } catch (err) {
+        if (containerRef.current) {
+          containerRef.current.style.minHeight = '';
+          containerRef.current.style.minWidth = '';
+        }
         if (!cancelled) {
           setError(
             err instanceof Error
@@ -1965,7 +2047,7 @@ export const ScorePreview: React.FC<ScorePreviewProps> = ({
         osmdRef.current.zoom = zoom;
         osmdRef.current.render();
         setScoreRenderVersion((v) => v + 1);
-        moveOsmdCursorToStep(curIdx);
+        moveOsmdCursorToStep(curIdx, !editorActiveRef.current);
       } catch {
         // ignore
       }
@@ -2750,28 +2832,34 @@ export const ScorePreview: React.FC<ScorePreviewProps> = ({
   ]);
 
   const goNextScanPage = useCallback(() => {
-    if (originalPages.length <= 1) return;
-    if (halfPageMode) {
-      if (!halfPageSplit && scanPageIdx < originalPages.length - 1) {
-        setHalfPageSplit(true);
-      } else if (halfPageSplit && scanPageIdx < originalPages.length - 1) {
-        setScanPageIdx((i) => Math.min(originalPages.length - 1, i + 1));
-        setHalfPageSplit(false);
-      }
-    } else {
-      setScanPageIdx((i) => Math.min(originalPages.length - 1, i + 1));
+    if (halfPageMode && !halfPageSplit && scanPageIdx < originalPages.length - 1) {
+      setHalfPageSplit(true);
+      return;
     }
-  }, [halfPageMode, halfPageSplit, originalPages.length, scanPageIdx]);
+    if (scanPageIdx < originalPages.length - 1) {
+      setScanPageIdx((i) => Math.min(originalPages.length - 1, i + 1));
+      setHalfPageSplit(false);
+      return;
+    }
+    if (setlistNav && setlistNav.index < setlistNav.total - 1) {
+      setlistNav.onNext();
+    }
+  }, [halfPageMode, halfPageSplit, originalPages.length, scanPageIdx, setlistNav]);
 
   const goPrevScanPage = useCallback(() => {
-    if (originalPages.length <= 1) return;
     if (halfPageMode && halfPageSplit) {
       setHalfPageSplit(false);
-    } else if (scanPageIdx > 0) {
+      return;
+    }
+    if (scanPageIdx > 0) {
       setScanPageIdx((i) => Math.max(0, i - 1));
       setHalfPageSplit(halfPageMode);
+      return;
     }
-  }, [halfPageMode, halfPageSplit, originalPages.length, scanPageIdx]);
+    if (setlistNav && setlistNav.index > 0) {
+      setlistNav.onPrev(true);
+    }
+  }, [halfPageMode, halfPageSplit, scanPageIdx, setlistNav]);
 
   // Bluetooth foot pedal & keyboard navigation (PageUp/PageDown/Arrows + Space)
   useEffect(() => {
@@ -2788,19 +2876,29 @@ export const ScorePreview: React.FC<ScorePreviewProps> = ({
       }
       if (e.key === 'ArrowRight' || e.key === 'PageDown') {
         e.preventDefault();
-        if (displayMode === 'scan' && originalPages.length > 1) {
+        if (displayMode === 'scan') {
           goNextScanPage();
         } else if (scoreScrollRef.current) {
           const el = scoreScrollRef.current;
-          el.scrollBy({ top: Math.round(el.clientHeight * 0.78), behavior: 'smooth' });
+          const atBottom = el.scrollTop + el.clientHeight >= el.scrollHeight - 8;
+          if (atBottom && setlistNav && setlistNav.index < setlistNav.total - 1) {
+            setlistNav.onNext();
+          } else {
+            el.scrollBy({ top: Math.round(el.clientHeight * 0.78), behavior: 'smooth' });
+          }
         }
       } else if (e.key === 'ArrowLeft' || e.key === 'PageUp') {
         e.preventDefault();
-        if (displayMode === 'scan' && originalPages.length > 1) {
+        if (displayMode === 'scan') {
           goPrevScanPage();
         } else if (scoreScrollRef.current) {
           const el = scoreScrollRef.current;
-          el.scrollBy({ top: -Math.round(el.clientHeight * 0.78), behavior: 'smooth' });
+          const atTop = el.scrollTop <= 4;
+          if (atTop && setlistNav && setlistNav.index > 0) {
+            setlistNav.onPrev(true);
+          } else {
+            el.scrollBy({ top: -Math.round(el.clientHeight * 0.78), behavior: 'smooth' });
+          }
         }
       } else if (e.key === ' ' && musicXmlUrl) {
         e.preventDefault();
@@ -2809,7 +2907,7 @@ export const ScorePreview: React.FC<ScorePreviewProps> = ({
     };
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
-  }, [displayMode, goNextScanPage, goPrevScanPage, handlePlayPause, musicXmlUrl, originalPages.length]);
+  }, [displayMode, goNextScanPage, goPrevScanPage, handlePlayPause, musicXmlUrl, setlistNav]);
 
   const refreshMidiPorts = useCallback(async () => {
     const res = await requestMidiPorts();
@@ -3299,7 +3397,7 @@ export const ScorePreview: React.FC<ScorePreviewProps> = ({
 
   const handleZoomSelect = (val: string) => {
     if (displayMode === 'scan') {
-      setScanZoom(val === 'auto' ? 1.0 : Math.max(0.6, Math.min(2.8, parseFloat(val))));
+      setScanZoom(val === 'auto' ? 1.0 : Math.max(0.6, Math.min(4.0, parseFloat(val))));
       return;
     }
     if (val === 'auto') {
@@ -3308,17 +3406,20 @@ export const ScorePreview: React.FC<ScorePreviewProps> = ({
       setZoom(computeSmartZoom(w));
     } else {
       setZoomMode('manual');
-      setZoom(parseFloat(val));
+      setZoom(Math.max(0.4, Math.min(3.2, parseFloat(val))));
     }
   };
 
   const nudgeZoom = (delta: number) => {
     if (displayMode === 'scan') {
-      setScanZoom((z) => Math.max(0.6, Math.min(2.8, +(z + delta).toFixed(2))));
+      setScanZoom((z) => Math.max(0.6, Math.min(4.0, +(z + delta).toFixed(2))));
       return;
     }
     setZoomMode('manual');
-    setZoom((z) => Math.max(0.45, Math.min(1.8, +(z + delta).toFixed(2))));
+    setZoom((z) => {
+      const step = z >= 1.4 || (delta > 0 && z >= 1.35) ? Math.sign(delta) * 0.25 : delta;
+      return Math.max(0.4, Math.min(3.2, +(z + step).toFixed(2)));
+    });
   };
 
   const secPerBeat = 60 / bpm;
@@ -3483,7 +3584,15 @@ export const ScorePreview: React.FC<ScorePreviewProps> = ({
     }
   }, []);
 
-  const captureEditorAnchor = useCallback(() => {
+  const captureEditorAnchor = useCallback((cursorTarget?: EditorCursorTarget) => {
+    if (cursorTarget) {
+      pendingEditorAnchorRef.current = {
+        measure: cursorTarget.measureNumber,
+        beatOffset: cursorTarget.beatOffset,
+        stepIdx: stepIndexRef.current,
+      };
+      return;
+    }
     pendingEditorAnchorRef.current = {
       measure: editorTargetMeasureRef.current || currentMeasure || 1,
       stepIdx: stepIndexRef.current,
@@ -3491,16 +3600,44 @@ export const ScorePreview: React.FC<ScorePreviewProps> = ({
   }, [currentMeasure]);
 
   const applyXmlEdit = useCallback(
-    (nextXml: string) => {
+    (nextXml: string, cursorTarget?: EditorCursorTarget) => {
       capturePendingScroll();
-      captureEditorAnchor();
+      captureEditorAnchor(cursorTarget);
       const current = editedXml ?? rawXmlRef.current;
       if (current && current !== nextXml) {
-        setEditorUndoStack((prev) => [...prev.slice(-24), current]);
+        setEditorUndoStack((prev) => [...prev.slice(-59), current]);
         setEditorRedoStack([]);
       }
       rawXmlRef.current = nextXml;
       setEditedXml(nextXml);
+      setEditorDirty(true);
+      onDirtyChange?.(true);
+    },
+    [capturePendingScroll, captureEditorAnchor, editedXml, onDirtyChange]
+  );
+
+  const applyXmlBatch = useCallback(
+    (stepXmls: string[], cursorTarget?: EditorCursorTarget) => {
+      if (stepXmls.length === 0) return;
+      capturePendingScroll();
+      captureEditorAnchor(cursorTarget);
+      const current = editedXml ?? rawXmlRef.current;
+      const undoEntries: string[] = [];
+      if (current && current !== stepXmls[0]) {
+        undoEntries.push(current);
+      }
+      for (let i = 0; i < stepXmls.length - 1; i++) {
+        if (stepXmls[i] !== stepXmls[i + 1]) {
+          undoEntries.push(stepXmls[i]);
+        }
+      }
+      if (undoEntries.length > 0) {
+        setEditorUndoStack((prev) => [...prev, ...undoEntries].slice(-60));
+        setEditorRedoStack([]);
+      }
+      const finalXml = stepXmls[stepXmls.length - 1];
+      rawXmlRef.current = finalXml;
+      setEditedXml(finalXml);
       setEditorDirty(true);
       onDirtyChange?.(true);
     },
@@ -3975,7 +4112,7 @@ export const ScorePreview: React.FC<ScorePreviewProps> = ({
                 type="button"
                 className="btn-icon"
                 disabled={setlistNav.index <= 0}
-                onClick={setlistNav.onPrev}
+                onClick={() => setlistNav.onPrev(false)}
                 title="Vorheriges Stück in Setlist"
               >
                 <ChevronLeft size={15} />
@@ -4097,7 +4234,7 @@ export const ScorePreview: React.FC<ScorePreviewProps> = ({
             const rx = (e.clientX - rect.left) / Math.max(1, rect.width);
             const ry = (e.clientY - rect.top) / Math.max(1, rect.height);
             if (rx <= 0.25) {
-              if (originalPages.length > 1) {
+              if (originalPages.length > 1 || (setlistNav && setlistNav.index > 0)) {
                 goPrevScanPage();
               } else {
                 setChromeHidden((v) => !v);
@@ -4105,7 +4242,7 @@ export const ScorePreview: React.FC<ScorePreviewProps> = ({
               return;
             }
             if (rx >= 0.75) {
-              if (originalPages.length > 1) {
+              if (originalPages.length > 1 || (setlistNav && setlistNav.index < setlistNav.total - 1)) {
                 goNextScanPage();
               } else {
                 setChromeHidden((v) => !v);
@@ -4423,6 +4560,7 @@ export const ScorePreview: React.FC<ScorePreviewProps> = ({
                     setEditorTargetMeasure(m);
                   }}
                   onApplyXml={applyXmlEdit}
+                  onApplyXmlBatch={applyXmlBatch}
                   onUndo={handleUndoEditor}
                   onRedo={handleRedoEditor}
                   scrollContainerRef={scoreScrollRef}

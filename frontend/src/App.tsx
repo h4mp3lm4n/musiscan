@@ -117,7 +117,7 @@ import {
   type MidiPortInfo,
 } from './utils/midiBridge';
 import { usePinchZoom } from './utils/usePinchZoom';
-import { createBlankMusicXml } from './utils/musicXmlEditor';
+import { createBlankMusicXml, type BlankPartSpec, type EnsembleGroupSymbol } from './utils/musicXmlEditor';
 import {
   applyUiPreferences,
   getThemeMeta,
@@ -173,15 +173,297 @@ const PageWithNotePlusSvg: React.FC<{ size?: number }> = ({ size = 16 }) => (
   </svg>
 );
 
-const BLANK_INSTRUMENT_PRESETS: Array<{ label: string; name: string; midi: number; grand: boolean; clef: 'G' | 'F' | 'C'; line: number }> = [
-  { label: 'Klavier (Großes System)', name: 'Klavier', midi: 1, grand: true, clef: 'G', line: 2 },
-  { label: 'Orgel (Großes System)', name: 'Orgel', midi: 20, grand: true, clef: 'G', line: 2 },
-  { label: 'Violine / Flöte (G-Schlüssel)', name: 'Violine', midi: 41, grand: false, clef: 'G', line: 2 },
-  { label: 'Gesang / Sopran (G-Schlüssel)', name: 'Gesang', midi: 53, grand: false, clef: 'G', line: 2 },
-  { label: 'Viola (Altschlüssel)', name: 'Viola', midi: 42, grand: false, clef: 'C', line: 3 },
-  { label: 'Violoncello / Bass (F-Schlüssel)', name: 'Violoncello', midi: 43, grand: false, clef: 'F', line: 4 },
-  { label: 'Gitarre (G-Schlüssel)', name: 'Gitarre', midi: 25, grand: false, clef: 'G', line: 2 },
+interface BlankScoreTemplate {
+  id: string;
+  label: string;
+  subtitle: string;
+  groupSymbol: EnsembleGroupSymbol;
+  parts: BlankPartSpec[];
+}
+
+const BLANK_SCORE_TEMPLATES: BlankScoreTemplate[] = [
+  {
+    id: 'piano',
+    label: 'Klavier (Akkolade)',
+    subtitle: '2 Systeme: G2 + F4',
+    groupSymbol: 'brace',
+    parts: [{ name: 'Klavier', midiProgram: 1, staves: ['G2', 'F4'] }],
+  },
+  {
+    id: 'organ',
+    label: 'Orgel (3 Systeme)',
+    subtitle: 'Manuale G2/F4 + Pedal F4',
+    groupSymbol: 'brace',
+    parts: [
+      { name: 'Orgel Manuale', midiProgram: 20, staves: ['G2', 'F4'] },
+      { name: 'Orgel Pedal', midiProgram: 20, staves: ['F4'] },
+    ],
+  },
+  {
+    id: 'vocal-piano',
+    label: 'Gesang + Klavier',
+    subtitle: 'Solo G2 + Klavier (G2/F4)',
+    groupSymbol: 'none',
+    parts: [
+      { name: 'Gesang', midiProgram: 53, staves: ['G2'] },
+      { name: 'Klavier', midiProgram: 1, staves: ['G2', 'F4'] },
+    ],
+  },
+  {
+    id: 'single-g2',
+    label: 'Einzelsystem (Violinschlüssel)',
+    subtitle: 'Violine / Flöte / Sopran / Gitarre',
+    groupSymbol: 'none',
+    parts: [{ name: 'Melodie', midiProgram: 41, staves: ['G2'] }],
+  },
+  {
+    id: 'single-f4',
+    label: 'Einzelsystem (Bassschlüssel)',
+    subtitle: 'Violoncello / Bass / Fagott',
+    groupSymbol: 'none',
+    parts: [{ name: 'Bass', midiProgram: 43, staves: ['F4'] }],
+  },
+  {
+    id: 'single-c3',
+    label: 'Einzelsystem (Altschlüssel)',
+    subtitle: 'Viola (C3)',
+    groupSymbol: 'none',
+    parts: [{ name: 'Viola', midiProgram: 42, staves: ['C3'] }],
+  },
+  {
+    id: 'single-c4',
+    label: 'Einzelsystem (Tenorschlüssel)',
+    subtitle: 'Cello / Posaune hoch (C4)',
+    groupSymbol: 'none',
+    parts: [{ name: 'Tenor', midiProgram: 43, staves: ['C4'] }],
+  },
+  {
+    id: 'duet-g2',
+    label: 'Duett (2 × G-Schlüssel)',
+    subtitle: '2 Violinen / Flöten / Stimmen',
+    groupSymbol: 'bracket',
+    parts: [
+      { name: 'Stimme 1', midiProgram: 41, staves: ['G2'] },
+      { name: 'Stimme 2', midiProgram: 41, staves: ['G2'] },
+    ],
+  },
+  {
+    id: 'satb-2',
+    label: 'Chor SATB (Klavierauszug)',
+    subtitle: '2 Systeme: SA (G2) + TB (F4)',
+    groupSymbol: 'bracket',
+    parts: [
+      { name: 'Sopran / Alt', midiProgram: 53, staves: ['G2'] },
+      { name: 'Tenor / Bass', midiProgram: 53, staves: ['F4'] },
+    ],
+  },
+  {
+    id: 'satb-4',
+    label: 'Chor SATB (4 Systeme)',
+    subtitle: 'S (G2), A (G2), T (G2 8vb), B (F4)',
+    groupSymbol: 'bracket',
+    parts: [
+      { name: 'Sopran', midiProgram: 53, staves: ['G2'] },
+      { name: 'Alt', midiProgram: 53, staves: ['G2'] },
+      { name: 'Tenor', midiProgram: 53, staves: ['G2'], octaveChanges: [-1] },
+      { name: 'Bass', midiProgram: 53, staves: ['F4'] },
+    ],
+  },
+  {
+    id: 'string-quartet',
+    label: 'Streichquartett',
+    subtitle: 'Violine I/II (G2), Viola (C3), Cello (F4)',
+    groupSymbol: 'bracket',
+    parts: [
+      { name: 'Violine I', midiProgram: 41, staves: ['G2'] },
+      { name: 'Violine II', midiProgram: 41, staves: ['G2'] },
+      { name: 'Viola', midiProgram: 42, staves: ['C3'] },
+      { name: 'Violoncello', midiProgram: 43, staves: ['F4'] },
+    ],
+  },
 ];
+
+const KEY_SHARP_POS_G2 = [0, 3, -1, 2, 5, 1, 4];
+const KEY_FLAT_POS_G2 = [4, 1, 5, 2, 6, 3, 7];
+
+const ScoreTemplatePreviewSvg: React.FC<{
+  template: BlankScoreTemplate;
+  keyFifths: number;
+  beats: number;
+  beatType: number;
+}> = ({ template, keyFifths, beats, beatType }) => {
+  const flatStaves: Array<{ clef: 'G2' | 'F4' | 'C3' | 'C4'; oct8vb?: boolean }> = [];
+  template.parts.forEach((p) => {
+    p.staves.forEach((st, idx) => {
+      flatStaves.push({ clef: st, oct8vb: p.octaveChanges?.[idx] === -1 });
+    });
+  });
+  const count = flatStaves.length;
+  const ls = 6;
+  const staffH = ls * 4;
+  const gap = count >= 4 ? 14 : 18;
+  const padTop = 14;
+  const padBottom = 14;
+  const viewH = padTop + count * staffH + Math.max(0, count - 1) * gap + padBottom;
+  const leftX = 32;
+  const rightX = 290;
+  const accCount = Math.min(4, Math.abs(keyFifths));
+  const timeX = leftX + 34 + accCount * 7.5;
+
+  const firstTop = padTop;
+  const lastBot = padTop + (count - 1) * (staffH + gap) + staffH;
+  const midY = (firstTop + lastBot) / 2;
+
+  return (
+    <div className="score-template-preview" aria-label={`Vorschau: ${template.label}`}>
+      <svg
+        viewBox={`0 0 304 ${viewH}`}
+        className="score-template-preview-svg"
+        role="img"
+        aria-hidden="true"
+      >
+        {/* Left & right system barlines */}
+        <line x1={leftX} y1={firstTop} x2={leftX} y2={lastBot} stroke="currentColor" strokeWidth={1.3} opacity={0.8} />
+        <line x1={rightX} y1={firstTop} x2={rightX} y2={lastBot} stroke="currentColor" strokeWidth={1.2} opacity={0.65} />
+        <line x1={rightX + 3} y1={firstTop} x2={rightX + 3} y2={lastBot} stroke="currentColor" strokeWidth={2.4} opacity={0.85} />
+
+        {/* Group symbol: brace or bracket */}
+        {count > 1 && template.groupSymbol === 'brace' && (
+          <path
+            d={`M ${leftX - 5} ${firstTop} C ${leftX - 15} ${firstTop + 8}, ${leftX - 11} ${midY - 8}, ${leftX - 19} ${midY} C ${leftX - 11} ${midY + 8}, ${leftX - 15} ${lastBot - 8}, ${leftX - 5} ${lastBot}`}
+            fill="none"
+            stroke="currentColor"
+            strokeWidth={2}
+            strokeLinecap="round"
+            opacity={0.88}
+          />
+        )}
+        {count > 1 && template.groupSymbol === 'bracket' && (
+          <path
+            d={`M ${leftX - 5} ${firstTop - 3} L ${leftX - 11} ${firstTop - 3} L ${leftX - 11} ${lastBot + 3} L ${leftX - 5} ${lastBot + 3}`}
+            fill="none"
+            stroke="currentColor"
+            strokeWidth={2.2}
+            strokeLinecap="round"
+            strokeLinejoin="round"
+            opacity={0.88}
+          />
+        )}
+
+        {/* Each staff: 5 lines, clef glyph, key signature, time signature */}
+        {flatStaves.map((st, idx) => {
+          const y0 = padTop + idx * (staffH + gap);
+          const clefGlyph = st.clef === 'F4' ? '𝄢' : st.clef === 'C3' || st.clef === 'C4' ? '𝄡' : '𝄞';
+          const clefY =
+            st.clef === 'F4'
+              ? y0 + ls * 2.95
+              : st.clef === 'C3'
+                ? y0 + ls * 3.1
+                : st.clef === 'C4'
+                  ? y0 + ls * 2.1
+                  : y0 + ls * 3.45;
+          const clefSize = st.clef === 'G2' ? 28 : 22;
+          const shift = st.clef === 'F4' ? 2 : st.clef === 'C3' ? 1 : st.clef === 'C4' ? -1 : 0;
+
+          return (
+            <g key={idx}>
+              {[0, 1, 2, 3, 4].map((li) => (
+                <line
+                  key={li}
+                  x1={leftX}
+                  y1={y0 + li * ls}
+                  x2={rightX + 3}
+                  y2={y0 + li * ls}
+                  stroke="currentColor"
+                  strokeWidth={0.85}
+                  opacity={0.62}
+                />
+              ))}
+              <text
+                x={leftX + 10}
+                y={clefY}
+                fontSize={clefSize}
+                fill="currentColor"
+                opacity={0.92}
+                style={{ fontFamily: "'Bravura', 'Edwin', Georgia, serif" }}
+              >
+                {clefGlyph}
+              </text>
+              {st.oct8vb && (
+                <text
+                  x={leftX + 14}
+                  y={y0 + staffH + 8}
+                  fontSize={7.5}
+                  fontStyle="italic"
+                  fontWeight={700}
+                  fill="currentColor"
+                  opacity={0.8}
+                >
+                  8
+                </text>
+              )}
+
+              {/* Key Signature */}
+              {Array.from({ length: accCount }).map((_, ai) => {
+                const pos = (keyFifths > 0 ? KEY_SHARP_POS_G2[ai] : KEY_FLAT_POS_G2[ai]) + shift;
+                const clampedPos = Math.max(0, Math.min(8, pos));
+                return (
+                  <text
+                    key={ai}
+                    x={leftX + 27 + ai * 7}
+                    y={y0 + clampedPos * (ls / 2) + 3.5}
+                    fontSize={12}
+                    fill="currentColor"
+                    opacity={0.85}
+                    style={{ fontFamily: "'Bravura', 'Edwin', Georgia, serif" }}
+                  >
+                    {keyFifths > 0 ? '♯' : '♭'}
+                  </text>
+                );
+              })}
+
+              {/* Time Signature */}
+              <text
+                x={timeX}
+                y={y0 + ls * 1.9}
+                textAnchor="middle"
+                fontSize={12}
+                fontWeight={700}
+                fill="currentColor"
+                opacity={0.9}
+              >
+                {beats}
+              </text>
+              <text
+                x={timeX}
+                y={y0 + ls * 3.9}
+                textAnchor="middle"
+                fontSize={12}
+                fontWeight={700}
+                fill="currentColor"
+                opacity={0.9}
+              >
+                {beatType}
+              </text>
+
+              {/* Subtle sample divider barline */}
+              <line
+                x1={Math.round((timeX + rightX) / 2)}
+                y1={y0}
+                x2={Math.round((timeX + rightX) / 2)}
+                y2={y0 + staffH}
+                stroke="currentColor"
+                strokeWidth={0.8}
+                opacity={0.45}
+              />
+            </g>
+          );
+        })}
+      </svg>
+      <div className="tiny muted">{template.subtitle}</div>
+    </div>
+  );
+};
 
 const ScanBracketCameraSvg: React.FC<{ size?: number }> = ({ size = 16 }) => (
   <svg
@@ -297,7 +579,7 @@ export const App: React.FC = () => {
   const [newScoreBeats, setNewScoreBeats] = useState(4);
   const [newScoreBeatType, setNewScoreBeatType] = useState(4);
   const [newScoreKeyFifths, setNewScoreKeyFifths] = useState(0);
-  const [newScoreMeasures, setNewScoreMeasures] = useState(4);
+  const [newScoreMeasures, setNewScoreMeasures] = useState(8);
 
   // Library Batch Selection & Actions
   const [batchMode, setBatchMode] = useState(false);
@@ -1076,7 +1358,7 @@ export const App: React.FC = () => {
     setModelDownloadPct(5);
     setModelDownloadMsg(
       mode === 'handwriting'
-        ? 'Starte Download: Handschrift-Paket v6…'
+        ? 'Starte Download: Handschrift-Paket v7 (+ SegNet-HW v2)…'
         : 'Starte Download: Drucknoten-Paket…'
     );
     try {
@@ -1088,7 +1370,7 @@ export const App: React.FC = () => {
       setModelDownloadPct(100);
       setModelDownloadMsg(
         mode === 'handwriting'
-          ? 'Handschrift-Paket v6 erfolgreich installiert!'
+          ? 'Handschrift-Paket v7 erfolgreich installiert!'
           : 'Drucknoten-Paket erfolgreich installiert!'
       );
     } catch (err) {
@@ -1449,21 +1731,25 @@ export const App: React.FC = () => {
   const handleCreateBlankScore = async (e?: React.FormEvent) => {
     e?.preventDefault();
     const title = newProjectName.trim() || `Partitur ${projects.length + 1}`;
-    const preset = BLANK_INSTRUMENT_PRESETS[newScoreInstrumentIdx] ?? BLANK_INSTRUMENT_PRESETS[0];
-    const clefSign = newScoreClef[0] as 'G' | 'F' | 'C';
-    const clefLine = parseInt(newScoreClef[1], 10) || 2;
+    const tpl = BLANK_SCORE_TEMPLATES[newScoreInstrumentIdx] ?? BLANK_SCORE_TEMPLATES[0];
+    const firstPart = tpl.parts[0];
+    const firstClef = firstPart.staves[0] ?? 'G2';
+    const clefSign = (firstClef[0] || 'G') as 'G' | 'F' | 'C';
+    const clefLine = parseInt(firstClef.slice(1), 10) || 2;
     const xmlText = createBlankMusicXml({
       title,
       composer: newScoreComposer.trim() || undefined,
-      instrumentName: preset.name,
-      midiProgram: preset.midi,
-      isGrandStaff: newScoreGrandStaff,
+      instrumentName: firstPart.name,
+      midiProgram: firstPart.midiProgram,
+      isGrandStaff: tpl.parts.length === 1 && firstPart.staves.length === 2,
       clefSign,
       clefLine,
       beats: newScoreBeats,
       beatType: newScoreBeatType,
       keyFifths: newScoreKeyFifths,
-      measuresCount: newScoreMeasures,
+      measuresCount: Math.max(4, newScoreMeasures),
+      parts: tpl.parts,
+      groupSymbol: tpl.groupSymbol,
     });
 
     setErrorBanner(null);
@@ -1713,9 +1999,9 @@ export const App: React.FC = () => {
         const ms = await getTauriModelStatus();
         if (ms) {
           setNativeModelStatus(ms);
-          if (!ms.handwriting_v6_installed) {
+          if (!ms.handwriting_v7_installed) {
             setErrorBanner(
-              'Handschrift-Paket v6 konnte nicht geladen werden – Standardmodell wurde genutzt. Prüfe unter Einstellungen → System → Offline-Erkennungspakete den Download-Status.'
+              'Handschrift-Paket v7 konnte nicht geladen werden – Fallback-Modell wurde genutzt. Prüfe unter Einstellungen → System → Offline-Erkennungspakete den Download-Status.'
             );
           }
         }
@@ -2835,13 +3121,19 @@ export const App: React.FC = () => {
                     name: activeSetlist.name,
                     index: activeSetlistIndex,
                     total: activeSetlistProjects.length,
-                    onPrev: () => {
+                    onPrev: (openLastPage = false) => {
                       const prev = activeSetlistProjects[activeSetlistIndex - 1];
-                      if (prev) openProjectOverlay(prev, null);
+                      if (prev) {
+                        openProjectOverlay(
+                          prev,
+                          null,
+                          openLastPage ? Math.max(0, prev.pages.length - 1) : 0
+                        );
+                      }
                     },
                     onNext: () => {
                       const next = activeSetlistProjects[activeSetlistIndex + 1];
-                      if (next) openProjectOverlay(next, null);
+                      if (next) openProjectOverlay(next, null, 0);
                     },
                     onExit: () => setActiveSetlistId(null),
                   }
@@ -3147,39 +3439,20 @@ export const App: React.FC = () => {
                       onChange={(e) => {
                         const idx = parseInt(e.target.value, 10);
                         setNewScoreInstrumentIdx(idx);
-                        const pr = BLANK_INSTRUMENT_PRESETS[idx];
-                        if (pr) {
-                          setNewScoreGrandStaff(pr.grand);
-                          setNewScoreClef(`${pr.clef}${pr.line}` as 'G2' | 'F4' | 'C3' | 'C4');
+                        const tpl = BLANK_SCORE_TEMPLATES[idx];
+                        if (tpl) {
+                          const fp = tpl.parts[0];
+                          setNewScoreGrandStaff(tpl.parts.length === 1 && fp.staves.length === 2);
+                          setNewScoreClef((fp.staves[0] ?? 'G2') as 'G2' | 'F4' | 'C3' | 'C4');
                         }
                       }}
                     >
-                      {BLANK_INSTRUMENT_PRESETS.map((pr, idx) => (
-                        <option key={pr.label} value={idx}>
-                          {pr.label}
+                      {BLANK_SCORE_TEMPLATES.map((tpl, idx) => (
+                        <option key={tpl.id} value={idx}>
+                          {tpl.label}
                         </option>
                       ))}
                     </select>
-                    <select
-                      className="audio-select"
-                      value={newScoreGrandStaff ? 'grand' : 'single'}
-                      onChange={(e) => setNewScoreGrandStaff(e.target.value === 'grand')}
-                    >
-                      <option value="grand">Akkolade (2 Systeme: G + F)</option>
-                      <option value="single">Einzelnes Notensystem</option>
-                    </select>
-                    {!newScoreGrandStaff && (
-                      <select
-                        className="audio-select"
-                        value={newScoreClef}
-                        onChange={(e) => setNewScoreClef(e.target.value as 'G2' | 'F4' | 'C3' | 'C4')}
-                      >
-                        <option value="G2">𝄞 Violinschlüssel (G2)</option>
-                        <option value="F4">𝄢 Bassschlüssel (F4)</option>
-                        <option value="C3">𝄡 Altschlüssel (C3)</option>
-                        <option value="C4">𝄡 Tenorschlüssel (C4)</option>
-                      </select>
-                    )}
                     <select
                       className="audio-select"
                       value={`${newScoreBeats}/${newScoreBeatType}`}
@@ -3215,16 +3488,22 @@ export const App: React.FC = () => {
                     </select>
                     <input
                       type="number"
-                      min={1}
+                      min={4}
                       max={64}
                       value={newScoreMeasures}
                       onChange={(e) =>
-                        setNewScoreMeasures(Math.max(1, Math.min(64, parseInt(e.target.value, 10) || 4)))
+                        setNewScoreMeasures(Math.max(4, Math.min(64, parseInt(e.target.value, 10) || 8)))
                       }
                       title="Starttakte (wachsen dynamisch mit)"
                       placeholder="Starttakte"
                     />
                   </div>
+                  <ScoreTemplatePreviewSvg
+                    template={BLANK_SCORE_TEMPLATES[newScoreInstrumentIdx] ?? BLANK_SCORE_TEMPLATES[0]}
+                    keyFifths={newScoreKeyFifths}
+                    beats={newScoreBeats}
+                    beatType={newScoreBeatType}
+                  />
                   <div className="row between wrap gap-2">
                     <span className="tiny muted">{t(uiPrefs.lang, 'blank.dynamicMeasuresHint')}</span>
                     <button type="submit" className="btn btn-primary btn-xs">
@@ -4927,18 +5206,18 @@ export const App: React.FC = () => {
                       <div className="model-mgr-row">
                         <div className="model-mgr-info">
                           <span className="small">
-                            <strong>Handschrift-Paket v6</strong>
+                            <strong>Handschrift-Paket v7</strong>
                           </span>
                           <span className="tiny muted">
-                            {nativeModelStatus?.handwriting_v6_installed
-                              ? `Installiert · ${nativeModelStatus.handwriting_v6_size_mb} MB`
-                              : 'Noch nicht geladen (~211 MB)'}
+                            {nativeModelStatus?.handwriting_v7_installed
+                              ? `Installiert · ${nativeModelStatus.handwriting_v7_size_mb} MB${nativeModelStatus.segnet_hw_v2_installed ? ' (inkl. SegNet-HW v2)' : ''}`
+                              : 'Noch nicht geladen (~261 MB inkl. SegNet-HW v2)'}
                           </span>
                         </div>
                         <button
                           type="button"
                           className={`btn btn-xs ${
-                            nativeModelStatus?.handwriting_v6_installed
+                            nativeModelStatus?.handwriting_v7_installed
                               ? 'btn-secondary'
                               : 'btn-primary'
                           }`}
@@ -4947,9 +5226,9 @@ export const App: React.FC = () => {
                         >
                           {downloadingModelMode === 'handwriting'
                             ? `${modelDownloadPct}%`
-                            : nativeModelStatus?.handwriting_v6_installed
+                            : nativeModelStatus?.handwriting_v7_installed
                               ? 'Prüfen'
-                              : 'v6 laden'}
+                              : 'v7 laden'}
                         </button>
                       </div>
                     </div>
@@ -4986,7 +5265,7 @@ export const App: React.FC = () => {
                       <Info size={15} className="text-sky" />
                       <strong>{t(uiPrefs.lang, 'sys.aboutLicenses')}</strong>
                     </span>
-                    <span className="badge">v0.9.15</span>
+                    <span className="badge">v0.9.16</span>
                   </summary>
                   <div className="licenses-body">
                     <p className="tiny muted">

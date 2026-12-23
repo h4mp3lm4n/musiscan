@@ -76,6 +76,8 @@ export interface SmartInsertOptions {
   chordTargetNoteIndex?: number;
   /** Inserts a standalone note/rest before this XML noteIndex (or replaces placeholder rest). */
   atNoteIndex?: number;
+  /** Optional target rhythmic beat offset (in quarter-note beats from measure start) for leading rests. */
+  targetBeatOffset?: number;
   /** Explicit placement mode hint; defaults to 'chord' when chordTargetNoteIndex is defined. */
   placementKind?: 'chord' | 'single';
 }
@@ -327,9 +329,10 @@ function resolveSmartNotePitchAlter(
 
 function getMeasureTimeInfoDoc(
   doc: Document,
-  measureNumber: number
+  measureNumber: number,
+  targetPart?: Element | null
 ): { divisions: number; beats: number; beatType: number; barTicks: number; stavesCount: number } {
-  const part = doc.getElementsByTagName('part')[0];
+  const part = targetPart || doc.getElementsByTagName('part')[0];
   if (!part) return { divisions: 12, beats: 4, beatType: 4, barTicks: 48, stavesCount: 1 };
   const measures = Array.from(part.children).filter((c) => c.tagName === 'measure');
   let divisions = 12;
@@ -380,8 +383,12 @@ function getLastMeasureNumberDoc(doc: Document): number {
   return getMeasureNumberAttr(measures[measures.length - 1], measures.length - 1);
 }
 
-function detectPrimaryVoiceForStaffDoc(doc: Document, staff: number): string {
-  const part = doc.getElementsByTagName('part')[0];
+function detectPrimaryVoiceForStaffDoc(
+  doc: Document,
+  staff: number,
+  targetPart?: Element | null
+): string {
+  const part = targetPart || doc.getElementsByTagName('part')[0];
   if (part) {
     const measures = Array.from(part.children).filter((c) => c.tagName === 'measure');
     for (let i = measures.length - 1; i >= 0; i--) {
@@ -398,58 +405,65 @@ function detectPrimaryVoiceForStaffDoc(doc: Document, staff: number): string {
 }
 
 function appendBlankMeasureDoc(doc: Document): Element | null {
-  const part = doc.getElementsByTagName('part')[0];
-  if (!part) return null;
-  const measures = Array.from(part.children).filter((c) => c.tagName === 'measure');
-  const lastMeasure = measures[measures.length - 1] || null;
-  const lastNum = lastMeasure ? getMeasureNumberAttr(lastMeasure, measures.length - 1) : 0;
-  const nextNum = lastNum + 1;
-  const info = getMeasureTimeInfoDoc(doc, Math.max(1, lastNum));
+  const parts = Array.from(doc.getElementsByTagName('part'));
+  if (parts.length === 0) return null;
 
-  // Move any non-repeat final light-heavy barline from the previous last measure to the new last measure
-  let hadFinalBarline = false;
-  if (lastMeasure) {
-    const barlines = Array.from(lastMeasure.children).filter((c) => c.tagName === 'barline');
-    for (const b of barlines) {
-      const loc = b.getAttribute('location') || 'right';
-      const style = b.getElementsByTagName('bar-style')[0]?.textContent?.trim();
-      const hasRepeat = b.getElementsByTagName('repeat').length > 0;
-      if (loc === 'right' && style === 'light-heavy' && !hasRepeat) {
-        lastMeasure.removeChild(b);
-        hadFinalBarline = true;
+  let firstNewMeasure: Element | null = null;
+  for (let pIdx = 0; pIdx < parts.length; pIdx++) {
+    const part = parts[pIdx];
+    const measures = Array.from(part.children).filter((c) => c.tagName === 'measure');
+    const lastMeasure = measures[measures.length - 1] || null;
+    const lastNum = lastMeasure ? getMeasureNumberAttr(lastMeasure, measures.length - 1) : 0;
+    const nextNum = lastNum + 1;
+    const info = getMeasureTimeInfoDoc(doc, Math.max(1, lastNum), part);
+
+    // Move any non-repeat final light-heavy barline from the previous last measure to the new last measure
+    let hadFinalBarline = false;
+    if (lastMeasure) {
+      const barlines = Array.from(lastMeasure.children).filter((c) => c.tagName === 'barline');
+      for (const b of barlines) {
+        const loc = b.getAttribute('location') || 'right';
+        const style = b.getElementsByTagName('bar-style')[0]?.textContent?.trim();
+        const hasRepeat = b.getElementsByTagName('repeat').length > 0;
+        if (loc === 'right' && style === 'light-heavy' && !hasRepeat) {
+          lastMeasure.removeChild(b);
+          hadFinalBarline = true;
+        }
       }
     }
-  }
 
-  const newM = doc.createElement('measure');
-  newM.setAttribute('number', String(nextNum));
+    const newM = doc.createElement('measure');
+    newM.setAttribute('number', String(nextNum));
 
-  for (let s = 1; s <= info.stavesCount; s++) {
-    if (s > 1) {
-      const backup = doc.createElement('backup');
-      backup.appendChild(createTextEl(doc, 'duration', String(info.barTicks)));
-      newM.appendChild(backup);
+    for (let s = 1; s <= info.stavesCount; s++) {
+      if (s > 1) {
+        const backup = doc.createElement('backup');
+        backup.appendChild(createTextEl(doc, 'duration', String(info.barTicks)));
+        newM.appendChild(backup);
+      }
+      const voice = detectPrimaryVoiceForStaffDoc(doc, s, part);
+      const restNote = doc.createElement('note');
+      const r = doc.createElement('rest');
+      r.setAttribute('measure', 'yes');
+      restNote.appendChild(r);
+      restNote.appendChild(createTextEl(doc, 'duration', String(info.barTicks)));
+      restNote.appendChild(createTextEl(doc, 'voice', voice));
+      restNote.appendChild(createTextEl(doc, 'staff', String(s)));
+      newM.appendChild(restNote);
     }
-    const voice = detectPrimaryVoiceForStaffDoc(doc, s);
-    const restNote = doc.createElement('note');
-    const r = doc.createElement('rest');
-    r.setAttribute('measure', 'yes');
-    restNote.appendChild(r);
-    restNote.appendChild(createTextEl(doc, 'duration', String(info.barTicks)));
-    restNote.appendChild(createTextEl(doc, 'voice', voice));
-    restNote.appendChild(createTextEl(doc, 'staff', String(s)));
-    newM.appendChild(restNote);
+
+    if (hadFinalBarline) {
+      const bar = doc.createElement('barline');
+      bar.setAttribute('location', 'right');
+      bar.appendChild(createTextEl(doc, 'bar-style', 'light-heavy'));
+      newM.appendChild(bar);
+    }
+
+    part.appendChild(newM);
+    if (pIdx === 0) firstNewMeasure = newM;
   }
 
-  if (hadFinalBarline) {
-    const bar = doc.createElement('barline');
-    bar.setAttribute('location', 'right');
-    bar.appendChild(createTextEl(doc, 'bar-style', 'light-heavy'));
-    newM.appendChild(bar);
-  }
-
-  part.appendChild(newM);
-  return newM;
+  return firstNewMeasure;
 }
 
 /**
@@ -1068,17 +1082,45 @@ function rebalanceTrailingRestsForVoice(
   }
 }
 
-function maybeAutoGrowLastMeasureDoc(
+function measureIndexHasAnyPitchedNoteDoc(doc: Document, measureIndex: number): boolean {
+  const parts = Array.from(doc.getElementsByTagName('part'));
+  for (const part of parts) {
+    const measures = Array.from(part.children).filter((c) => c.tagName === 'measure');
+    const m = measures[measureIndex];
+    if (!m) continue;
+    const notes = Array.from(m.children).filter((c) => c.tagName === 'note');
+    if (notes.some((n) => !isRestNoteEl(n))) return true;
+  }
+  return false;
+}
+
+/**
+ * Always keeps at least `minTrailing` (default 2) completely empty buffer measures at the end
+ * of the score so writing near the end never causes disruptive layout jumps.
+ */
+function ensureTrailingBlankMeasuresDoc(
   doc: Document,
   touchedMeasureNumber: number,
-  staff: number,
-  voice?: string
+  minTrailing = 2
 ): void {
+  const part0 = doc.getElementsByTagName('part')[0];
+  if (!part0) return;
+  const measures = Array.from(part0.children).filter((c) => c.tagName === 'measure');
+  if (measures.length === 0) return;
+
+  let trailingEmpty = 0;
+  for (let i = measures.length - 1; i >= 0; i--) {
+    if (measureIndexHasAnyPitchedNoteDoc(doc, i)) break;
+    trailingEmpty++;
+  }
+
   const lastNum = getLastMeasureNumberDoc(doc);
-  if (lastNum <= 0 || touchedMeasureNumber !== lastNum) return;
-  const cap = getMeasureRemainingTicksDoc(doc, touchedMeasureNumber, staff, voice);
-  if (cap.usedTicks >= cap.barTicks * 0.5) {
-    appendBlankMeasureDoc(doc);
+  const neededForTouched = touchedMeasureNumber >= lastNum - minTrailing ? 1 : 0;
+  let guard = 0;
+  while ((trailingEmpty < minTrailing || guard < neededForTouched && trailingEmpty < minTrailing) && guard < minTrailing + 2) {
+    if (!appendBlankMeasureDoc(doc)) break;
+    trailingEmpty++;
+    guard++;
   }
 }
 
@@ -1262,7 +1304,7 @@ function insertSingleNoteIntoMeasureDoc(
         nextInfo.divisions,
         nextInfo.barTicks
       );
-      maybeAutoGrowLastMeasureDoc(doc, nextNum, opts.staff, nextVoice);
+      ensureTrailingBlankMeasuresDoc(doc, nextNum, 2);
     }
 
     return true;
@@ -1341,7 +1383,48 @@ function insertSingleNoteIntoMeasureDoc(
     isTriplet: opts.isTriplet,
   });
 
-  if (opts.isRest && replaceRestEl) {
+  // Rhythmic horizontal offset support (e.g., bass note on beat 1, treble note entered at beat 2/3):
+  // insert leading rest(s) so the note lands at the requested beat offset rather than stacking on beat 1.
+  const canPadLeadingRests =
+    !opts.isRest &&
+    typeof opts.targetBeatOffset === 'number' &&
+    Number.isFinite(opts.targetBeatOffset) &&
+    opts.targetBeatOffset > 0 &&
+    (!explicitTargetEl || isRestNoteEl(explicitTargetEl));
+
+  const targetOffsetTicks = canPadLeadingRests
+    ? Math.round((opts.targetBeatOffset as number) * divisions)
+    : 0;
+  const leadingRestTicks =
+    canPadLeadingRests &&
+    targetOffsetTicks > capacity.usedTicks &&
+    targetOffsetTicks + newTicks <= barTicks
+      ? targetOffsetTicks - capacity.usedTicks
+      : 0;
+
+  if (leadingRestTicks > 0) {
+    const leadAnchor =
+      lastPitchedIdx >= 0
+        ? staffVoiceNotes[lastPitchedIdx].nextSibling
+        : trailingRests[0] || findStaffAppendAnchor(measureEl, opts.staff);
+    const leadingRests = buildRemainderRestElements(
+      doc,
+      divisions,
+      leadingRestTicks,
+      voice,
+      opts.staff
+    );
+    for (const lr of leadingRests) {
+      if (leadAnchor) measureEl.insertBefore(lr, leadAnchor);
+      else measureEl.appendChild(lr);
+    }
+    if (leadAnchor) measureEl.insertBefore(newEl, leadAnchor);
+    else measureEl.appendChild(newEl);
+    for (const tr of trailingRests) {
+      if (tr.parentNode === measureEl) measureEl.removeChild(tr);
+    }
+    rebalanceTrailingRestsForVoice(doc, measureEl, opts.staff, voice, divisions, barTicks);
+  } else if (opts.isRest && replaceRestEl) {
     replaceOrConsumeRest(doc, measureEl, replaceRestEl, newEl, divisions, newTicks, voice, opts.staff);
   } else {
     if (insertBeforeEl) measureEl.insertBefore(newEl, insertBeforeEl);
@@ -1376,7 +1459,7 @@ function insertSingleNoteIntoMeasureDoc(
     }
   }
 
-  maybeAutoGrowLastMeasureDoc(doc, measureNumber, opts.staff, voice);
+  ensureTrailingBlankMeasuresDoc(doc, measureNumber, 2);
   return true;
 }
 
@@ -2963,6 +3046,15 @@ export function insertMultiMeasureHairpin(
   return serializeXmlDoc(doc);
 }
 
+export type EnsembleGroupSymbol = 'none' | 'brace' | 'bracket';
+
+export interface BlankPartSpec {
+  name: string;
+  midiProgram: number;
+  staves: StaffClefId[];
+  octaveChanges?: Array<number | undefined>;
+}
+
 export interface BlankScoreSpec {
   title: string;
   composer?: string;
@@ -2977,6 +3069,9 @@ export interface BlankScoreSpec {
   measuresCount: number;
   tempoBpm?: number;
   tempoText?: string;
+  /** Optional multi-part / multi-staff ensemble specification (overrides single/grand flags when provided). */
+  parts?: BlankPartSpec[];
+  groupSymbol?: EnsembleGroupSymbol;
 }
 
 export interface ScoreHeaderMetadata {
@@ -3359,7 +3454,7 @@ export function applyClassicalHeaderToXml(xml: string, meta: ScoreHeaderMetadata
   return serializeXmlDoc(doc);
 }
 
-/** Generates a clean MusicXML 4.0 blank score ready for immediate notation editing. */
+/** Generates a clean MusicXML 4.0 blank score (single-staff, grand-staff, or multi-part ensemble) ready for immediate notation editing. */
 export function createBlankMusicXml(spec: BlankScoreSpec): string {
   const esc = (s: string) =>
     s.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
@@ -3368,7 +3463,7 @@ export function createBlankMusicXml(spec: BlankScoreSpec): string {
     1,
     Math.round((spec.beats * divisions * 4) / Math.max(1, spec.beatType))
   );
-  const count = Math.max(1, Math.min(64, Math.round(spec.measuresCount)));
+  const count = Math.max(4, Math.min(64, Math.round(spec.measuresCount)));
   const cleanTitle = spec.title?.trim() || 'Neues Stück';
   const cleanComposer = spec.composer?.trim() || '';
   const tempoBpm =
@@ -3376,6 +3471,19 @@ export function createBlankMusicXml(spec: BlankScoreSpec): string {
       ? Math.round(spec.tempoBpm)
       : 100;
   const tempoText = spec.tempoText?.trim() || 'Moderato';
+
+  const resolvedParts: BlankPartSpec[] =
+    spec.parts && spec.parts.length > 0
+      ? spec.parts
+      : [
+          {
+            name: spec.instrumentName || 'Klavier',
+            midiProgram: spec.midiProgram || 1,
+            staves: spec.isGrandStaff
+              ? ['G2', 'F4']
+              : ([`${spec.clefSign}${spec.clefLine}`] as StaffClefId[]),
+          },
+        ];
 
   const lines: string[] = [
     '<?xml version="1.0" encoding="utf-8"?>',
@@ -3399,58 +3507,98 @@ export function createBlankMusicXml(spec: BlankScoreSpec): string {
       '  </credit>'
     );
   }
-  lines.push(
-    '  <part-list>',
-    '    <score-part id="P1">',
-    `      <part-name>${esc(spec.instrumentName || 'Klavier')}</part-name>`,
-    `      <midi-instrument id="P1-I1"><midi-channel>1</midi-channel><midi-program>${spec.midiProgram}</midi-program><volume>90</volume><pan>0</pan></midi-instrument>`,
-    '    </score-part>',
-    '  </part-list>',
-    '  <part id="P1">'
-  );
 
-  for (let m = 1; m <= count; m++) {
-    lines.push(`    <measure number="${m}">`);
-    if (m === 1) {
-      lines.push('      <attributes>');
-      lines.push(`        <divisions>${divisions}</divisions>`);
-      lines.push(`        <key><fifths>${spec.keyFifths}</fifths></key>`);
-      lines.push(`        <time><beats>${spec.beats}</beats><beat-type>${spec.beatType}</beat-type></time>`);
-      if (spec.isGrandStaff) {
-        lines.push('        <staves>2</staves>');
-        lines.push('        <clef number="1"><sign>G</sign><line>2</line></clef>');
-        lines.push('        <clef number="2"><sign>F</sign><line>4</line></clef>');
-      } else {
-        lines.push(
-          `        <clef number="1"><sign>${spec.clefSign}</sign><line>${spec.clefLine}</line></clef>`
-        );
-      }
-      lines.push('      </attributes>');
-      lines.push('      <direction placement="above">');
-      lines.push(
-        `        <direction-type><words font-family="Georgia, serif" font-weight="bold" font-size="11">${esc(tempoText)}</words></direction-type>`
-      );
-      lines.push(
-        `        <direction-type><metronome parentheses="yes"><beat-unit>quarter</beat-unit><per-minute>${tempoBpm}</per-minute></metronome></direction-type>`
-      );
-      lines.push(`        <sound tempo="${tempoBpm}"/>`);
-      lines.push('      </direction>');
-    }
+  lines.push('  <part-list>');
+  const useGroup =
+    resolvedParts.length > 1 && spec.groupSymbol && spec.groupSymbol !== 'none';
+  if (useGroup) {
     lines.push(
-      `      <note><rest measure="yes"/><duration>${barTicks}</duration><voice>1</voice><staff>1</staff></note>`
+      '    <part-group type="start" number="1">',
+      `      <group-symbol>${spec.groupSymbol}</group-symbol>`,
+      '      <group-barline>yes</group-barline>',
+      '    </part-group>'
     );
-    if (spec.isGrandStaff) {
-      lines.push(`      <backup><duration>${barTicks}</duration></backup>`);
-      lines.push(
-        `      <note><rest measure="yes"/><duration>${barTicks}</duration><voice>5</voice><staff>2</staff></note>`
-      );
-    }
-    if (m === count) {
-      lines.push('      <barline location="right"><bar-style>light-heavy</bar-style></barline>');
-    }
-    lines.push('    </measure>');
   }
+  resolvedParts.forEach((p, idx) => {
+    const pid = `P${idx + 1}`;
+    const ch = (idx % 16) + 1;
+    lines.push(
+      `    <score-part id="${pid}">`,
+      `      <part-name>${esc(p.name)}</part-name>`,
+      `      <midi-instrument id="${pid}-I1"><midi-channel>${ch}</midi-channel><midi-program>${p.midiProgram || 1}</midi-program><volume>90</volume><pan>0</pan></midi-instrument>`,
+      '    </score-part>'
+    );
+  });
+  if (useGroup) {
+    lines.push('    <part-group type="stop" number="1"/>');
+  }
+  lines.push('  </part-list>');
 
-  lines.push('  </part>', '</score-partwise>');
+  resolvedParts.forEach((p, pIdx) => {
+    const pid = `P${pIdx + 1}`;
+    const staves = p.staves.length > 0 ? p.staves : (['G2'] as StaffClefId[]);
+    lines.push(`  <part id="${pid}">`);
+
+    for (let m = 1; m <= count; m++) {
+      lines.push(`    <measure number="${m}">`);
+      if (m === 1) {
+        lines.push('      <attributes>');
+        lines.push(`        <divisions>${divisions}</divisions>`);
+        lines.push(`        <key><fifths>${spec.keyFifths}</fifths></key>`);
+        lines.push(`        <time><beats>${spec.beats}</beats><beat-type>${spec.beatType}</beat-type></time>`);
+        if (staves.length > 1) {
+          lines.push(`        <staves>${staves.length}</staves>`);
+        }
+        staves.forEach((clefId, sIdx) => {
+          const sign = clefId[0] || 'G';
+          const line = parseInt(clefId.slice(1), 10) || (sign === 'F' ? 4 : sign === 'C' ? 3 : 2);
+          if (staves.length > 1) {
+            lines.push(`        <clef number="${sIdx + 1}"><sign>${sign}</sign><line>${line}</line></clef>`);
+          } else {
+            lines.push(`        <clef><sign>${sign}</sign><line>${line}</line></clef>`);
+          }
+        });
+        const firstOctChange = p.octaveChanges?.[0];
+        if (typeof firstOctChange === 'number' && firstOctChange !== 0) {
+          lines.push(
+            `        <transpose><diatonic>0</diatonic><chromatic>0</chromatic><octave-change>${firstOctChange}</octave-change></transpose>`
+          );
+        }
+        lines.push('      </attributes>');
+
+        if (pIdx === 0) {
+          lines.push('      <direction placement="above">');
+          lines.push(
+            `        <direction-type><words font-family="Georgia, serif" font-weight="bold" font-size="11">${esc(tempoText)}</words></direction-type>`
+          );
+          lines.push(
+            `        <direction-type><metronome parentheses="yes"><beat-unit>quarter</beat-unit><per-minute>${tempoBpm}</per-minute></metronome></direction-type>`
+          );
+          lines.push(`        <sound tempo="${tempoBpm}"/>`);
+          lines.push('      </direction>');
+        }
+      }
+
+      staves.forEach((_clefId, sIdx) => {
+        const staffNum = sIdx + 1;
+        const voice = staffNum === 2 ? '5' : staffNum === 3 ? '9' : '1';
+        if (sIdx > 0) {
+          lines.push(`      <backup><duration>${barTicks}</duration></backup>`);
+        }
+        lines.push(
+          `      <note><rest measure="yes"/><duration>${barTicks}</duration><voice>${voice}</voice><staff>${staffNum}</staff></note>`
+        );
+      });
+
+      if (m === count) {
+        lines.push('      <barline location="right"><bar-style>light-heavy</bar-style></barline>');
+      }
+      lines.push('    </measure>');
+    }
+
+    lines.push('  </part>');
+  });
+
+  lines.push('</score-partwise>');
   return lines.join('\n');
 }

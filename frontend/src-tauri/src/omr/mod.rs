@@ -142,7 +142,8 @@ pub fn detect_capabilities() -> NativeCapabilities {
 
 pub fn detect_capabilities_with_dir(data_dir: Option<&Path>) -> NativeCapabilities {
     let has_precision = find_precision_omr_exe().is_some();
-    let has_hw_v6 = data_dir.map(models::has_handwriting_v6_weights).unwrap_or(false);
+    let has_hw_v7 = data_dir.map(models::has_handwriting_v7_weights).unwrap_or(false);
+    let has_seg_hw2 = data_dir.map(models::has_segnet_hw_v2_weight).unwrap_or(false);
     let os_name = std::env::consts::OS;
 
     let mut engines = vec![
@@ -157,15 +158,17 @@ pub fn detect_capabilities_with_dir(data_dir: Option<&Path>) -> NativeCapabiliti
         },
         NativeEngineInfo {
             id: "handwriting".into(),
-            name: "Handschrift-Modus (v6)".into(),
+            name: "Handschrift-Modus (v7)".into(),
             short_label: "Handschrift".into(),
-            description: "Trainiertes Handschrift-Modell v6 (reale + synthetische Grand-Staff-Handschriftdaten, Scheduled Sampling & Schatten-Robustheit) mit Tinten-Verstärkung & Wellen-Begradigung.".into(),
+            description: "Trainiertes Handschrift-Modell v7 (+ SegNet-HW v2 Notenlinien-Erkennung, JAZZMUS + MUSCIMA++ + MusiCorpus + Grand-Staff, Schatten- & Crop-Robustheit).".into(),
             available: true,
-            recommended_for: "Handgeschriebene Notenblätter, Bleistift-Skizzen & Kugelschreiber-Notizen".into(),
-            status_message: Some(if has_hw_v6 {
-                format!("Handschrift v6 lokal bereit ({os_name})")
+            recommended_for: "Handgeschriebene Notenblätter, Leadsheets, Bleistift-Skizzen & Kugelschreiber-Notizen".into(),
+            status_message: Some(if has_hw_v7 && has_seg_hw2 {
+                format!("Handschrift v7 + SegNet-HW v2 lokal bereit ({os_name})")
+            } else if has_hw_v7 {
+                format!("Handschrift v7 lokal bereit ({os_name})")
             } else {
-                format!("Handschrift v6 bereit zum Download / Basis-Fallback ({os_name})")
+                format!("Handschrift v7 bereit zum Download / Fallback ({os_name})")
             }),
         },
     ];
@@ -237,9 +240,9 @@ pub fn recognize_image_native(
             app,
             29,
             if using_v6 {
-                "Handschrift-Modell v6 aktiv…"
+                "Handschrift-Modell v7 aktiv…"
             } else {
-                "Standard-Basismodell + Handschrift-Pipeline aktiv…"
+                "Handschrift-Fallback + Handschrift-Pipeline aktiv…"
             },
         );
     }
@@ -273,9 +276,9 @@ pub fn recognize_image_native(
         measure_boxes,
         model_variant: Some(if is_handwriting {
             if using_v6 {
-                "hw-v6".into()
+                "hw-v7".into()
             } else {
-                "hw-fallback-std".into()
+                "hw-fallback".into()
             }
         } else {
             "homr-std".into()

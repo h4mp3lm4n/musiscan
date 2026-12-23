@@ -21,6 +21,7 @@ export interface RenderedNoteHit {
   octave?: number;
   alter?: number;
   durationType: EditorDuration;
+  beatOffset?: number;
   chordGroupId: string;
   chordRootNoteIndex: number;
 }
@@ -72,6 +73,7 @@ export interface GhostPlacement {
   chordGuideBottomY?: number;
   chordExistingPitches?: string[];
   insertAtNoteIndex?: number;
+  targetBeatOffset?: number;
   isRest: boolean;
 }
 
@@ -371,7 +373,11 @@ export function extractScoreGeometry(
 
   let vfToPxX = typeof osmd?.zoom === 'number' && osmd.zoom > 0 ? osmd.zoom : 1;
   let vfToPxY = vfToPxX;
+  let vbX = 0;
+  let vbY = 0;
   if (svg?.viewBox?.baseVal && svg.viewBox.baseVal.width > 0 && svg.viewBox.baseVal.height > 0 && svgRect.width > 0 && svgRect.height > 0) {
+    vbX = svg.viewBox.baseVal.x || 0;
+    vbY = svg.viewBox.baseVal.y || 0;
     vfToPxX = svgRect.width / svg.viewBox.baseVal.width;
     vfToPxY = svgRect.height / svg.viewBox.baseVal.height;
   }
@@ -425,13 +431,13 @@ export function extractScoreGeometry(
         let noteAreaRightX = 0;
 
         if (vfStave && typeof vfStave.getYForLine === 'function') {
-          staffTopY = offsetY + vfStave.getYForLine(0) * vfToPxY;
-          staffBottomY = offsetY + vfStave.getYForLine(4) * vfToPxY;
+          staffTopY = offsetY + (vfStave.getYForLine(0) - vbY) * vfToPxY;
+          staffBottomY = offsetY + (vfStave.getYForLine(4) - vbY) * vfToPxY;
           const computedSpacing = (staffBottomY - staffTopY) / 4;
           if (computedSpacing > 2) lineSpacing = computedSpacing;
           const staveX = typeof vfStave.getX === 'function' ? vfStave.getX() : vfStave.x ?? 0;
           const staveW = typeof vfStave.getWidth === 'function' ? vfStave.getWidth() : vfStave.width ?? 0;
-          x = offsetX + staveX * vfToPxX;
+          x = offsetX + (staveX - vbX) * vfToPxX;
           width = staveW * vfToPxX;
           const rawNoteStart =
             typeof vfStave.getNoteStartX === 'function'
@@ -441,8 +447,8 @@ export function extractScoreGeometry(
             typeof vfStave.getNoteEndX === 'function'
               ? vfStave.getNoteEndX()
               : staveX + staveW - (gm.endInstructionsWidth ?? 0) * 10;
-          noteAreaLeftX = offsetX + rawNoteStart * vfToPxX;
-          noteAreaRightX = offsetX + rawNoteEnd * vfToPxX;
+          noteAreaLeftX = offsetX + (rawNoteStart - vbX) * vfToPxX;
+          noteAreaRightX = offsetX + (rawNoteEnd - vbX) * vfToPxX;
         } else if (bb?.AbsolutePosition && bb?.Size) {
           x = offsetX + (bb.AbsolutePosition.x + (bb.BorderLeft ?? 0)) * osmdUnitToPxX;
           const x1 = offsetX + (bb.AbsolutePosition.x + (bb.BorderRight ?? bb.Size.width)) * osmdUnitToPxX;
@@ -570,6 +576,7 @@ export function extractScoreGeometry(
                 octave: matchedSlot?.octave ?? osmdPitch.octave,
                 alter: matchedSlot?.alter ?? osmdPitch.alter,
                 durationType: matchedSlot?.durationType ?? 'quarter',
+                beatOffset: matchedSlot?.beatOffset ?? relBeat,
                 chordGroupId: `m${measureNumber}-s${staff}-g${chordGroupIndex}`,
                 chordRootNoteIndex,
               };
@@ -844,6 +851,64 @@ export function resolvePointerPlacement(
     }
   }
 
+  // Cross-staff rhythmic beat offset calculation (so entering a treble note horizontally
+  // past a bass note creates leading rests instead of collapsing onto beat 0!)
+  let targetBeatOffset: number | undefined;
+  if (!isRest) {
+    const sameMeasureAllStaves = geom.measures.filter(
+      (m) => m.measureNumber === activeMeasure.measureNumber
+    );
+    const anchors: Array<{ x: number; beat: number }> = [
+      { x: activeMeasure.noteAreaLeftX, beat: 0 },
+    ];
+    let otherStaffHasNoteLeft = false;
+    for (const sm of sameMeasureAllStaves) {
+      for (const n of sm.notes) {
+        if (n.isRest || typeof n.beatOffset !== 'number') continue;
+        anchors.push({ x: n.x, beat: n.beatOffset });
+        if (sm.staff !== activeMeasure.staff && n.x <= clampedX - activeMeasure.lineSpacing * 1.1) {
+          otherStaffHasNoteLeft = true;
+        }
+      }
+    }
+    anchors.push({ x: activeMeasure.noteAreaRightX, beat: activeMeasure.beats });
+    anchors.sort((a, b) => a.x - b.x || a.beat - b.beat);
+
+    const mono: Array<{ x: number; beat: number }> = [];
+    for (const a of anchors) {
+      const prev = mono[mono.length - 1];
+      if (!prev) {
+        mono.push({ ...a });
+      } else if (a.x > prev.x + 1 && a.beat >= prev.beat) {
+        mono.push({ ...a });
+      } else if (a.beat > prev.beat) {
+        prev.beat = a.beat;
+      }
+    }
+
+    let rawBeat = 0;
+    for (let i = 0; i < mono.length - 1; i++) {
+      const a = mono[i];
+      const b = mono[i + 1];
+      if (clampedX >= a.x && clampedX <= b.x) {
+        const spanX = Math.max(1, b.x - a.x);
+        const frac = (clampedX - a.x) / spanX;
+        rawBeat = a.beat + frac * (b.beat - a.beat);
+        break;
+      }
+      if (clampedX > b.x) rawBeat = b.beat;
+    }
+
+    const quantizedBeat = Math.max(
+      0,
+      Math.min(Math.max(0, activeMeasure.beats - 0.5), Math.round(rawBeat * 2) / 2)
+    );
+    const clearlyOffsetFromLeft = clampedX >= activeMeasure.noteAreaLeftX + activeMeasure.lineSpacing * 1.4;
+    if (quantizedBeat >= 0.5 && ((onlyRests && clearlyOffsetFromLeft) || otherStaffHasNoteLeft)) {
+      targetBeatOffset = quantizedBeat;
+    }
+  }
+
   return {
     measureNumber: activeMeasure.measureNumber,
     staff: activeMeasure.staff,
@@ -860,6 +925,7 @@ export function resolvePointerPlacement(
     lineSpacing: activeMeasure.lineSpacing,
     ledgerLineYs: snapped.ledgerLineYs,
     insertAtNoteIndex,
+    targetBeatOffset,
     isRest,
   };
 }
