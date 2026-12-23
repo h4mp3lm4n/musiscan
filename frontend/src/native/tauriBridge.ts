@@ -91,6 +91,41 @@ export async function getTauriCapabilities(): Promise<SystemCapabilities | null>
   }
 }
 
+export interface NativeModelStatus {
+  standard_installed: boolean;
+  standard_size_mb: number;
+  handwriting_v6_installed: boolean;
+  handwriting_v6_size_mb: number;
+  models_dir: string;
+  hw_v6_release_url: string;
+}
+
+export async function getTauriModelStatus(): Promise<NativeModelStatus | null> {
+  if (!isTauriNative()) return null;
+  try {
+    const { invoke } = await import('@tauri-apps/api/core');
+    return await invoke<NativeModelStatus>('get_native_model_status');
+  } catch {
+    return null;
+  }
+}
+
+export async function downloadTauriModels(
+  mode: 'standard' | 'handwriting',
+  onProgress?: (ev: OmrCvProgress) => void
+): Promise<NativeModelStatus> {
+  const { invoke } = await import('@tauri-apps/api/core');
+  const { listen } = await import('@tauri-apps/api/event');
+  const unlisten = await listen<OmrCvProgress>('omr-progress', (ev) => {
+    onProgress?.(ev.payload);
+  });
+  try {
+    return await invoke<NativeModelStatus>('download_native_models', { mode });
+  } finally {
+    unlisten();
+  }
+}
+
 export async function recognizeViaTauriNative(
   imageBlob: Blob,
   engine: EngineMode,
@@ -100,6 +135,7 @@ export async function recognizeViaTauriNative(
   musicxml: string;
   engineUsed: EngineMode;
   measureBoxes?: Array<{ measure: number; x0: number; y0: number; x1: number; y1: number }>;
+  modelVariant?: string;
 }> {
   const { invoke } = await import('@tauri-apps/api/core');
   const { listen } = await import('@tauri-apps/api/event');
@@ -124,6 +160,7 @@ export async function recognizeViaTauriNative(
           ? 'precision'
           : 'hybrid') as EngineMode,
       measureBoxes: Array.isArray(res.measure_boxes) ? res.measure_boxes : [],
+      modelVariant: res.model_variant,
     };
   } finally {
     unlisten();

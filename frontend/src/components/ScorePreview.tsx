@@ -781,15 +781,24 @@ export const ScorePreview: React.FC<ScorePreviewProps> = ({
   const [editorAccidentalPinned, setEditorAccidentalPinned] = useState(false);
   const [practiceExactOctave, setPracticeExactOctave] = useState(false);
   const pendingScrollRestoreRef = useRef<{ top: number; left: number } | null>(null);
+  const editorTargetMeasureRef = useRef<number>(1);
+  const pendingEditorAnchorRef = useRef<{ measure: number; stepIdx: number } | null>(null);
+  const lastLoadedProjectIdRef = useRef<string | undefined>(undefined);
+  const osmdNeedsDeferredRenderRef = useRef<boolean>(false);
+  const displayModeRef = useRef<DisplayMode>(displayMode);
+  displayModeRef.current = displayMode;
   const editorActiveRef = useRef(editorActive);
   useEffect(() => {
     editorActiveRef.current = editorActive;
     if (osmdRef.current) {
-      osmdRef.current.FollowCursor = !editorActive;
+      osmdRef.current.FollowCursor = !editorActive && displayModeRef.current !== 'scan';
     }
   }, [editorActive]);
   const [editorTargetStaff, setEditorTargetStaff] = useState<number>(1);
   const [editorTargetMeasure, setEditorTargetMeasure] = useState<number>(1);
+  useEffect(() => {
+    editorTargetMeasureRef.current = editorTargetMeasure;
+  }, [editorTargetMeasure]);
   const [editorKeyFifths, setEditorKeyFifths] = useState<number>(0);
   const [editorTempoVal, setEditorTempoVal] = useState<number>(120);
   const [editedXml, setEditedXml] = useState<string | null>(null);
@@ -1096,6 +1105,24 @@ export const ScorePreview: React.FC<ScorePreviewProps> = ({
   }, []);
 
   useEffect(() => {
+    // Clear loop refs first so stopPlayback(true) resets strictly to measure 1 / step 0 on project switch
+    loopEnabledRef.current = false;
+    loopStartRef.current = null;
+    loopEndRef.current = null;
+    setLoopEnabled(false);
+    setLoopStartIdx(null);
+    setLoopEndIdx(null);
+    stopPlayback(true);
+    stepIndexRef.current = 0;
+    cursorStepRef.current = 0;
+    setCurrentStepIdx(0);
+    setCurrentBeat(0);
+    setCurrentMeasure(1);
+    setIsPaused(false);
+    if (scoreScrollRef.current) {
+      scoreScrollRef.current.scrollTop = 0;
+      scoreScrollRef.current.scrollLeft = 0;
+    }
     setTransposeSemitones(0);
     setEmphasizedStaffKey(null);
     setPracticeTargetStaffKey(null);
@@ -1108,6 +1135,11 @@ export const ScorePreview: React.FC<ScorePreviewProps> = ({
     setEditorUndoStack([]);
     setEditorRedoStack([]);
     setEditorDirty(false);
+    setEditorTargetMeasure(1);
+    editorTargetMeasureRef.current = 1;
+    pendingScrollRestoreRef.current = null;
+    pendingEditorAnchorRef.current = null;
+    osmdNeedsDeferredRenderRef.current = false;
     onDirtyChange?.(false);
     setSelectedNoteTargets([]);
     setEditorActive(false);
@@ -1435,11 +1467,14 @@ export const ScorePreview: React.FC<ScorePreviewProps> = ({
   };
 
   /** Moves the OSMD visual cursor cleanly to exact step index `targetIdx`. */
-  const moveOsmdCursorToStep = useCallback((targetIdx: number) => {
+  const moveOsmdCursorToStep = useCallback((targetIdx: number, allowFollow = true) => {
     const osmd = osmdRef.current;
     const cursor = osmd?.cursor;
     if (!cursor) return;
+    const prevFollow = osmd.FollowCursor;
+    const shouldFollow = allowFollow && !editorActiveRef.current && displayModeRef.current !== 'scan';
     try {
+      osmd.FollowCursor = shouldFollow;
       cursor.reset();
       for (let i = 0; i < targetIdx && !cursor.Iterator.EndReached; i++) {
         cursor.next();
@@ -1448,6 +1483,8 @@ export const ScorePreview: React.FC<ScorePreviewProps> = ({
       cursorStepRef.current = targetIdx;
     } catch {
       // ignore
+    } finally {
+      osmd.FollowCursor = prevFollow;
     }
   }, []);
 
@@ -1562,71 +1599,89 @@ export const ScorePreview: React.FC<ScorePreviewProps> = ({
     return { steps, maxBeats, maxMeasure };
   };
 
+  const renderOsmdNowRef = useRef<(() => Promise<void>) | null>(null);
+
   useEffect(() => {
-    stopPlayback(false);
-    stepsRef.current = [];
-    totalBeatsRef.current = 0;
-    setTotalBeats(0);
-    setStepCount(0);
-    setTotalMeasures(0);
-    setCurrentStepIdx(0);
-    setCurrentBeat(0);
-    setCurrentMeasure(1);
-    setLoopStartIdx(null);
-    setLoopEndIdx(null);
-    setLoopEnabled(false);
-    setStaffTracks([]);
-    if (playerSubTab === 'mixer') {
-      setPlayerSubTab('playback');
+    const isSameProjectEdit =
+      editedXml !== null && lastLoadedProjectIdRef.current === projectId;
+    lastLoadedProjectIdRef.current = projectId;
+
+    if (!isSameProjectEdit) {
+      loopEnabledRef.current = false;
+      loopStartRef.current = null;
+      loopEndRef.current = null;
+      setLoopStartIdx(null);
+      setLoopEndIdx(null);
+      setLoopEnabled(false);
+      stopPlayback(true);
+      stepsRef.current = [];
+      totalBeatsRef.current = 0;
+      setTotalBeats(0);
+      setStepCount(0);
+      setTotalMeasures(0);
+      stepIndexRef.current = 0;
+      cursorStepRef.current = 0;
+      setCurrentStepIdx(0);
+      setCurrentBeat(0);
+      setCurrentMeasure(1);
+      setStaffTracks([]);
+      osmdNeedsDeferredRenderRef.current = false;
+      if (playerSubTab === 'mixer') {
+        setPlayerSubTab('playback');
+      }
+    } else if (playingRef.current) {
+      stopPlayback(false);
     }
 
     if (!musicXmlUrl) return;
 
     let cancelled = false;
 
-    if (displayMode === 'scan') {
-      const loadScanTimeline = async () => {
-        try {
-          const fetchUrl = musicXmlUrl.startsWith('blob:')
-            ? musicXmlUrl
-            : `${musicXmlUrl}?v=${encodeURIComponent(cacheKey)}`;
-          const rawXml = await api.fetchText(fetchUrl);
-          const xmlText = sanitizeScoreXml(rawXml);
-          if (cancelled) return;
-          rawXmlRef.current = xmlText;
-          const beatsMatch = xmlText.match(/<beats>\s*(\d+)\s*<\/beats>/i);
-          beatsPerMeasureRef.current = beatsMatch
-            ? Math.max(1, Math.min(12, parseInt(beatsMatch[1], 10) || 4))
-            : 4;
-          const parsed = parseMusicXmlForPlayback(xmlText, instrument);
-          if (parsed.detectedBpm && parsed.detectedBpm >= 40 && parsed.detectedBpm <= 220) {
-            setBpm(parsed.detectedBpm);
-          }
-          const discoveredTracks: StaffTrackInfo[] = parsed.tracks.map((tr, idx) => ({
-            staffKey: tr.staffKey,
-            instrumentIdx: tr.instrumentIdx,
-            staffIdx: tr.staffIdx,
-            label: tr.label,
-            visible: true,
-            muted: false,
-            instrument: guessDefaultInstrumentForLabel(tr.label, instrument),
-            volume: 1.0,
-            midiChannel: (idx % 16) + 1,
-            midiOutputId: '',
-          }));
-          tracksCacheKeyRef.current = cacheKey;
-          audibleStaffKeysRef.current = new Set(discoveredTracks.map((t) => t.staffKey));
-          setStaffTracks(discoveredTracks);
-          stepsRef.current = parsed.steps;
-          totalBeatsRef.current = parsed.maxBeats;
-          setTotalBeats(parsed.maxBeats);
-          setStepCount(parsed.steps.length);
-          setTotalMeasures(parsed.maxMeasure);
-        } catch {
-          // scan image remains viewable even without parsed timeline
+    const loadTimelineOnly = async (rawXmlInput?: string) => {
+      try {
+        const fetchUrl = musicXmlUrl.startsWith('blob:')
+          ? musicXmlUrl
+          : `${musicXmlUrl}?v=${encodeURIComponent(cacheKey)}`;
+        const rawXml = rawXmlInput ?? (await api.fetchText(fetchUrl));
+        const xmlText = sanitizeScoreXml(rawXml);
+        if (cancelled) return;
+        rawXmlRef.current = xmlText;
+        const beatsMatch = xmlText.match(/<beats>\s*(\d+)\s*<\/beats>/i);
+        beatsPerMeasureRef.current = beatsMatch
+          ? Math.max(1, Math.min(12, parseInt(beatsMatch[1], 10) || 4))
+          : 4;
+        const parsed = parseMusicXmlForPlayback(xmlText, instrument);
+        if (parsed.detectedBpm && parsed.detectedBpm >= 40 && parsed.detectedBpm <= 220) {
+          setBpm(parsed.detectedBpm);
         }
-      };
-      void loadScanTimeline();
+        const discoveredTracks: StaffTrackInfo[] = parsed.tracks.map((tr, idx) => ({
+          staffKey: tr.staffKey,
+          instrumentIdx: tr.instrumentIdx,
+          staffIdx: tr.staffIdx,
+          label: tr.label,
+          visible: true,
+          muted: false,
+          instrument: guessDefaultInstrumentForLabel(tr.label, instrument),
+          volume: 1.0,
+          midiChannel: (idx % 16) + 1,
+          midiOutputId: '',
+        }));
+        tracksCacheKeyRef.current = cacheKey;
+        audibleStaffKeysRef.current = new Set(discoveredTracks.map((t) => t.staffKey));
+        setStaffTracks(discoveredTracks);
+        stepsRef.current = parsed.steps;
+        totalBeatsRef.current = parsed.maxBeats;
+        setTotalBeats(parsed.maxBeats);
+        setStepCount(parsed.steps.length);
+        setTotalMeasures(parsed.maxMeasure);
+        osmdNeedsDeferredRenderRef.current = true;
+      } catch {
+        // scan image remains viewable even without parsed timeline
+      }
+    };
+
+    if (displayModeRef.current === 'scan' && (!osmdRef.current || !containerRef.current?.clientWidth)) {
+      void loadTimelineOnly(editedXml ?? undefined);
       return () => {
         cancelled = true;
       };
@@ -1634,14 +1689,14 @@ export const ScorePreview: React.FC<ScorePreviewProps> = ({
 
     if (!containerRef.current) return;
 
-    if (editedXml === null || !osmdRef.current) {
+    if (!isSameProjectEdit || !osmdRef.current) {
       setLoading(true);
     }
     setError(null);
     const savedScrollTop = scoreScrollRef.current?.scrollTop ?? 0;
     const savedScrollLeft = scoreScrollRef.current?.scrollLeft ?? 0;
 
-    const renderScore = async () => {
+    const renderScore = async (preservePlayback = isSameProjectEdit) => {
       try {
         const rawXml =
           editedXml !== null
@@ -1663,6 +1718,7 @@ export const ScorePreview: React.FC<ScorePreviewProps> = ({
         const isNarrowMobile = containerW < 560;
 
         containerRef.current.innerHTML = '';
+        const shouldFollow = !editorActiveRef.current && displayModeRef.current !== 'scan';
         const osmd = new OpenSheetMusicDisplay(containerRef.current, {
           autoResize: true,
           drawTitle: false,
@@ -1673,13 +1729,13 @@ export const ScorePreview: React.FC<ScorePreviewProps> = ({
           drawPartNames: !isNarrowMobile,
           drawMeasureNumbers: true,
           drawMeasureNumbersOnlyAtSystemStart: true,
-          followCursor: !editorActiveRef.current,
+          followCursor: shouldFollow,
           cursorsOptions: [
             {
               type: 0,
               color: '#0284c7',
               alpha: 0.42,
-              follow: !editorActiveRef.current,
+              follow: shouldFollow,
             },
           ],
           backend: 'svg',
@@ -1721,8 +1777,9 @@ export const ScorePreview: React.FC<ScorePreviewProps> = ({
         }
         osmd.zoom = zoom;
         osmd.render();
+        osmdNeedsDeferredRenderRef.current = false;
         setScoreRenderVersion((v) => v + 1);
-        if (editedXml !== null && scoreScrollRef.current) {
+        if (preservePlayback && scoreScrollRef.current) {
           scoreScrollRef.current.scrollTop = savedScrollTop;
           scoreScrollRef.current.scrollLeft = savedScrollLeft;
         }
@@ -1807,24 +1864,56 @@ export const ScorePreview: React.FC<ScorePreviewProps> = ({
         setStepCount(steps.length);
         setTotalMeasures(maxMeasure);
 
+        if (preservePlayback && steps.length > 0) {
+          const anchor = pendingEditorAnchorRef.current;
+          pendingEditorAnchorRef.current = null;
+          let restoredIdx = Math.max(0, Math.min(steps.length - 1, stepIndexRef.current));
+          if (anchor) {
+            let lastInMeasure = -1;
+            for (let si = 0; si < steps.length; si++) {
+              if (steps[si].measureNumber === anchor.measure) lastInMeasure = si;
+            }
+            if (lastInMeasure >= 0) {
+              restoredIdx = lastInMeasure;
+            } else {
+              const firstAfter = steps.findIndex((s) => s.measureNumber >= anchor.measure);
+              restoredIdx =
+                firstAfter >= 0
+                  ? firstAfter
+                  : Math.max(0, Math.min(steps.length - 1, anchor.stepIdx));
+            }
+          }
+          stepIndexRef.current = restoredIdx;
+          setCurrentStepIdx(restoredIdx);
+          setCurrentBeat(steps[restoredIdx]?.beat ?? 0);
+          setCurrentMeasure(steps[restoredIdx]?.measureNumber ?? 1);
+          moveOsmdCursorToStep(restoredIdx, false);
+        } else {
+          pendingEditorAnchorRef.current = null;
+          stepIndexRef.current = 0;
+          cursorStepRef.current = 0;
+          setCurrentStepIdx(0);
+          setCurrentBeat(steps[0]?.beat ?? 0);
+          setCurrentMeasure(steps[0]?.measureNumber ?? 1);
+          moveOsmdCursorToStep(0, false);
+        }
+
         const targetScroll =
           pendingScrollRestoreRef.current ??
-          (editedXml !== null ? { top: savedScrollTop, left: savedScrollLeft } : null);
-        if (targetScroll) {
-          pendingScrollRestoreRef.current = null;
+          (preservePlayback ? { top: savedScrollTop, left: savedScrollLeft } : { top: 0, left: 0 });
+        pendingScrollRestoreRef.current = null;
+        window.requestAnimationFrame(() => {
+          if (scoreScrollRef.current) {
+            scoreScrollRef.current.scrollTop = targetScroll.top;
+            scoreScrollRef.current.scrollLeft = targetScroll.left;
+          }
           window.requestAnimationFrame(() => {
             if (scoreScrollRef.current) {
               scoreScrollRef.current.scrollTop = targetScroll.top;
               scoreScrollRef.current.scrollLeft = targetScroll.left;
             }
-            window.requestAnimationFrame(() => {
-              if (scoreScrollRef.current) {
-                scoreScrollRef.current.scrollTop = targetScroll.top;
-                scoreScrollRef.current.scrollLeft = targetScroll.left;
-              }
-            });
           });
-        }
+        });
       } catch (err) {
         if (!cancelled) {
           setError(
@@ -1838,11 +1927,34 @@ export const ScorePreview: React.FC<ScorePreviewProps> = ({
       }
     };
 
-    renderScore();
+    renderOsmdNowRef.current = () => renderScore(true);
+    void renderScore(isSameProjectEdit);
     return () => {
       cancelled = true;
     };
-  }, [musicXmlUrl, cacheKey, displayMode, editedXml]);
+  }, [musicXmlUrl, cacheKey, editedXml]);
+
+  // Seamless switch between MusicXML (score/split) and Vorlage (scan) WITHOUT stopping playback!
+  useEffect(() => {
+    const osmd = osmdRef.current;
+    if (displayMode === 'scan') {
+      if (osmd) {
+        osmd.FollowCursor = false;
+      }
+      return;
+    }
+    if (!musicXmlUrl) return;
+    if (osmdNeedsDeferredRenderRef.current && renderOsmdNowRef.current) {
+      window.requestAnimationFrame(() => {
+        void renderOsmdNowRef.current?.();
+      });
+      return;
+    }
+    if (osmd) {
+      osmd.FollowCursor = !editorActiveRef.current;
+      moveOsmdCursorToStep(stepIndexRef.current, !editorActiveRef.current);
+    }
+  }, [displayMode, musicXmlUrl, moveOsmdCursorToStep]);
 
   useEffect(() => {
     if (osmdRef.current && musicXmlUrl && displayMode !== 'scan' && !loading && !error) {
@@ -2690,7 +2802,7 @@ export const ScorePreview: React.FC<ScorePreviewProps> = ({
           const el = scoreScrollRef.current;
           el.scrollBy({ top: -Math.round(el.clientHeight * 0.78), behavior: 'smooth' });
         }
-      } else if (e.key === ' ' && musicXmlUrl && displayMode !== 'scan') {
+      } else if (e.key === ' ' && musicXmlUrl) {
         e.preventDefault();
         void handlePlayPause();
       }
@@ -3371,9 +3483,17 @@ export const ScorePreview: React.FC<ScorePreviewProps> = ({
     }
   }, []);
 
+  const captureEditorAnchor = useCallback(() => {
+    pendingEditorAnchorRef.current = {
+      measure: editorTargetMeasureRef.current || currentMeasure || 1,
+      stepIdx: stepIndexRef.current,
+    };
+  }, [currentMeasure]);
+
   const applyXmlEdit = useCallback(
     (nextXml: string) => {
       capturePendingScroll();
+      captureEditorAnchor();
       const current = editedXml ?? rawXmlRef.current;
       if (current && current !== nextXml) {
         setEditorUndoStack((prev) => [...prev.slice(-24), current]);
@@ -3384,11 +3504,12 @@ export const ScorePreview: React.FC<ScorePreviewProps> = ({
       setEditorDirty(true);
       onDirtyChange?.(true);
     },
-    [capturePendingScroll, editedXml, onDirtyChange]
+    [capturePendingScroll, captureEditorAnchor, editedXml, onDirtyChange]
   );
 
   const handleUndoEditor = () => {
     capturePendingScroll();
+    captureEditorAnchor();
     setEditorUndoStack((prev) => {
       if (prev.length === 0) return prev;
       const prevXml = prev[prev.length - 1];
@@ -3405,6 +3526,7 @@ export const ScorePreview: React.FC<ScorePreviewProps> = ({
 
   const handleRedoEditor = () => {
     capturePendingScroll();
+    captureEditorAnchor();
     setEditorRedoStack((prev) => {
       if (prev.length === 0) return prev;
       const nextXml = prev[prev.length - 1];
@@ -4205,8 +4327,11 @@ export const ScorePreview: React.FC<ScorePreviewProps> = ({
           </div>
         )}
 
-        {(displayMode === 'score' || displayMode === 'split') && (
-          <div ref={scoreScrollRef} className="score-canvas-wrap noble-paper">
+        {musicXmlUrl && (
+          <div
+            ref={scoreScrollRef}
+            className={`score-canvas-wrap noble-paper ${displayMode === 'scan' ? 'is-hidden-stage' : ''}`}
+          >
             {loading && (
               <div className="score-overlay">
                 <Loader2 size={28} className="spin" />
@@ -4293,7 +4418,10 @@ export const ScorePreview: React.FC<ScorePreviewProps> = ({
                   chordMode={editorChordMode}
                   selectedTargets={selectedNoteTargets}
                   onSelectedTargetsChange={setSelectedNoteTargets}
-                  onActiveMeasureChange={setEditorTargetMeasure}
+                  onActiveMeasureChange={(m) => {
+                    editorTargetMeasureRef.current = m;
+                    setEditorTargetMeasure(m);
+                  }}
                   onApplyXml={applyXmlEdit}
                   onUndo={handleUndoEditor}
                   onRedo={handleRedoEditor}

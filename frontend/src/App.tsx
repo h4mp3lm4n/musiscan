@@ -71,7 +71,13 @@ import {
   serializeProjectArchive,
   serializeSetlistBundle,
 } from './browser/scoreTools';
-import { isTauriNative, type OmrCvProgress } from './native/tauriBridge';
+import {
+  downloadTauriModels,
+  getTauriModelStatus,
+  isTauriNative,
+  type NativeModelStatus,
+  type OmrCvProgress,
+} from './native/tauriBridge';
 import { CameraModal } from './components/CameraModal';
 import { ColorDotPickerButton } from './components/ChromaticWheel';
 import {
@@ -330,6 +336,13 @@ export const App: React.FC = () => {
   const [learningMidiAction, setLearningMidiAction] = useState<MidiAction | null>(null);
   const [exportingWav, setExportingWav] = useState(false);
   const [exportingPdf, setExportingPdf] = useState(false);
+
+  // Native offline recognition model manager state
+  const [nativeModelStatus, setNativeModelStatus] = useState<NativeModelStatus | null>(null);
+  const [downloadingModelMode, setDownloadingModelMode] = useState<'standard' | 'handwriting' | null>(null);
+  const [modelDownloadPct, setModelDownloadPct] = useState<number>(0);
+  const [modelDownloadMsg, setModelDownloadMsg] = useState<string | null>(null);
+  const [modelDownloadError, setModelDownloadError] = useState<string | null>(null);
 
   // Library folder batch import & convert queue
   type BatchQueueItem = {
@@ -1048,6 +1061,44 @@ export const App: React.FC = () => {
     }
   };
 
+  useEffect(() => {
+    if (activeOverlay === 'theme' && isTauriNative()) {
+      void getTauriModelStatus().then((st) => {
+        if (st) setNativeModelStatus(st);
+      });
+    }
+  }, [activeOverlay]);
+
+  const handleDownloadNativeModel = async (mode: 'standard' | 'handwriting') => {
+    if (downloadingModelMode) return;
+    setDownloadingModelMode(mode);
+    setModelDownloadError(null);
+    setModelDownloadPct(5);
+    setModelDownloadMsg(
+      mode === 'handwriting'
+        ? 'Starte Download: Handschrift-Paket v6…'
+        : 'Starte Download: Drucknoten-Paket…'
+    );
+    try {
+      const updated = await downloadTauriModels(mode, (ev) => {
+        setModelDownloadPct(ev.percent);
+        setModelDownloadMsg(ev.step);
+      });
+      setNativeModelStatus(updated);
+      setModelDownloadPct(100);
+      setModelDownloadMsg(
+        mode === 'handwriting'
+          ? 'Handschrift-Paket v6 erfolgreich installiert!'
+          : 'Drucknoten-Paket erfolgreich installiert!'
+      );
+    } catch (err) {
+      setModelDownloadError(err instanceof Error ? err.message : 'Download fehlgeschlagen.');
+      setModelDownloadMsg(null);
+    } finally {
+      setDownloadingModelMode(null);
+    }
+  };
+
   const handleExportScorePdf = async (proj: ProjectInfo) => {
     if (exportingPdf) return;
     setExportingPdf(true);
@@ -1658,6 +1709,17 @@ export const App: React.FC = () => {
             mergeCvProgress
           );
       syncProject(updated);
+      if (selectedEngine === 'handwriting' && isTauriNative()) {
+        const ms = await getTauriModelStatus();
+        if (ms) {
+          setNativeModelStatus(ms);
+          if (!ms.handwriting_v6_installed) {
+            setErrorBanner(
+              'Handschrift-Paket v6 konnte nicht geladen werden – Standardmodell wurde genutzt. Prüfe unter Einstellungen → System → Offline-Erkennungspakete den Download-Status.'
+            );
+          }
+        }
+      }
       return updated;
     } finally {
       setLiveCv(null);
@@ -4816,6 +4878,107 @@ export const App: React.FC = () => {
                   </form>
                 </div>
 
+                {/* Native Offline-Erkennungspakete (Desktop / Android / iOS) */}
+                {isTauriNative() && (
+                  <div className="card" style={{ marginTop: '0.15rem' }}>
+                    <div className="row between wrap gap-2" style={{ marginBottom: '0.45rem' }}>
+                      <div className="row gap-2 small">
+                        <Download size={15} className="text-sky" />
+                        <strong>Offline-Erkennungspakete</strong>
+                      </div>
+                      <button
+                        type="button"
+                        className="btn btn-secondary btn-xs"
+                        onClick={() =>
+                          void getTauriModelStatus().then((st) => st && setNativeModelStatus(st))
+                        }
+                        disabled={!!downloadingModelMode}
+                      >
+                        <RefreshCw size={12} /> Prüfen
+                      </button>
+                    </div>
+                    <div className="model-mgr-list">
+                      <div className="model-mgr-row">
+                        <div className="model-mgr-info">
+                          <span className="small">
+                            <strong>Drucknoten (Standard)</strong>
+                          </span>
+                          <span className="tiny muted">
+                            {nativeModelStatus?.standard_installed
+                              ? `Installiert · ${nativeModelStatus.standard_size_mb} MB`
+                              : 'Noch nicht geladen (~160 MB)'}
+                          </span>
+                        </div>
+                        <button
+                          type="button"
+                          className={`btn btn-xs ${
+                            nativeModelStatus?.standard_installed ? 'btn-secondary' : 'btn-primary'
+                          }`}
+                          onClick={() => void handleDownloadNativeModel('standard')}
+                          disabled={!!downloadingModelMode}
+                        >
+                          {downloadingModelMode === 'standard'
+                            ? `${modelDownloadPct}%`
+                            : nativeModelStatus?.standard_installed
+                              ? 'Prüfen'
+                              : 'Laden'}
+                        </button>
+                      </div>
+                      <div className="model-mgr-row">
+                        <div className="model-mgr-info">
+                          <span className="small">
+                            <strong>Handschrift-Paket v6</strong>
+                          </span>
+                          <span className="tiny muted">
+                            {nativeModelStatus?.handwriting_v6_installed
+                              ? `Installiert · ${nativeModelStatus.handwriting_v6_size_mb} MB`
+                              : 'Noch nicht geladen (~211 MB)'}
+                          </span>
+                        </div>
+                        <button
+                          type="button"
+                          className={`btn btn-xs ${
+                            nativeModelStatus?.handwriting_v6_installed
+                              ? 'btn-secondary'
+                              : 'btn-primary'
+                          }`}
+                          onClick={() => void handleDownloadNativeModel('handwriting')}
+                          disabled={!!downloadingModelMode}
+                        >
+                          {downloadingModelMode === 'handwriting'
+                            ? `${modelDownloadPct}%`
+                            : nativeModelStatus?.handwriting_v6_installed
+                              ? 'Prüfen'
+                              : 'v6 laden'}
+                        </button>
+                      </div>
+                    </div>
+                    {modelDownloadMsg && (
+                      <div className="batch-progress-wrap" style={{ marginTop: '0.5rem' }}>
+                        <div className="batch-progress-bar">
+                          <div
+                            className="batch-progress-fill"
+                            style={{ width: `${Math.max(4, Math.min(100, modelDownloadPct))}%` }}
+                          />
+                        </div>
+                        <span className="tiny muted">{modelDownloadMsg}</span>
+                      </div>
+                    )}
+                    {modelDownloadError && (
+                      <div
+                        className="tiny"
+                        style={{
+                          marginTop: '0.45rem',
+                          color: '#ef4444',
+                          wordBreak: 'break-word',
+                        }}
+                      >
+                        {modelDownloadError}
+                      </div>
+                    )}
+                  </div>
+                )}
+
                 {/* Über MusiScan & Open-Source Lizenzen */}
                 <details className="card licenses-card">
                   <summary className="licenses-summary">
@@ -4823,7 +4986,7 @@ export const App: React.FC = () => {
                       <Info size={15} className="text-sky" />
                       <strong>{t(uiPrefs.lang, 'sys.aboutLicenses')}</strong>
                     </span>
-                    <span className="badge">v0.9.14</span>
+                    <span className="badge">v0.9.15</span>
                   </summary>
                   <div className="licenses-body">
                     <p className="tiny muted">

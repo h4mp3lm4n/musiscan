@@ -682,6 +682,9 @@ export const localStore = {
         });
         musicxml = res.musicxml;
         engineUsed = res.engineUsed;
+        if (engine === 'handwriting' && res.modelVariant === 'hw-fallback-std') {
+          onStatus?.('Hinweis: Handschrift-Paket v6 nicht verfügbar – Standardmodell genutzt.');
+        }
         midiBlob = await musicXmlToMidiInBrowser(musicxml);
         if (res.measureBoxes && res.measureBoxes.length > 0) {
           const pageIdx = Math.max(

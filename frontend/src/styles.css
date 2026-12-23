@@ -5799,3 +5799,33 @@ button:focus:not(:focus-visible) {
   flex-direction: column;
   gap: 0.12rem;
 }
+
+/* Keep OSMD mounted while viewing Vorlage for seamless playback switching */
+.score-canvas-wrap.is-hidden-stage {
+  display: none !important;
+}
+
+/* Offline native model manager card */
+.model-mgr-list {
+  display: flex;
+  flex-direction: column;
+  gap: 0.45rem;
+}
+
+.model-mgr-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.6rem;
+  padding: 0.48rem 0.6rem;
+  border-radius: 10px;
+  border: 1px solid var(--border);
+  background: var(--surface-2);
+}
+
+.model-mgr-info {
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 0.12rem;
+}

@@ -315,6 +315,81 @@ fn extract_onnx_from_zip(zip_path: &Path, target_onnx: &Path) -> Result<(), Stri
     Err("ZIP-Archiv enthielt keine .onnx-Datei.".to_string())
 }
 
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct NativeModelStatus {
+    pub standard_installed: bool,
+    pub standard_size_mb: f32,
+    pub handwriting_v6_installed: bool,
+    pub handwriting_v6_size_mb: f32,
+    pub models_dir: String,
+    pub hw_v6_release_url: String,
+}
+
+fn file_size_bytes(path: &Path) -> u64 {
+    fs::metadata(path).map(|m| m.len()).unwrap_or(0)
+}
+
+pub fn inspect_model_status(cache_dir: &Path) -> NativeModelStatus {
+    let std_paths = expected_model_paths(cache_dir);
+    let hw_paths = expected_handwriting_v6_paths(cache_dir);
+
+    let std_bytes = file_size_bytes(&std_paths.segnet)
+        + file_size_bytes(&std_paths.encoder)
+        + file_size_bytes(&std_paths.decoder);
+    let hw_bytes = file_size_bytes(&hw_paths.encoder) + file_size_bytes(&hw_paths.decoder);
+
+    NativeModelStatus {
+        standard_installed: std_paths.all_exist(),
+        standard_size_mb: ((std_bytes as f64) / (1024.0 * 1024.0) * 10.0).round() as f32 / 10.0,
+        handwriting_v6_installed: is_valid_onnx(&hw_paths.encoder)
+            && is_valid_onnx(&hw_paths.decoder),
+        handwriting_v6_size_mb: ((hw_bytes as f64) / (1024.0 * 1024.0) * 10.0).round() as f32 / 10.0,
+        models_dir: cache_dir.join("homr_models").to_string_lossy().to_string(),
+        hw_v6_release_url: HW_V6_BASE_URL.to_string(),
+    }
+}
+
+/// Explicitly downloads the `v6` handwriting ONNX pair (plus `segnet` if absent) and
+/// returns the exact HTTP/IO error instead of silently falling back.
+pub fn download_handwriting_v6_strict<F>(cache_dir: &Path, mut on_progress: F) -> Result<(), String>
+where
+    F: FnMut(u8, String),
+{
+    let hw_paths = expected_handwriting_v6_paths(cache_dir);
+    let specs = [
+        (BASE_URL, SEGNET_STEM, &hw_paths.segnet, "Notenlinien-Erkennung", 1usize),
+        (HW_V6_BASE_URL, HW_V6_ENCODER_STEM, &hw_paths.encoder, "Handschrift v6 Encoder", 2usize),
+        (HW_V6_BASE_URL, HW_V6_DECODER_STEM, &hw_paths.decoder, "Handschrift v6 Decoder", 3usize),
+    ];
+    let total_missing = specs.iter().filter(|(_, _, p, _, _)| !is_valid_onnx(p)).count();
+    if total_missing == 0 {
+        on_progress(100, "Handschrift-Paket v6 ist bereits vollständig installiert.".into());
+        return Ok(());
+    }
+
+    let mut done_count = 0usize;
+    for (base_url, stem, target_onnx, label, idx) in specs {
+        if is_valid_onnx(target_onnx) {
+            continue;
+        }
+        download_and_extract_onnx(
+            base_url,
+            stem,
+            target_onnx,
+            label,
+            idx,
+            3,
+            done_count,
+            total_missing,
+            &mut on_progress,
+        )?;
+        done_count += 1;
+    }
+
+    on_progress(100, "Handschrift-Paket v6 erfolgreich installiert!".into());
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
