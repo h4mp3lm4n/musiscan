@@ -840,6 +840,8 @@ export const ScorePreview: React.FC<ScorePreviewProps> = ({
   const audibleStaffKeysRef = useRef<Set<number>>(new Set());
   const [zoomMode, setZoomMode] = useState<'auto' | 'manual'>('auto');
   const [zoom, setZoom] = useState(() => computeSmartZoom(window.innerWidth));
+  const zoomRef = useRef(zoom);
+  zoomRef.current = zoom;
   const [scanZoom, setScanZoom] = useState(1.0);
   const [liveScoreScale, setLiveScoreScale] = useState(1);
 
@@ -1167,6 +1169,12 @@ export const ScorePreview: React.FC<ScorePreviewProps> = ({
     pendingScrollRestoreRef.current = null;
     pendingEditorAnchorRef.current = null;
     osmdNeedsDeferredRenderRef.current = false;
+    try {
+      osmdRef.current?.clear();
+    } catch {
+      // ignore
+    }
+    osmdRef.current = null;
     onDirtyChange?.(false);
     setSelectedNoteTargets([]);
     setEditorActive(false);
@@ -1243,17 +1251,51 @@ export const ScorePreview: React.FC<ScorePreviewProps> = ({
     }
   }, [musicXmlUrl, hasOriginal]);
 
-  // Smart responsive auto-zoom on resize / mobile rotation
+  // Single clean debounced resize / orientation handler (replaces OSMD's leaking global autoResize listener)
   useEffect(() => {
-    if (zoomMode !== 'auto') return;
-    const updateAutoZoom = () => {
-      const w = stageRef.current?.clientWidth || window.innerWidth;
-      const effectiveW = displayMode === 'split' && w > 760 ? w * 0.56 : w;
-      setZoom(computeSmartZoom(effectiveW));
+    let timerId: number | null = null;
+    const handleViewportChange = (immediate = false) => {
+      const run = () => {
+        const w = stageRef.current?.clientWidth || window.innerWidth;
+        const effectiveW = displayMode === 'split' && w > 760 ? w * 0.56 : w;
+        if (zoomMode === 'auto') {
+          const nextZoom = computeSmartZoom(effectiveW);
+          if (Math.abs(nextZoom - zoomRef.current) >= 0.01) {
+            setZoom(nextZoom);
+            return;
+          }
+        }
+        const osmd = osmdRef.current;
+        if (osmd && osmd.Sheet && displayModeRef.current !== 'scan' && containerRef.current) {
+          const sTop = scoreScrollRef.current?.scrollTop ?? 0;
+          const sLeft = scoreScrollRef.current?.scrollLeft ?? 0;
+          try {
+            osmd.render();
+            setScoreRenderVersion((v) => v + 1);
+            moveOsmdCursorToStep(stepIndexRef.current, !editorActiveRef.current);
+            if (editorActiveRef.current && scoreScrollRef.current) {
+              scoreScrollRef.current.scrollTop = sTop;
+              scoreScrollRef.current.scrollLeft = sLeft;
+            }
+          } catch {
+            // ignore
+          }
+        }
+      };
+      if (timerId !== null) window.clearTimeout(timerId);
+      if (immediate) run();
+      else timerId = window.setTimeout(run, 180);
     };
-    updateAutoZoom();
-    window.addEventListener('resize', updateAutoZoom);
-    return () => window.removeEventListener('resize', updateAutoZoom);
+
+    const onResize = () => handleViewportChange(false);
+    handleViewportChange(true);
+    window.addEventListener('resize', onResize);
+    window.addEventListener('orientationchange', onResize);
+    return () => {
+      if (timerId !== null) window.clearTimeout(timerId);
+      window.removeEventListener('resize', onResize);
+      window.removeEventListener('orientationchange', onResize);
+    };
   }, [zoomMode, displayMode]);
 
   const clearTimer = () => {
@@ -1546,6 +1588,12 @@ export const ScorePreview: React.FC<ScorePreviewProps> = ({
     return () => {
       stopPlayback(false);
       stopTuner();
+      try {
+        osmdRef.current?.clear();
+      } catch {
+        // ignore
+      }
+      osmdRef.current = null;
       fallbackSynthRef.current?.dispose();
       audioCtxRef.current?.close().catch(() => {});
     };
@@ -1768,9 +1816,15 @@ export const ScorePreview: React.FC<ScorePreviewProps> = ({
           osmd.EngravingRules.AutoGenerateMultipleRestMeasuresFromRestMeasures = wantMultiRest;
           osmd.EngravingRules.RenderMultipleRestMeasures = wantMultiRest;
         } else {
+          try {
+            osmdRef.current?.clear();
+          } catch {
+            // ignore
+          }
+          osmdRef.current = null;
           containerEl.innerHTML = '';
           osmd = new OpenSheetMusicDisplay(containerEl, {
-            autoResize: true,
+            autoResize: false,
             drawTitle: false,
             drawSubtitle: false,
             drawComposer: false,

@@ -203,73 +203,69 @@ jobs:
               /usr/libexec/PlistBuddy -c "Set :LSSupportsOpeningDocumentsInPlace true" "$PLIST"
           fi
 
+          python3 -c "import yaml" 2>/dev/null || python3 -m pip install --break-system-packages -q pyyaml
           python3 - <<'PY'
           from pathlib import Path
-          import re
+          import yaml
 
           yml_path = Path("src-tauri/gen/apple/project.yml")
-          if yml_path.exists():
-              txt = yml_path.read_text(encoding="utf-8")
+          if not yml_path.exists():
+              raise SystemExit(f"Missing {yml_path}")
 
-              # Link static /tmp/ort-ios/lib/libonnxruntime.a ONCE (avoid xcframework duplicate symbols)
-              sdk_deps = (
-                  "      - sdk: Foundation.framework\n"
-                  "      - sdk: Accelerate.framework\n"
-                  "      - sdk: CoreML.framework\n"
-                  "        weak: true\n"
-                  "      - sdk: Security.framework\n"
-              )
-              if "CoreML.framework" not in txt:
-                  m = re.search(r"(\n  [^\n]*_iOS:\n(?:    .*\n)*?)(    dependencies:\n)", txt)
-                  if m:
-                      txt = txt[:m.end(2)] + sdk_deps + txt[m.end(2):]
-                  else:
-                      m2 = re.search(r"(\n  [^\n]*_iOS:\n)", txt)
-                      if m2:
-                          txt = txt[:m2.end(1)] + "    dependencies:\n" + sdk_deps + txt[m2.end(1):]
+          raw = yml_path.read_text(encoding="utf-8")
+          print("=== ORIGINAL project.yml ===")
+          print(raw)
 
-              # Add LIBRARY_SEARCH_PATHS, OTHER_LDFLAGS, and disable script sandboxing
-              if "LIBRARY_SEARCH_PATHS" in txt and "/tmp/ort-ios/lib" not in txt:
-                  txt = re.sub(
-                      r"(LIBRARY_SEARCH_PATHS:\s*\[)([^\]]*)\]",
-                      lambda mm: f'{mm.group(1)}{mm.group(2)}, "/tmp/ort-ios/lib"]' if mm.group(2).strip() else f'{mm.group(1)}"/tmp/ort-ios/lib"]',
-                      txt,
-                      count=1,
-                  )
-              elif "/tmp/ort-ios/lib" not in txt:
-                  txt = re.sub(
-                      r"(settings:\n      base:\n)",
-                      r'\1        LIBRARY_SEARCH_PATHS: ["$(inherited)", "/tmp/ort-ios/lib"]\n',
-                      txt,
-                      count=1,
-                  )
+          data = yaml.safe_load(raw) or {}
+          targets = data.get("targets") or {}
+          ios_target_name = next((k for k in targets if str(k).endswith("_iOS")), None)
+          if ios_target_name is None and targets:
+              ios_target_name = next(iter(targets.keys()))
+          if ios_target_name is None:
+              raise SystemExit("No target found in project.yml")
 
-              if "OTHER_LDFLAGS" in txt and "-lonnxruntime" not in txt:
-                  txt = re.sub(
-                      r"(OTHER_LDFLAGS:\s*\[)([^\]]*)\]",
-                      lambda mm: f'{mm.group(1)}{mm.group(2)}, "-lonnxruntime", "-lc++", "-lz"]' if mm.group(2).strip() else f'{mm.group(1)}"-lonnxruntime", "-lc++", "-lz"]',
-                      txt,
-                      count=1,
-                  )
-              elif "-lonnxruntime" not in txt:
-                  txt = re.sub(
-                      r"(settings:\n      base:\n)",
-                      r'\1        OTHER_LDFLAGS: ["$(inherited)", "-lonnxruntime", "-lc++", "-lz"]\n',
-                      txt,
-                      count=1,
-                  )
+          tgt = targets[ios_target_name]
+          settings = tgt.setdefault("settings", {})
+          base = settings.setdefault("base", {})
 
-              if "ENABLE_USER_SCRIPT_SANDBOXING" not in txt:
-                  txt = re.sub(
-                      r"(settings:\n      base:\n)",
-                      r'\1        ENABLE_USER_SCRIPT_SANDBOXING: "NO"\n',
-                      txt,
-                      count=1,
-                  )
+          def as_flag_list(val):
+              if val is None:
+                  return []
+              if isinstance(val, list):
+                  return [str(x) for x in val]
+              if isinstance(val, str):
+                  return [x for x in val.split() if x]
+              return [str(val)]
 
-              yml_path.write_text(txt, encoding="utf-8")
-              print("=== PATCHED project.yml ===")
-              print(txt)
+          lib_paths = as_flag_list(base.get("LIBRARY_SEARCH_PATHS"))
+          for p in ("$(inherited)", "/tmp/ort-ios/lib"):
+              if p not in lib_paths:
+                  lib_paths.append(p)
+          base["LIBRARY_SEARCH_PATHS"] = lib_paths
+
+          ld_flags = as_flag_list(base.get("OTHER_LDFLAGS"))
+          for f in ("$(inherited)", "-lonnxruntime", "-lc++", "-lz"):
+              if f not in ld_flags:
+                  ld_flags.append(f)
+          base["OTHER_LDFLAGS"] = ld_flags
+
+          base["ENABLE_USER_SCRIPT_SANDBOXING"] = "NO"
+
+          deps = tgt.setdefault("dependencies", [])
+          existing_sdks = {d.get("sdk") for d in deps if isinstance(d, dict) and "sdk" in d}
+          for sdk_entry in (
+              {"sdk": "Foundation.framework"},
+              {"sdk": "Accelerate.framework"},
+              {"sdk": "CoreML.framework", "weak": True},
+              {"sdk": "Security.framework"},
+          ):
+              if sdk_entry["sdk"] not in existing_sdks:
+                  deps.append(sdk_entry)
+
+          out = yaml.safe_dump(data, sort_keys=False)
+          yml_path.write_text(out, encoding="utf-8")
+          print(f"=== PATCHED project.yml (target={ios_target_name}) ===")
+          print(out)
           PY
 
           (cd src-tauri/gen/apple && xcodegen generate)
