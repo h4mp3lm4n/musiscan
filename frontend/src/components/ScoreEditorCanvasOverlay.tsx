@@ -3,6 +3,7 @@ import { createPortal } from 'react-dom';
 import { ArrowDown, ArrowUp, Check, Copy, Trash2, Undo2, X } from 'lucide-react';
 import {
   addSlurBetweenNotes,
+  applyMixedBeamsToTargets,
   batchDeleteNotes,
   batchModifyNotes,
   duplicateNotes,
@@ -28,6 +29,7 @@ import {
   type ScoreGeometryMap,
 } from '../utils/scoreGeometry';
 import {
+  detectScribbleDeleteStroke,
   recognizeDirectInk,
   type DirectInkAction,
   type InkStroke,
@@ -211,6 +213,14 @@ export const ScoreEditorCanvasOverlay: React.FC<ScoreEditorCanvasOverlayProps> =
   // Direct handwriting ink states
   const inkStrokesRef = useRef<InkStroke[]>([]);
   const inkMeasureRef = useRef<number | null>(null);
+  const inkStaffRef = useRef<number | null>(null);
+  const pendingOutsideStrokeRef = useRef<{
+    points: InkStroke;
+    hitStaff: MeasureStaffGeometry | undefined;
+    startX: number;
+    startY: number;
+    t: number;
+  } | null>(null);
   const inkDrawingRef = useRef(false);
   const inkTimerRef = useRef<number | null>(null);
   const [inkStrokeCount, setInkStrokeCount] = useState(0);
@@ -315,6 +325,8 @@ export const ScoreEditorCanvasOverlay: React.FC<ScoreEditorCanvasOverlayProps> =
       inkDrawingRef.current = false;
       inkStrokesRef.current = [];
       inkMeasureRef.current = null;
+      inkStaffRef.current = null;
+      pendingOutsideStrokeRef.current = null;
       setInkStrokeCount(0);
       setActiveInkStaff(null);
     }
@@ -442,6 +454,8 @@ export const ScoreEditorCanvasOverlay: React.FC<ScoreEditorCanvasOverlayProps> =
     }
     inkStrokesRef.current = [];
     inkMeasureRef.current = null;
+    inkStaffRef.current = null;
+    pendingOutsideStrokeRef.current = null;
     inkDrawingRef.current = false;
     setInkStrokeCount(0);
     setActiveInkStaff(null);
@@ -506,6 +520,7 @@ export const ScoreEditorCanvasOverlay: React.FC<ScoreEditorCanvasOverlayProps> =
   const resetMultiTouchState = useCallback(() => {
     activePointersRef.current.clear();
     multiTouchLockRef.current = false;
+    pendingOutsideStrokeRef.current = null;
     multiTouchStateRef.current = {
       maxTouches: 0,
       startTime: 0,
@@ -968,6 +983,7 @@ export const ScoreEditorCanvasOverlay: React.FC<ScoreEditorCanvasOverlayProps> =
         string,
         { origAtIdx: number | undefined; nextAtIdx: number }
       >();
+      const beamGroupTargets = new Map<number, { targets: NoteTarget[]; isTriplet: boolean }>();
       let lastCursorTarget: EditorCursorTarget | undefined;
       const labels: string[] = [];
       let previewMidi: number | null = null;
@@ -1111,6 +1127,15 @@ export const ScoreEditorCanvasOverlay: React.FC<ScoreEditorCanvasOverlayProps> =
                 nextAtIdx: newSlot.noteIndex + 1,
               });
             }
+            if (newSlot && !act.isRest && act.beamGroupId !== undefined) {
+              const grp = beamGroupTargets.get(act.beamGroupId) ?? {
+                targets: [],
+                isTriplet: false,
+              };
+              grp.targets.push({ measureNumber: act.measureNumber, noteIndex: newSlot.noteIndex });
+              if (act.isTriplet) grp.isTriplet = true;
+              beamGroupTargets.set(act.beamGroupId, grp);
+            }
             lastCursorTarget = {
               measureNumber: act.measureNumber,
               beatOffset: newSlot?.beatOffset ?? act.targetBeatOffset,
@@ -1201,6 +1226,15 @@ export const ScoreEditorCanvasOverlay: React.FC<ScoreEditorCanvasOverlayProps> =
                   nextAtIdx: lastInGroup + 1,
                 });
               }
+              if (act.beamGroupId !== undefined) {
+                const grp = beamGroupTargets.get(act.beamGroupId) ?? {
+                  targets: [],
+                  isTriplet: false,
+                };
+                grp.targets.push({ measureNumber: act.measureNumber, noteIndex: chordAnchorIdx });
+                if (act.isTriplet) grp.isTriplet = true;
+                beamGroupTargets.set(act.beamGroupId, grp);
+              }
             }
             lastCursorTarget = {
               measureNumber: act.measureNumber,
@@ -1211,6 +1245,25 @@ export const ScoreEditorCanvasOverlay: React.FC<ScoreEditorCanvasOverlayProps> =
             stepXmls.push(nextXml);
           }
           onActiveMeasureChange?.(act.measureNumber);
+        }
+      }
+
+      // Apply mixed MusicXML <beam> + hook + optional tuplet brackets across each beamed run
+      if (beamGroupTargets.size > 0) {
+        let beamedAny = false;
+        for (const grp of beamGroupTargets.values()) {
+          if (grp.targets.length < 2) continue;
+          const beforeBeam = nextXml;
+          nextXml = applyMixedBeamsToTargets(nextXml, grp.targets, grp.isTriplet);
+          if (nextXml !== beforeBeam) beamedAny = true;
+        }
+        if (beamedAny) {
+          changed = true;
+          if (stepXmls.length > 0) {
+            stepXmls[stepXmls.length - 1] = nextXml;
+          } else {
+            stepXmls.push(nextXml);
+          }
         }
       }
 
@@ -1264,6 +1317,8 @@ export const ScoreEditorCanvasOverlay: React.FC<ScoreEditorCanvasOverlayProps> =
     setInkStrokeCount(count);
     if (count === 0) {
       inkMeasureRef.current = null;
+      inkStaffRef.current = null;
+      pendingOutsideStrokeRef.current = null;
       setActiveInkStaff(null);
     }
     redrawInk();
@@ -1323,15 +1378,24 @@ export const ScoreEditorCanvasOverlay: React.FC<ScoreEditorCanvasOverlayProps> =
         )
       : undefined;
 
-    // In 'measure-change' batch mode, starting a stroke in a different measure commits the previous measure first
+    // If strokes are pending in an active measure/staff and the user taps outside it
+    // (empty space, adjacent measure, or another staff), buffer first so a quick tap acts as "Set".
     if (
-      inkCommitMode === 'measure-change' &&
       inkStrokesRef.current.length > 0 &&
       inkMeasureRef.current !== null &&
-      hitStaff &&
-      hitStaff.measureNumber !== inkMeasureRef.current
+      (!hitStaff ||
+        hitStaff.measureNumber !== inkMeasureRef.current ||
+        (inkStaffRef.current !== null && hitStaff.staff !== inkStaffRef.current))
     ) {
-      runInkRecognition();
+      pendingOutsideStrokeRef.current = {
+        points: [{ x: pt.x, y: pt.y, t: Date.now() }],
+        hitStaff,
+        startX: pt.x,
+        startY: pt.y,
+        t: Date.now(),
+      };
+      inkDrawingRef.current = true;
+      return;
     }
 
     inkDrawingRef.current = true;
@@ -1340,6 +1404,7 @@ export const ScoreEditorCanvasOverlay: React.FC<ScoreEditorCanvasOverlayProps> =
 
     if (hitStaff) {
       inkMeasureRef.current = hitStaff.measureNumber;
+      inkStaffRef.current = hitStaff.staff;
       setActiveInkStaff(hitStaff);
       onActiveMeasureChange?.(hitStaff.measureNumber);
     }
@@ -1351,6 +1416,31 @@ export const ScoreEditorCanvasOverlay: React.FC<ScoreEditorCanvasOverlayProps> =
     if (!inkDrawingRef.current) return;
     e.preventDefault();
     const pt = toLocalCoords(e.clientX, e.clientY);
+    const pending = pendingOutsideStrokeRef.current;
+    if (pending) {
+      pending.points.push({ x: pt.x, y: pt.y, t: Date.now() });
+      if (Math.hypot(pt.x - pending.startX, pt.y - pending.startY) > 12) {
+        pendingOutsideStrokeRef.current = null;
+        if (
+          inkCommitMode === 'measure-change' &&
+          pending.hitStaff &&
+          (pending.hitStaff.measureNumber !== inkMeasureRef.current ||
+            pending.hitStaff.staff !== inkStaffRef.current)
+        ) {
+          runInkRecognition();
+        }
+        inkStrokesRef.current.push(pending.points);
+        setInkStrokeCount(inkStrokesRef.current.length);
+        if (pending.hitStaff) {
+          inkMeasureRef.current = pending.hitStaff.measureNumber;
+          inkStaffRef.current = pending.hitStaff.staff;
+          setActiveInkStaff(pending.hitStaff);
+          onActiveMeasureChange?.(pending.hitStaff.measureNumber);
+        }
+        redrawInk();
+      }
+      return;
+    }
     const cur = inkStrokesRef.current[inkStrokesRef.current.length - 1];
     if (cur) {
       cur.push({ x: pt.x, y: pt.y, t: Date.now() });
@@ -1369,6 +1459,56 @@ export const ScoreEditorCanvasOverlay: React.FC<ScoreEditorCanvasOverlayProps> =
     if (trackPointerEnd(e, true)) return;
     if (!inkDrawingRef.current) return;
     inkDrawingRef.current = false;
+
+    // A short tap outside the active measure/staff (empty space, adjacent measure, other clef/staff)
+    // immediately commits ("Set") the pending ink strokes!
+    if (pendingOutsideStrokeRef.current) {
+      pendingOutsideStrokeRef.current = null;
+      runInkRecognition();
+      return;
+    }
+
+    const finishedStroke = inkStrokesRef.current[inkStrokesRef.current.length - 1];
+    if (geom && finishedStroke) {
+      // Instant scribble-delete over existing rendered notes without waiting for "Set"
+      const delAct = detectScribbleDeleteStroke(finishedStroke, geom);
+      if (delAct && delAct.targets.length > 0) {
+        inkStrokesRef.current.pop();
+        const remaining = inkStrokesRef.current.length;
+        setInkStrokeCount(remaining);
+        if (remaining === 0) {
+          inkMeasureRef.current = null;
+          inkStaffRef.current = null;
+          setActiveInkStaff(null);
+        }
+        redrawInk();
+        const nextXml = batchDeleteNotes(xml, delAct.targets);
+        if (nextXml !== xml) {
+          onActiveMeasureChange?.(delAct.targets[0].measureNumber);
+          onApplyXml(nextXml, { measureNumber: delAct.targets[0].measureNumber });
+          showToast(delAct.label, true);
+        }
+        return;
+      }
+
+      // Discard accidental tiny tap in empty space when nothing is pending
+      if (inkStrokesRef.current.length === 1 && !activeInkStaff) {
+        let pathLen = 0;
+        for (let i = 1; i < finishedStroke.length; i++) {
+          pathLen += Math.hypot(
+            finishedStroke[i].x - finishedStroke[i - 1].x,
+            finishedStroke[i].y - finishedStroke[i - 1].y
+          );
+        }
+        if (pathLen < 8) {
+          inkStrokesRef.current.pop();
+          setInkStrokeCount(0);
+          redrawInk();
+          return;
+        }
+      }
+    }
+
     if (inkCommitMode === 'auto-slow') {
       if (inkTimerRef.current !== null) window.clearTimeout(inkTimerRef.current);
       inkTimerRef.current = window.setTimeout(() => {
@@ -1380,8 +1520,9 @@ export const ScoreEditorCanvasOverlay: React.FC<ScoreEditorCanvasOverlayProps> =
     }
   };
 
-  const handleInkCancel = (e: React.PointerEvent<HTMLCanvasElement>) => {
+  const handleInkCancel = (e: React.PointerEvent<HTMLDivElement | HTMLCanvasElement>) => {
     trackPointerEnd(e, false);
+    pendingOutsideStrokeRef.current = null;
     inkDrawingRef.current = false;
   };
 

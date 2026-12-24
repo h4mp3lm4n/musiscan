@@ -903,8 +903,7 @@ export function resolvePointerPlacement(
       0,
       Math.min(Math.max(0, activeMeasure.beats - 0.5), Math.round(rawBeat * 2) / 2)
     );
-    const clearlyOffsetFromLeft = clampedX >= activeMeasure.noteAreaLeftX + activeMeasure.lineSpacing * 1.4;
-    if (quantizedBeat >= 0.5 && ((onlyRests && clearlyOffsetFromLeft) || otherStaffHasNoteLeft)) {
+    if (quantizedBeat >= 0.5 && otherStaffHasNoteLeft) {
       targetBeatOffset = quantizedBeat;
     }
   }

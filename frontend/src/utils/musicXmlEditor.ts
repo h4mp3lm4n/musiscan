@@ -2812,6 +2812,157 @@ export function groupNotesIntoSubdivision(
 }
 
 /**
+ * Applies MusicXML `<beam>` (`begin` | `continue` | `end` | `forward hook` | `backward hook`)
+ * across consecutive target notes while preserving each note's individual duration (`eighth`,
+ * `16th`, `32nd`, `64th`). Supports mixed subdivisions such as `16th + 8th + 8th`,
+ * `8th + 8th + 16th`, or `8th + 16th + 8th`, plus optional triplet `<tuplet>` brackets.
+ */
+export function applyMixedBeamsToTargets(
+  xml: string,
+  targets: NoteTarget[],
+  isTriplet = false
+): string {
+  if (!targets.length) return xml;
+  const doc = parseXmlDoc(xml);
+  if (!doc) return xml;
+
+  const beamLevelsForType = (t: string): number => {
+    if (t === '64th') return 4;
+    if (t === '32nd') return 3;
+    if (t === '16th') return 2;
+    if (t === 'eighth') return 1;
+    return 0;
+  };
+
+  const ensureNotations = (el: Element): Element => {
+    let n = Array.from(el.children).find((c) => c.tagName === 'notations');
+    if (!n) {
+      n = doc.createElement('notations');
+      el.appendChild(n);
+    }
+    return n;
+  };
+
+  const byMeasure = new Map<number, Set<number>>();
+  for (const tgt of targets) {
+    let set = byMeasure.get(tgt.measureNumber);
+    if (!set) {
+      set = new Set<number>();
+      byMeasure.set(tgt.measureNumber, set);
+    }
+    set.add(tgt.noteIndex);
+  }
+
+  for (const [measureNumber, indexSet] of byMeasure.entries()) {
+    const measureEl = findMeasureEl(doc, measureNumber);
+    if (!measureEl) continue;
+    const directNotes = Array.from(measureEl.children).filter((c) => c.tagName === 'note');
+
+    const columnsBySv = new Map<
+      string,
+      Array<{ rootIndex: number; staff: number; voice: string; elements: Element[]; level: number }>
+    >();
+    const seenRoots = new Set<number>();
+
+    for (const idx of Array.from(indexSet).sort((a, b) => a - b)) {
+      if (idx < 0 || idx >= directNotes.length) continue;
+      const group = getChordGroupElements(directNotes, idx);
+      if (group.rootIndex < 0 || seenRoots.has(group.rootIndex)) continue;
+      const rootEl = group.elements[0];
+      if (!rootEl || isRestNoteEl(rootEl)) continue;
+      seenRoots.add(group.rootIndex);
+
+      const staff = getNoteStaff(rootEl);
+      const voice = getNoteVoice(rootEl, staff);
+      const noteType = rootEl.getElementsByTagName('type')[0]?.textContent?.trim() || 'quarter';
+      const level = beamLevelsForType(noteType);
+      const svKey = `${staff}:${voice}`;
+      const arr = columnsBySv.get(svKey) ?? [];
+      arr.push({ rootIndex: group.rootIndex, staff, voice, elements: group.elements, level });
+      columnsBySv.set(svKey, arr);
+    }
+
+    for (const cols of columnsBySv.values()) {
+      cols.sort((a, b) => a.rootIndex - b.rootIndex);
+      if (cols.length < 2) continue;
+
+      const { staff, voice } = cols[0];
+      const levels = cols.map((c) => c.level);
+      const maxLevel = Math.max(...levels);
+
+      // Strip stale <beam> tags (and stale <tuplet> tags when writing triplet brackets)
+      for (const col of cols) {
+        const rootEl = col.elements[0];
+        for (const b of Array.from(rootEl.children).filter((c) => c.tagName === 'beam')) {
+          rootEl.removeChild(b);
+        }
+        if (isTriplet) {
+          const notEl = Array.from(rootEl.children).find((c) => c.tagName === 'notations');
+          if (notEl) {
+            for (const tup of Array.from(notEl.children).filter((c) => c.tagName === 'tuplet')) {
+              notEl.removeChild(tup);
+            }
+          }
+        }
+      }
+
+      if (maxLevel >= 1) {
+        for (let level = 1; level <= maxLevel; level++) {
+          for (let i = 0; i < cols.length; i++) {
+            if (levels[i] < level) continue;
+            const prevHas = i > 0 && levels[i - 1] >= level;
+            const nextHas = i < cols.length - 1 && levels[i + 1] >= level;
+            let beamVal: 'begin' | 'continue' | 'end' | 'forward hook' | 'backward hook';
+            if (prevHas && nextHas) {
+              beamVal = 'continue';
+            } else if (!prevHas && nextHas) {
+              beamVal = 'begin';
+            } else if (prevHas && !nextHas) {
+              beamVal = 'end';
+            } else if (i === 0) {
+              beamVal = 'forward hook';
+            } else if (i === cols.length - 1) {
+              beamVal = 'backward hook';
+            } else {
+              beamVal = i > 0 && levels[i - 1] > 0 ? 'backward hook' : 'forward hook';
+            }
+
+            const rootEl = cols[i].elements[0];
+            const notAnchor =
+              Array.from(rootEl.children).find((c) => c.tagName === 'notations') || null;
+            const beamEl = doc.createElement('beam');
+            beamEl.setAttribute('number', String(level));
+            beamEl.textContent = beamVal;
+            rootEl.insertBefore(beamEl, notAnchor);
+          }
+        }
+      }
+
+      if (isTriplet) {
+        for (let startIdx = 0; startIdx < cols.length; startIdx += 3) {
+          const endIdx = Math.min(cols.length - 1, startIdx + 2);
+          if (endIdx <= startIdx) break;
+          const startNot = ensureNotations(cols[startIdx].elements[0]);
+          const startTup = doc.createElement('tuplet');
+          startTup.setAttribute('type', 'start');
+          startTup.setAttribute('bracket', 'yes');
+          startNot.appendChild(startTup);
+
+          const stopNot = ensureNotations(cols[endIdx].elements[0]);
+          const stopTup = doc.createElement('tuplet');
+          stopTup.setAttribute('type', 'stop');
+          stopNot.appendChild(stopTup);
+        }
+      }
+
+      normalizeVoiceRhythmInMeasureDoc(doc, measureEl, measureNumber, staff, voice);
+    }
+  }
+
+  return serializeXmlDoc(doc);
+}
+
+/**
  * Deletes multiple notes cleanly in one atomic step.
  * Critical chord safety: if the root (first) note of a chord is deleted while other `<chord/>`
  * notes in that chord survive, the first surviving `<chord/>` note is promoted to become the new

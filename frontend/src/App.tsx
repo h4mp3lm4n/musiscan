@@ -5265,7 +5265,7 @@ export const App: React.FC = () => {
                       <Info size={15} className="text-sky" />
                       <strong>{t(uiPrefs.lang, 'sys.aboutLicenses')}</strong>
                     </span>
-                    <span className="badge">v0.9.17</span>
+                    <span className="badge">v0.9.18</span>
                   </summary>
                   <div className="licenses-body">
                     <p className="tiny muted">
