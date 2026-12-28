@@ -2,12 +2,15 @@ import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { createPortal } from 'react-dom';
 import {
   ArrowDown,
+  ArrowLeftRight,
   ArrowUp,
   Check,
   Copy,
   Eraser,
+  GripHorizontal,
   Hand,
   Minimize2,
+  MoveVertical,
   PenTool,
   Stamp,
   Trash2,
@@ -39,6 +42,8 @@ import {
   type NotationInputMode,
   type NoteClipItem,
   type NoteTarget,
+  type ScoreDynamicInfo,
+  type ScoreHairpinInfo,
 } from '../utils/musicXmlEditor';
 import {
   extractScoreGeometry,
@@ -105,6 +110,19 @@ export interface ScoreEditorCanvasOverlayProps {
   onDrawingActiveChange?: (drawing: boolean) => void;
   onRequestZoomFocus?: (targetZoom: number | null, centerPoint?: { x: number; y: number }) => void;
   writingFocusActive?: boolean;
+  canUndo?: boolean;
+  pendingUndoHandlerRef?: React.MutableRefObject<(() => boolean) | null>;
+  linearMode?: boolean;
+  hairpins?: ScoreHairpinInfo[];
+  dynamics?: ScoreDynamicInfo[];
+  onUpdateHairpin?: (
+    startMeasure: number,
+    type: 'crescendo' | 'diminuendo',
+    patch: { newStartMeasure?: number; newEndMeasure?: number; newType?: 'crescendo' | 'diminuendo' }
+  ) => void;
+  onDeleteHairpin?: (startMeasure: number, type: 'crescendo' | 'diminuendo') => void;
+  onMoveDynamic?: (fromMeasure: number, value: string, toMeasure: number, directionIndex?: number) => void;
+  onDeleteDynamic?: (measureNumber: number, value: string, directionIndex?: number) => void;
 }
 
 const STEP_TO_SEMITONE: Record<string, number> = {
@@ -249,9 +267,81 @@ export const ScoreEditorCanvasOverlay: React.FC<ScoreEditorCanvasOverlayProps> =
   onDrawingActiveChange: _onDrawingActiveChange,
   onRequestZoomFocus,
   writingFocusActive = false,
+  canUndo = false,
+  pendingUndoHandlerRef,
+  linearMode = false,
+  hairpins = [],
+  dynamics = [],
+  onUpdateHairpin,
+  onDeleteHairpin,
+  onMoveDynamic,
+  onDeleteDynamic,
 }) => {
   const overlayRef = useRef<HTMLDivElement | null>(null);
   const inkCanvasRef = useRef<HTMLCanvasElement | null>(null);
+
+  // Draggable Handwriting HUD position (null = default bottom-center CSS placement)
+  const [inkHudPos, setInkHudPos] = useState<{ x: number; y: number } | null>(() => {
+    try {
+      const raw = window.localStorage.getItem('musiscan_ink_hud_pos_v1');
+      if (raw) {
+        const parsed = JSON.parse(raw) as { x?: number; y?: number };
+        if (typeof parsed.x === 'number' && typeof parsed.y === 'number') {
+          return { x: parsed.x, y: parsed.y };
+        }
+      }
+    } catch {
+      // ignore
+    }
+    return null;
+  });
+  const inkHudDragRef = useRef<{ startX: number; startY: number; origX: number; origY: number } | null>(null);
+
+  // Configurable vertical pen notehead drag (toggleable in Handwriting HUD)
+  const [penNoteDragEnabled, setPenNoteDragEnabled] = useState<boolean>(() => {
+    try {
+      const raw = window.localStorage.getItem('musiscan_pen_note_drag_v1');
+      return raw === null ? true : raw === '1';
+    } catch {
+      return true;
+    }
+  });
+  const penDragRef = useRef<{
+    hit: RenderedNoteHit;
+    startX: number;
+    startY: number;
+    activeVertical: boolean;
+    step: string;
+    octave: number;
+    snapY: number;
+    pointerId: number;
+    pressure?: number;
+  } | null>(null);
+
+  // Double-tap + drag horizontal pan (for linear single-line editor mode)
+  const lastQuickTapRef = useRef<{ t: number; x: number; y: number } | null>(null);
+  const doubleTapPanRef = useRef<{ startClientX: number; startScrollLeft: number; pointerId: number } | null>(null);
+
+  // Interactive Dynamics & Hairpins state
+  const [selectedDynId, setSelectedDynId] = useState<string | null>(null);
+  const [selectedHairpinKey, setSelectedHairpinKey] = useState<string | null>(null);
+  const exprDragRef = useRef<{
+    kind: 'dyn-move' | 'hp-start' | 'hp-end' | 'hp-move';
+    id: string;
+    startClientX: number;
+    origStart: number;
+    origEnd: number;
+    type?: 'crescendo' | 'diminuendo';
+    dyn?: ScoreDynamicInfo;
+    currentStart: number;
+    currentEnd: number;
+    moved: boolean;
+  } | null>(null);
+  const [exprDragPreview, setExprDragPreview] = useState<{
+    id: string;
+    startMeasure: number;
+    endMeasure: number;
+  } | null>(null);
 
   const [geom, setGeom] = useState<ScoreGeometryMap | null>(null);
   const [overlaySize, setOverlaySize] = useState<{ w: number; h: number }>({ w: 0, h: 0 });
@@ -1651,6 +1741,20 @@ export const ScoreEditorCanvasOverlay: React.FC<ScoreEditorCanvasOverlayProps> =
     }
   }, [inkCommitMode, redrawInk, runInkRecognition, scheduleLivePreview]);
 
+  useEffect(() => {
+    if (!pendingUndoHandlerRef) return;
+    pendingUndoHandlerRef.current = () => {
+      if (inkStrokesRef.current.length > 0) {
+        undoLastInkStroke();
+        return true;
+      }
+      return false;
+    };
+    return () => {
+      if (pendingUndoHandlerRef.current) pendingUndoHandlerRef.current = null;
+    };
+  }, [pendingUndoHandlerRef, undoLastInkStroke]);
+
   const cycleInkCommitMode = useCallback(() => {
     if (inkTimerRef.current !== null) {
       window.clearTimeout(inkTimerRef.current);
@@ -1707,6 +1811,22 @@ export const ScoreEditorCanvasOverlay: React.FC<ScoreEditorCanvasOverlayProps> =
 
     const pt = toLocalCoords(e.clientX, e.clientY);
 
+    // Double-tap + drag horizontal pan in linear editor mode
+    if (linearMode && scrollContainerRef?.current && inkStrokesRef.current.length === 0) {
+      const now = Date.now();
+      const prev = lastQuickTapRef.current;
+      if (prev && now - prev.t <= 320 && Math.hypot(e.clientX - prev.x, e.clientY - prev.y) <= 28) {
+        lastQuickTapRef.current = null;
+        doubleTapPanRef.current = {
+          startClientX: e.clientX,
+          startScrollLeft: scrollContainerRef.current.scrollLeft,
+          pointerId: e.pointerId,
+        };
+        return;
+      }
+      lastQuickTapRef.current = { t: now, x: e.clientX, y: e.clientY };
+    }
+
     // Hardware pen eraser tip / barrel button / force-erase / toggled Eraser tool
     if (isEraserPointer(e)) {
       erasingNowRef.current = true;
@@ -1726,6 +1846,27 @@ export const ScoreEditorCanvasOverlay: React.FC<ScoreEditorCanvasOverlayProps> =
       setRailDimmed(true);
       redrawInk();
       return;
+    }
+
+    // Optional vertical pen notehead drag (tap notehead + drag vertically until release;
+    // horizontal stroke converts seamlessly into normal ink so scribble-delete still works!)
+    if (penNoteDragEnabled && inkStrokesRef.current.length === 0 && geom) {
+      const nearHit = findNearestNoteHit(geom, pt.x, pt.y, 13);
+      if (nearHit && !nearHit.isRest) {
+        const initPlace = resolvePointerPlacement(geom, nearHit.x, nearHit.y, 'single', false);
+        penDragRef.current = {
+          hit: nearHit,
+          startX: pt.x,
+          startY: pt.y,
+          activeVertical: false,
+          step: initPlace?.step ?? nearHit.step ?? 'C',
+          octave: initPlace?.octave ?? nearHit.octave ?? 4,
+          snapY: nearHit.y,
+          pointerId: e.pointerId,
+          pressure: e.pointerType === 'pen' ? e.pressure : undefined,
+        };
+        return;
+      }
     }
 
     const hitStaff = geom
@@ -1769,7 +1910,51 @@ export const ScoreEditorCanvasOverlay: React.FC<ScoreEditorCanvasOverlayProps> =
 
   const handleInkMove = (e: React.PointerEvent<HTMLCanvasElement>) => {
     if (trackPointerMove(e)) return;
+    if (doubleTapPanRef.current && scrollContainerRef?.current) {
+      e.preventDefault();
+      const dx = e.clientX - doubleTapPanRef.current.startClientX;
+      scrollContainerRef.current.scrollLeft = doubleTapPanRef.current.startScrollLeft - dx;
+      return;
+    }
     const pt = toLocalCoords(e.clientX, e.clientY);
+
+    if (penDragRef.current && geom) {
+      const pd = penDragRef.current;
+      const absDx = Math.abs(pt.x - pd.startX);
+      const absDy = Math.abs(pt.y - pd.startY);
+      if (!pd.activeVertical) {
+        if (absDy >= 5 && absDy >= absDx * 1.1) {
+          pd.activeVertical = true;
+        } else if (absDx >= 8 && absDx > absDy * 1.35) {
+          // Convert seamlessly into a normal ink stroke (preserves scribble-delete & drawing)
+          penDragRef.current = null;
+          inkDrawingRef.current = true;
+          setRailDimmed(true);
+          inkStrokesRef.current.push([
+            { x: pd.startX, y: pd.startY, t: Date.now(), p: pd.pressure },
+            { x: pt.x, y: pt.y, t: Date.now(), p: e.pointerType === 'pen' ? e.pressure : undefined },
+          ]);
+          setInkStrokeCount(inkStrokesRef.current.length);
+          redrawInk();
+          return;
+        } else {
+          return;
+        }
+      }
+      e.preventDefault();
+      const placed = resolvePointerPlacement(geom, pd.hit.x, pt.y, 'single', false);
+      if (placed) {
+        pd.step = placed.step;
+        pd.octave = placed.octave;
+        pd.snapY = placed.snapY;
+        setPitchDragGhost({
+          ghost: placed,
+          originHit: pd.hit,
+          stepDelta: 0,
+        });
+      }
+      return;
+    }
 
     if (erasingNowRef.current) {
       e.preventDefault();
@@ -1810,6 +1995,32 @@ export const ScoreEditorCanvasOverlay: React.FC<ScoreEditorCanvasOverlayProps> =
     }
     if (trackPointerEnd(e, true)) {
       setRailDimmed(false);
+      return;
+    }
+
+    if (doubleTapPanRef.current) {
+      doubleTapPanRef.current = null;
+      return;
+    }
+
+    if (penDragRef.current) {
+      const pd = penDragRef.current;
+      penDragRef.current = null;
+      setPitchDragGhost(null);
+      if (pd.activeVertical) {
+        const nextXml = batchModifyNotes(
+          xml,
+          [{ measureNumber: pd.hit.measureNumber, noteIndex: pd.hit.noteIndex }],
+          { step: pd.step, octave: pd.octave }
+        );
+        if (nextXml !== xml) {
+          onApplyXml(nextXml, { measureNumber: pd.hit.measureNumber });
+          showToast(`${pd.step}${pd.octave}`, true);
+        }
+      } else {
+        onSelectedTargetsChange([{ measureNumber: pd.hit.measureNumber, noteIndex: pd.hit.noteIndex }]);
+        onSelectNoteSeek?.(pd.hit.measureNumber, pd.hit.noteIndex);
+      }
       return;
     }
 
@@ -1917,7 +2128,10 @@ export const ScoreEditorCanvasOverlay: React.FC<ScoreEditorCanvasOverlayProps> =
           scheduleLivePreview();
         }
         redrawInk();
-        const nextXml = batchDeleteNotes(xml, delAct.targets);
+        const nextXml =
+          delAct.modifier === 'dot' || delAct.modifier === 'accidental'
+            ? eraseNoteModifier(xml, delAct.targets[0], delAct.modifier)
+            : batchDeleteNotes(xml, delAct.targets);
         if (nextXml !== xml) {
           onActiveMeasureChange?.(delAct.targets[0].measureNumber);
           onApplyXml(nextXml, { measureNumber: delAct.targets[0].measureNumber });
@@ -1960,6 +2174,9 @@ export const ScoreEditorCanvasOverlay: React.FC<ScoreEditorCanvasOverlayProps> =
 
   const handleInkCancel = (e: React.PointerEvent<HTMLDivElement | HTMLCanvasElement>) => {
     trackPointerEnd(e, false);
+    doubleTapPanRef.current = null;
+    penDragRef.current = null;
+    setPitchDragGhost(null);
     startedOutsideAllStavesRef.current = false;
     inkDrawingRef.current = false;
     erasingNowRef.current = false;
@@ -2412,6 +2629,387 @@ export const ScoreEditorCanvasOverlay: React.FC<ScoreEditorCanvasOverlayProps> =
           </div>
         )}
 
+        {/* Interactive Dynamics & Hairpin Overlay (tap to select, drag-and-drop move / resize / flip / delete) */}
+        {geom && (dynamics.length > 0 || hairpins.length > 0) && (() => {
+          const resolveMeasureBox = (mNum: number, staffNum = 1) => {
+            return (
+              geom.measures.find((m) => m.measureNumber === mNum && m.staff === staffNum) ||
+              geom.measures.find((m) => m.measureNumber === mNum) ||
+              null
+            );
+          };
+          const findMeasureAtClientX = (clientX: number): number | null => {
+            const pt = toLocalCoords(clientX, 0);
+            let best: { mNum: number; dist: number } | null = null;
+            for (const m of geom.measures) {
+              if (pt.x >= m.x && pt.x <= m.x + m.width) return m.measureNumber;
+              const cx = m.x + m.width / 2;
+              const d = Math.abs(pt.x - cx);
+              if (!best || d < best.dist) best = { mNum: m.measureNumber, dist: d };
+            }
+            return best ? best.mNum : null;
+          };
+          return (
+            <>
+              {dynamics.map((dyn) => {
+                const mBox = resolveMeasureBox(dyn.measureNumber, dyn.staff);
+                if (!mBox) return null;
+                const isSel = selectedDynId === dyn.id;
+                const left = mBox.x + 8;
+                const top = mBox.staffBottomY + Math.max(10, mBox.lineSpacing * 1.15);
+                return (
+                  <div
+                    key={dyn.id}
+                    style={{
+                      position: 'absolute',
+                      left,
+                      top,
+                      zIndex: isSel ? 26 : 18,
+                      pointerEvents: 'auto',
+                      display: 'inline-flex',
+                      alignItems: 'center',
+                      gap: 3,
+                      padding: '1px 5px',
+                      borderRadius: 6,
+                      fontSize: 11,
+                      fontFamily: 'Georgia, serif',
+                      fontStyle: 'italic',
+                      fontWeight: 700,
+                      background: isSel ? 'rgba(14,165,233,0.22)' : 'rgba(255,255,255,0.72)',
+                      border: isSel ? '1.5px solid #0284c7' : '1px dashed rgba(100,116,139,0.45)',
+                      color: '#0f172a',
+                      cursor: 'grab',
+                      userSelect: 'none',
+                      touchAction: 'none',
+                    }}
+                    title="Tippen zum Auswählen · Halten & Ziehen zum Verschieben"
+                    onPointerDown={(ev) => {
+                      ev.stopPropagation();
+                      ev.currentTarget.setPointerCapture(ev.pointerId);
+                      setSelectedDynId(dyn.id);
+                      setSelectedHairpinKey(null);
+                      exprDragRef.current = {
+                        kind: 'dyn-move',
+                        id: dyn.id,
+                        startClientX: ev.clientX,
+                        origStart: dyn.measureNumber,
+                        origEnd: dyn.measureNumber,
+                        dyn,
+                        currentStart: dyn.measureNumber,
+                        currentEnd: dyn.measureNumber,
+                        moved: false,
+                      };
+                    }}
+                    onPointerMove={(ev) => {
+                      const st = exprDragRef.current;
+                      if (!st || st.id !== dyn.id) return;
+                      if (Math.abs(ev.clientX - st.startClientX) > 6) {
+                        st.moved = true;
+                        const toM = findMeasureAtClientX(ev.clientX);
+                        if (toM !== null && toM !== st.currentStart) {
+                          st.currentStart = toM;
+                          setExprDragPreview({ id: dyn.id, startMeasure: toM, endMeasure: toM });
+                        }
+                      }
+                    }}
+                    onPointerUp={(ev) => {
+                      const st = exprDragRef.current;
+                      if (!st || st.id !== dyn.id) return;
+                      exprDragRef.current = null;
+                      setExprDragPreview(null);
+                      try { ev.currentTarget.releasePointerCapture(ev.pointerId); } catch { /* ignore */ }
+                      if (st.moved && st.currentStart !== st.origStart && onMoveDynamic && st.dyn) {
+                        onMoveDynamic(st.dyn.measureNumber, st.dyn.value, st.currentStart, st.dyn.directionIndex);
+                        setSelectedDynId(null);
+                      }
+                    }}
+                  >
+                    <span>{dyn.value}</span>
+                    {isSel && exprDragPreview?.id === dyn.id && (
+                      <span style={{ fontSize: 9, color: '#0284c7' }}>→T.{exprDragPreview.startMeasure}</span>
+                    )}
+                    {isSel && onDeleteDynamic && (
+                      <button
+                        type="button"
+                        onPointerDown={(ev) => ev.stopPropagation()}
+                        onClick={(ev) => {
+                          ev.stopPropagation();
+                          onDeleteDynamic(dyn.measureNumber, dyn.value, dyn.directionIndex);
+                          setSelectedDynId(null);
+                        }}
+                        style={{
+                          border: 'none',
+                          background: '#ef4444',
+                          color: '#fff',
+                          borderRadius: 99,
+                          width: 15,
+                          height: 15,
+                          fontSize: 10,
+                          lineHeight: '15px',
+                          padding: 0,
+                          cursor: 'pointer',
+                        }}
+                        title="Dynamik löschen"
+                      >
+                        ×
+                      </button>
+                    )}
+                  </div>
+                );
+              })}
+
+              {hairpins.map((hp) => {
+                const key = `${hp.id}-${hp.startMeasure}-${hp.type}`;
+                const preview = exprDragPreview?.id === key ? exprDragPreview : null;
+                const sM = preview?.startMeasure ?? hp.startMeasure;
+                const eM = preview?.endMeasure ?? hp.endMeasure;
+                const loM = Math.min(sM, eM);
+                const hiM = Math.max(sM, eM);
+                const b0 = resolveMeasureBox(loM, hp.staff);
+                const b1 = resolveMeasureBox(hiM, hp.staff);
+                if (!b0 || !b1) return null;
+                const sameRow = Math.abs(b0.staffBottomY - b1.staffBottomY) < b0.lineSpacing * 3;
+                const left = b0.x + 14;
+                const right = sameRow ? b1.x + b1.width - 10 : b0.x + b0.width - 10;
+                const top = b0.staffBottomY + Math.max(24, b0.lineSpacing * 2.5);
+                const isSel = selectedHairpinKey === key;
+                const width = Math.max(40, right - left);
+
+                return (
+                  <div
+                    key={key}
+                    style={{
+                      position: 'absolute',
+                      left,
+                      top,
+                      width,
+                      height: 18,
+                      zIndex: isSel ? 27 : 17,
+                      pointerEvents: 'auto',
+                      display: 'flex',
+                      alignItems: 'center',
+                      justifyContent: 'space-between',
+                      borderRadius: 8,
+                      background: isSel ? 'rgba(14,165,233,0.16)' : 'rgba(14,165,233,0.06)',
+                      border: isSel ? '1.5px solid #0284c7' : '1px dashed rgba(2,132,199,0.35)',
+                      cursor: 'grab',
+                      touchAction: 'none',
+                      userSelect: 'none',
+                    }}
+                    title="Crescendo / Diminuendo · Tippen für Griffe, Halten & Ziehen zum Verschieben"
+                    onPointerDown={(ev) => {
+                      ev.stopPropagation();
+                      ev.currentTarget.setPointerCapture(ev.pointerId);
+                      setSelectedHairpinKey(key);
+                      setSelectedDynId(null);
+                      exprDragRef.current = {
+                        kind: 'hp-move',
+                        id: key,
+                        startClientX: ev.clientX,
+                        origStart: hp.startMeasure,
+                        origEnd: hp.endMeasure,
+                        type: hp.type,
+                        currentStart: hp.startMeasure,
+                        currentEnd: hp.endMeasure,
+                        moved: false,
+                      };
+                    }}
+                    onPointerMove={(ev) => {
+                      const st = exprDragRef.current;
+                      if (!st || st.id !== key || st.kind !== 'hp-move') return;
+                      if (Math.abs(ev.clientX - st.startClientX) > 6) {
+                        st.moved = true;
+                        const toM = findMeasureAtClientX(ev.clientX);
+                        if (toM !== null) {
+                          const span = st.origEnd - st.origStart;
+                          st.currentStart = Math.max(1, toM);
+                          st.currentEnd = Math.max(1, toM + span);
+                          setExprDragPreview({ id: key, startMeasure: st.currentStart, endMeasure: st.currentEnd });
+                        }
+                      }
+                    }}
+                    onPointerUp={(ev) => {
+                      const st = exprDragRef.current;
+                      if (!st || st.id !== key || st.kind !== 'hp-move') return;
+                      exprDragRef.current = null;
+                      setExprDragPreview(null);
+                      try { ev.currentTarget.releasePointerCapture(ev.pointerId); } catch { /* ignore */ }
+                      if (st.moved && (st.currentStart !== st.origStart || st.currentEnd !== st.origEnd) && onUpdateHairpin) {
+                        onUpdateHairpin(hp.startMeasure, hp.type, {
+                          newStartMeasure: st.currentStart,
+                          newEndMeasure: st.currentEnd,
+                        });
+                      }
+                    }}
+                  >
+                    {/* Left endpoint resize handle */}
+                    {isSel && (
+                      <span
+                        title="Start-Takt ziehen"
+                        style={{
+                          width: 14,
+                          height: 14,
+                          borderRadius: 99,
+                          background: '#0284c7',
+                          border: '2px solid #fff',
+                          marginLeft: -7,
+                          cursor: 'ew-resize',
+                          flexShrink: 0,
+                        }}
+                        onPointerDown={(ev) => {
+                          ev.stopPropagation();
+                          ev.currentTarget.setPointerCapture(ev.pointerId);
+                          exprDragRef.current = {
+                            kind: 'hp-start',
+                            id: key,
+                            startClientX: ev.clientX,
+                            origStart: hp.startMeasure,
+                            origEnd: hp.endMeasure,
+                            type: hp.type,
+                            currentStart: hp.startMeasure,
+                            currentEnd: hp.endMeasure,
+                            moved: true,
+                          };
+                        }}
+                        onPointerMove={(ev) => {
+                          const st = exprDragRef.current;
+                          if (!st || st.id !== key || st.kind !== 'hp-start') return;
+                          const mNum = findMeasureAtClientX(ev.clientX);
+                          if (mNum !== null) {
+                            st.currentStart = mNum;
+                            setExprDragPreview({ id: key, startMeasure: mNum, endMeasure: st.origEnd });
+                          }
+                        }}
+                        onPointerUp={(ev) => {
+                          const st = exprDragRef.current;
+                          if (!st || st.id !== key || st.kind !== 'hp-start') return;
+                          exprDragRef.current = null;
+                          setExprDragPreview(null);
+                          try { ev.currentTarget.releasePointerCapture(ev.pointerId); } catch { /* ignore */ }
+                          if (onUpdateHairpin && st.currentStart !== st.origStart) {
+                            onUpdateHairpin(hp.startMeasure, hp.type, {
+                              newStartMeasure: st.currentStart,
+                              newEndMeasure: st.origEnd,
+                            });
+                          }
+                        }}
+                      />
+                    )}
+                    <span style={{ fontSize: 10, fontWeight: 700, color: '#0369a1', margin: '0 auto', display: 'inline-flex', alignItems: 'center', gap: 4 }}>
+                      <span>{hp.type === 'crescendo' ? '<' : '>'} T.{loM}–{hiM}</span>
+                      {isSel && onUpdateHairpin && (
+                        <button
+                          type="button"
+                          onPointerDown={(ev) => ev.stopPropagation()}
+                          onClick={(ev) => {
+                            ev.stopPropagation();
+                            onUpdateHairpin(hp.startMeasure, hp.type, {
+                              newType: hp.type === 'crescendo' ? 'diminuendo' : 'crescendo',
+                            });
+                          }}
+                          style={{
+                            border: 'none',
+                            background: '#0284c7',
+                            color: '#fff',
+                            borderRadius: 99,
+                            padding: '1px 5px',
+                            fontSize: 9,
+                            cursor: 'pointer',
+                            display: 'inline-flex',
+                            alignItems: 'center',
+                          }}
+                          title="Richtung umkehren (< ↔ >)"
+                        >
+                          <ArrowLeftRight size={10} />
+                        </button>
+                      )}
+                      {isSel && onDeleteHairpin && (
+                        <button
+                          type="button"
+                          onPointerDown={(ev) => ev.stopPropagation()}
+                          onClick={(ev) => {
+                            ev.stopPropagation();
+                            onDeleteHairpin(hp.startMeasure, hp.type);
+                            setSelectedHairpinKey(null);
+                          }}
+                          style={{
+                            border: 'none',
+                            background: '#ef4444',
+                            color: '#fff',
+                            borderRadius: 99,
+                            width: 14,
+                            height: 14,
+                            fontSize: 10,
+                            lineHeight: '14px',
+                            padding: 0,
+                            cursor: 'pointer',
+                          }}
+                          title="Crescendo/Diminuendo löschen"
+                        >
+                          ×
+                        </button>
+                      )}
+                    </span>
+                    {/* Right endpoint resize handle */}
+                    {isSel && (
+                      <span
+                        title="End-Takt ziehen"
+                        style={{
+                          width: 14,
+                          height: 14,
+                          borderRadius: 99,
+                          background: '#0284c7',
+                          border: '2px solid #fff',
+                          marginRight: -7,
+                          cursor: 'ew-resize',
+                          flexShrink: 0,
+                        }}
+                        onPointerDown={(ev) => {
+                          ev.stopPropagation();
+                          ev.currentTarget.setPointerCapture(ev.pointerId);
+                          exprDragRef.current = {
+                            kind: 'hp-end',
+                            id: key,
+                            startClientX: ev.clientX,
+                            origStart: hp.startMeasure,
+                            origEnd: hp.endMeasure,
+                            type: hp.type,
+                            currentStart: hp.startMeasure,
+                            currentEnd: hp.endMeasure,
+                            moved: true,
+                          };
+                        }}
+                        onPointerMove={(ev) => {
+                          const st = exprDragRef.current;
+                          if (!st || st.id !== key || st.kind !== 'hp-end') return;
+                          const mNum = findMeasureAtClientX(ev.clientX);
+                          if (mNum !== null) {
+                            st.currentEnd = mNum;
+                            setExprDragPreview({ id: key, startMeasure: st.origStart, endMeasure: mNum });
+                          }
+                        }}
+                        onPointerUp={(ev) => {
+                          const st = exprDragRef.current;
+                          if (!st || st.id !== key || st.kind !== 'hp-end') return;
+                          exprDragRef.current = null;
+                          setExprDragPreview(null);
+                          try { ev.currentTarget.releasePointerCapture(ev.pointerId); } catch { /* ignore */ }
+                          if (onUpdateHairpin && st.currentEnd !== st.origEnd) {
+                            onUpdateHairpin(hp.startMeasure, hp.type, {
+                              newStartMeasure: st.origStart,
+                              newEndMeasure: st.currentEnd,
+                            });
+                          }
+                        }}
+                      />
+                    )}
+                  </div>
+                );
+              })}
+            </>
+          );
+        })()}
+
         {/* Full-sheet Transparent Handwriting Ink Canvas */}
         {mode === 'handwriting' && (
           <canvas
@@ -2612,10 +3210,59 @@ export const ScoreEditorCanvasOverlay: React.FC<ScoreEditorCanvasOverlayProps> =
           document.body
         )}
 
-      {/* Floating Ink HUD (Handwriting Batch Mode) */}
+      {/* Floating Ink HUD (Handwriting Batch Mode — draggable + unified Undo + vertical note drag toggle) */}
       {mode === 'handwriting' &&
         createPortal(
-          <div className="sec-ink-hud" role="toolbar" aria-label={t(lang, 'editor.modeHandwriting')}>
+          <div
+            className="sec-ink-hud"
+            role="toolbar"
+            aria-label={t(lang, 'editor.modeHandwriting')}
+            style={
+              inkHudPos
+                ? {
+                    left: `${inkHudPos.x}px`,
+                    top: `${inkHudPos.y}px`,
+                    bottom: 'auto',
+                    transform: 'none',
+                  }
+                : undefined
+            }
+          >
+            <button
+              type="button"
+              className="sec-pill-btn"
+              style={{ cursor: 'grab', touchAction: 'none', padding: '0 3px' }}
+              title="Leiste verschieben"
+              onPointerDown={(ev) => {
+                ev.stopPropagation();
+                ev.currentTarget.setPointerCapture(ev.pointerId);
+                const parent = ev.currentTarget.parentElement;
+                const rect = parent?.getBoundingClientRect();
+                inkHudDragRef.current = {
+                  startX: ev.clientX,
+                  startY: ev.clientY,
+                  origX: rect ? rect.left : 20,
+                  origY: rect ? rect.top : window.innerHeight - 120,
+                };
+              }}
+              onPointerMove={(ev) => {
+                const st = inkHudDragRef.current;
+                if (!st) return;
+                const nx = Math.max(8, Math.min(window.innerWidth - 180, st.origX + (ev.clientX - st.startX)));
+                const ny = Math.max(52, Math.min(window.innerHeight - 52, st.origY + (ev.clientY - st.startY)));
+                setInkHudPos({ x: nx, y: ny });
+              }}
+              onPointerUp={(ev) => {
+                if (!inkHudDragRef.current) return;
+                inkHudDragRef.current = null;
+                try { ev.currentTarget.releasePointerCapture(ev.pointerId); } catch { /* ignore */ }
+                if (inkHudPos) {
+                  try { window.localStorage.setItem('musiscan_ink_hud_pos_v1', JSON.stringify(inkHudPos)); } catch { /* ignore */ }
+                }
+              }}
+            >
+              <GripHorizontal size={13} />
+            </button>
             <button
               type="button"
               className={`sec-pill-btn${isPenOnlyActive ? ' is-accent' : ''}`}
@@ -2629,6 +3276,20 @@ export const ScoreEditorCanvasOverlay: React.FC<ScoreEditorCanvasOverlayProps> =
               }
             >
               {isPenOnlyActive ? <PenTool size={13} /> : <Hand size={13} />}
+            </button>
+            <button
+              type="button"
+              className={`sec-pill-btn${penNoteDragEnabled ? ' is-accent' : ''}`}
+              onClick={() => {
+                setPenNoteDragEnabled((v) => {
+                  const next = !v;
+                  try { window.localStorage.setItem('musiscan_pen_note_drag_v1', next ? '1' : '0'); } catch { /* ignore */ }
+                  return next;
+                });
+              }}
+              title="Notenkopf per Stift vertikal verschieben"
+            >
+              <MoveVertical size={13} />
             </button>
             <button
               type="button"
@@ -2680,17 +3341,21 @@ export const ScoreEditorCanvasOverlay: React.FC<ScoreEditorCanvasOverlayProps> =
                   ? t(lang, 'editor.inkModeManual')
                   : t(lang, 'editor.inkModeSlow')}
             </button>
+            <button
+              type="button"
+              className="sec-pill-btn"
+              disabled={inkStrokeCount === 0 && !canUndo}
+              onClick={() => {
+                if (inkStrokesRef.current.length > 0) undoLastInkStroke();
+                else onUndo();
+              }}
+              title={t(lang, 'editor.undo')}
+            >
+              <Undo2 size={13} />
+            </button>
             {inkStrokeCount > 0 && (
               <>
                 <span className="sec-pill-count">{inkStrokeCount}</span>
-                <button
-                  type="button"
-                  className="sec-pill-btn"
-                  onClick={undoLastInkStroke}
-                  title={t(lang, 'editor.inkUndoStroke')}
-                >
-                  <Undo2 size={13} />
-                </button>
                 <button
                   type="button"
                   className="sec-pill-btn"

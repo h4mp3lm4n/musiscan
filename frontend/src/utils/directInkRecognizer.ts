@@ -73,6 +73,7 @@ export interface DirectInkChordAction {
 export interface DirectInkDeleteAction {
   kind: 'delete';
   targets: NoteTarget[];
+  modifier?: 'dot' | 'accidental';
   x: number;
   y: number;
   confidence: number;
@@ -732,6 +733,33 @@ function classifyNoteheadStroke(m: StrokeMetrics, ls: number): HeadCandidate | n
 /**
  * Recognizes a sharp (`#`), flat (`b`), or natural (`♮`) drawn immediately to the left of a notehead.
  */
+/**
+ * Checks whether a stroke cluster structurally resembles a note (stem+notehead, attached
+ * single-stroke note, compact filled/slash notehead, or confident HOMUS note class) so
+ * batch handwriting never misclassifies a genuine note as an accidental.
+ */
+function clusterLooksLikeNote(strokes: StrokeMetrics[], ls: number): boolean {
+  if (strokes.length === 0) return false;
+  let hasStem = false;
+  let hasHead = false;
+  for (const s of strokes) {
+    if (isVerticalStemStroke(s, ls)) hasStem = true;
+    const h = classifyNoteheadStroke(s, ls);
+    if (h) {
+      if (h.hasAttachedStem || !h.isHollow) return true;
+      hasHead = true;
+    }
+  }
+  if (hasStem && hasHead) return true;
+  if (strokes.length >= 2) {
+    const homusPred = classifyHomusCluster(strokes.map((s) => s.points));
+    if (homusPred && homusPred.confidence >= 0.45 && homusPred.label.endsWith('-Note')) {
+      return true;
+    }
+  }
+  return false;
+}
+
 function classifyAccidentalGroup(strokes: StrokeMetrics[], ls: number): EditorAccidental {
   if (strokes.length === 0) return null;
 
@@ -756,17 +784,20 @@ function classifyAccidentalGroup(strokes: StrokeMetrics[], ls: number): EditorAc
     if (vertCount >= 1 && horizCount >= 2) return 1;
   }
 
-  // Flat `b` (2-stroke: tall vertical stem on the left + shorter belly loop on lower-right)
+  // Flat `b` (2-stroke: tall vertical stem on the left + shorter hollow belly loop on lower-right)
   if (strokes.length === 2) {
     const [tall, short] = strokes[0].height >= strokes[1].height
       ? [strokes[0], strokes[1]]
       : [strokes[1], strokes[0]];
     if (
       tall.height >= ls * 1.15 &&
+      tall.height <= ls * 2.75 &&
       tall.width <= tall.height * 0.45 &&
       short.height <= tall.height * 0.68 &&
+      short.minX >= tall.cx - ls * 0.25 &&
       short.cx >= tall.cx &&
-      short.cy >= tall.minY + tall.height * 0.35
+      short.cy >= tall.minY + tall.height * 0.35 &&
+      short.interiorDensity < 0.48
     ) {
       return -1;
     }
@@ -786,6 +817,12 @@ function classifyAccidentalGroup(strokes: StrokeMetrics[], ls: number): EditorAc
 
   // Flat `b` (1-stroke or 2-stroke fallback): tall stem on the left and belly loop in the lower half to the right
   if (strokes.length <= 2) {
+    if (strokes.some((s) => {
+      const h = classifyNoteheadStroke(s, ls);
+      return h !== null && !h.isHollow;
+    })) {
+      return null;
+    }
     const allPts = strokes.flatMap((s) => s.points);
     let minX = Infinity;
     let maxX = -Infinity;
@@ -799,7 +836,7 @@ function classifyAccidentalGroup(strokes: StrokeMetrics[], ls: number): EditorAc
     }
     const w = Math.max(1, maxX - minX);
     const h = Math.max(1, maxY - minY);
-    if (h >= ls * 1.15 && w <= h * 0.98 && w >= ls * 0.32) {
+    if (h >= ls * 1.15 && h <= ls * 2.75 && w <= h * 0.98 && w >= ls * 0.32) {
       const midY = (minY + maxY) / 2;
       const upperPts = allPts.filter((p) => p.y < midY);
       const lowerPts = allPts.filter((p) => p.y >= midY);
@@ -855,9 +892,56 @@ function detectScribbleDeleteFromMetrics(
 ): DirectInkDeleteAction | null {
   const measure = findMeasureForPoint(geom, m.cx, m.cy);
   const ls = measure?.lineSpacing ?? avgLs;
-  const xRevs = countAxisReversals(m.points, 'x', Math.max(3.5, ls * 0.32));
-  if (xRevs >= 4 && m.width >= ls * 1.45 && m.pathLen >= (m.width + m.height) * 2.2) {
-    const hits = findOverlappingNotes(geom, m, Math.max(6, ls * 0.55)).filter((h) => !h.isRest);
+  const xRevs = countAxisReversals(m.points, 'x', Math.max(2.2, ls * 0.2));
+  const yRevs = countAxisReversals(m.points, 'y', Math.max(2.2, ls * 0.2));
+  if (
+    (xRevs >= 3 || yRevs >= 3) &&
+    Math.max(m.width, m.height) >= ls * 0.55 &&
+    m.pathLen >= (m.width + m.height) * 2.05 &&
+    m.points.length >= 6
+  ) {
+    // Priority 1: small scribble over an augmentation dot right of an existing pitched note
+    if (measure && m.width <= ls * 1.55 && m.height <= ls * 1.45) {
+      for (const h of measure.notes) {
+        if (h.isRest) continue;
+        const dx = m.cx - h.x;
+        const dy = Math.abs(m.cy - h.y);
+        if (dx >= ls * 0.35 && dx <= ls * 2.15 && dy <= ls * 1.15) {
+          return {
+            kind: 'delete',
+            modifier: 'dot',
+            targets: [{ measureNumber: h.measureNumber, noteIndex: h.chordRootNoteIndex ?? h.noteIndex }],
+            x: m.cx,
+            y: m.cy,
+            confidence: 0.9,
+            label: 'Punktierung gelöscht',
+          };
+        }
+      }
+    }
+
+    // Priority 2: small scribble over an accidental left of an existing pitched note
+    if (measure && m.width <= ls * 1.85 && m.height <= ls * 2.3) {
+      for (const h of measure.notes) {
+        if (h.isRest) continue;
+        const dx = h.x - m.cx;
+        const dy = Math.abs(m.cy - h.y);
+        if (dx >= ls * 0.35 && dx <= ls * 2.35 && dy <= ls * 1.35) {
+          return {
+            kind: 'delete',
+            modifier: 'accidental',
+            targets: [{ measureNumber: h.measureNumber, noteIndex: h.noteIndex }],
+            x: m.cx,
+            y: m.cy,
+            confidence: 0.9,
+            label: 'Vorzeichen gelöscht',
+          };
+        }
+      }
+    }
+
+    // Priority 3: whole-note scribble delete (still ignores empty-measure rests)
+    const hits = findOverlappingNotes(geom, m, Math.max(5, ls * 0.5)).filter((h) => !h.isRest);
     if (hits.length > 0) {
       const dedupTargets = new Map<string, NoteTarget>();
       for (const h of hits) {
@@ -1650,6 +1734,7 @@ export function recognizeDirectInk(
     // -----------------------------------------------------------------------
     if (
       overlappingBeams === 0 &&
+      !clusterLooksLikeNote(cluster, ls) &&
       allMaxX - allMinX <= ls * 2.8 &&
       allMaxY - allMinY >= ls * 0.75 &&
       allMaxY - allMinY <= ls * 4.2
@@ -1678,9 +1763,9 @@ export function recognizeDirectInk(
           otherIdx !== clusterIdx &&
           cm.measureNumber === measure.measureNumber &&
           cm.staff === measure.staff &&
-          cm.cx > clusterCx + ls * 0.45 &&
-          cm.cx - clusterCx <= ls * 4.8 &&
-          Math.abs(cm.cy - clusterCy) <= ls * 3.8
+          cm.cx > clusterCx + ls * 0.4 &&
+          cm.cx - clusterCx <= ls * 2.5 &&
+          Math.abs(cm.cy - clusterCy) <= ls * 1.45
       );
       if (nearestRightHit) {
         const retroAlter = classifyAccidentalGroup(cluster, ls);

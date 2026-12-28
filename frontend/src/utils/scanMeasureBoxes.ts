@@ -223,39 +223,27 @@ export async function detectVisualMeasureBoxesFromImage(
     }
   }
 
-  // 2. Compute exact measure counts per system using MusicXML breaks if system count aligns
+  // 2. Pass 1: Detect vertical barlines across ALL systems FIRST so measure counts align
+  //    to actual printed/scanned barlines instead of blindly dividing totalMeasures equally!
   const ng = systems.length;
-  const sysCounts: number[] = new Array(ng).fill(1);
-  if (expectedSystems > 0 && expectedSystems === ng && systemBreakMeasures) {
-    for (let s = 0; s < ng; s++) {
-      const mStart = systemBreakMeasures[s];
-      const mEnd =
-        s + 1 < expectedSystems ? systemBreakMeasures[s + 1] - 1 : totalMeasures;
-      sysCounts[s] = Math.max(1, mEnd - mStart + 1);
-    }
-  } else {
-    const avg = totalMeasures / ng;
-    let rem = totalMeasures;
-    for (let s = 0; s < ng; s++) {
-      const c = s === ng - 1 ? rem : Math.max(1, Math.round(avg));
-      sysCounts[s] = c;
-      rem = Math.max(0, rem - c);
-    }
+  interface SystemBarScan {
+    sys: StaffBand;
+    sy0: number;
+    sy1: number;
+    sysH: number;
+    sysW: number;
+    defaultLeft0Px: number;
+    filteredBars: number[];
+    visualBarCount: number;
   }
-
-  // 3. Inside each system band, find left clef/key header end AND interior vertical barlines
-  const boxes: VisualMeasureBox[] = [];
-  let mNum = 1;
-
+  const scans: SystemBarScan[] = [];
   for (let s = 0; s < ng; s++) {
     const sys = systems[s];
-    const cnt = sysCounts[s];
     const sy0 = Math.max(0, sys.y0 + 3);
     const sy1 = Math.min(h - 1, sys.y1 - 3);
     const sysH = Math.max(8, sy1 - sy0 + 1);
     const sysW = Math.max(40, sys.x1 - sys.x0);
 
-    // Find vertical barlines across [y0..y1] (tilt-tolerant +-3px window)
     const win = Math.max(2, Math.round(w * 0.004));
     const startX = sys.x0 + Math.round(sysW * 0.05);
     const hits: number[] = [];
@@ -281,7 +269,6 @@ export async function detectVisualMeasureBoxesFromImage(
       }
     }
 
-    // Small minimum gap preserves narrow pickup measures (e.g. Chopin Op. 28 m.1 Auftakt!)
     const minGap = Math.max(12, Math.round(sysW * 0.032));
     const barsPx: number[] = [];
     let lastX = -9999;
@@ -299,6 +286,78 @@ export async function detectVisualMeasureBoxesFromImage(
     }
     if (sumC > 0) barsPx.push(sumX / sumC);
 
+    const headerFrac = s === 0 ? 0.1 : 0.072;
+    const defaultLeft0Px = Math.min(sys.x1 - 30, sys.x0 + Math.round(sysW * headerFrac));
+    const filteredBars = barsPx.filter((bx) => bx > defaultLeft0Px + Math.max(8, sysW * 0.022));
+    // Exclude final right-edge barline when estimating interior bar counts if close to sys.x1
+    const lastBar = filteredBars[filteredBars.length - 1];
+    const visualBarCount =
+      filteredBars.length > 0
+        ? lastBar !== undefined && lastBar >= sys.x1 - Math.max(18, sysW * 0.035)
+          ? Math.max(1, filteredBars.length)
+          : Math.max(1, filteredBars.length + 1)
+        : Math.max(1, Math.round(totalMeasures / ng));
+
+    scans.push({ sys, sy0, sy1, sysH, sysW, defaultLeft0Px, filteredBars, visualBarCount });
+  }
+
+  // Assign measure counts per system: exact XML breaks when matching, else visual bar counts
+  const sysCounts: number[] = new Array(ng).fill(1);
+  if (expectedSystems > 0 && expectedSystems === ng && systemBreakMeasures) {
+    for (let s = 0; s < ng; s++) {
+      const mStart = systemBreakMeasures[s];
+      const mEnd =
+        s + 1 < expectedSystems ? systemBreakMeasures[s + 1] - 1 : totalMeasures;
+      sysCounts[s] = Math.max(1, mEnd - mStart + 1);
+    }
+  } else {
+    for (let s = 0; s < ng; s++) {
+      sysCounts[s] = Math.max(1, scans[s].visualBarCount);
+    }
+    let sumAssigned = sysCounts.reduce((a, b) => a + b, 0);
+    // Distribute residual ±1 measures proportionally to system width/bars so sum === totalMeasures
+    let guard = 0;
+    while (sumAssigned < totalMeasures && guard < totalMeasures * 2) {
+      let best = 0;
+      let bestScore = -Infinity;
+      for (let s = 0; s < ng; s++) {
+        const sc = scans[s].sysW / Math.max(1, sysCounts[s]);
+        if (sc > bestScore) {
+          bestScore = sc;
+          best = s;
+        }
+      }
+      sysCounts[best]++;
+      sumAssigned++;
+      guard++;
+    }
+    guard = 0;
+    while (sumAssigned > totalMeasures && guard < totalMeasures * 2) {
+      let best = -1;
+      let bestScore = -Infinity;
+      for (let s = 0; s < ng; s++) {
+        if (sysCounts[s] <= 1) continue;
+        const sc = sysCounts[s] / Math.max(1, scans[s].sysW / 100);
+        if (sc > bestScore) {
+          bestScore = sc;
+          best = s;
+        }
+      }
+      if (best < 0) break;
+      sysCounts[best]--;
+      sumAssigned--;
+      guard++;
+    }
+  }
+
+  // 3. Pass 2: Build normalized measure boxes inside each system using detected barlines
+  const boxes: VisualMeasureBox[] = [];
+  let mNum = 1;
+
+  for (let s = 0; s < ng; s++) {
+    const { sys, sysH, sysW, filteredBars } = scans[s];
+    const cnt = sysCounts[s];
+
     // Compute normalized weights for this system's measures (supports narrow pickups)
     const localWeights: number[] = [];
     for (let c = 0; c < cnt; c++) {
@@ -310,7 +369,7 @@ export async function detectVisualMeasureBoxesFromImage(
     const hasPickup = s === 0 && localWeights.length >= 2 && localWeights[0] < localWeights[1] * 0.65;
     const headerFrac = s === 0 ? (hasPickup ? 0.088 : 0.115) : 0.072;
     const defaultLeft0Px = Math.min(sys.x1 - 30, sys.x0 + Math.round(sysW * headerFrac));
-    const filteredBars = barsPx.filter((bx) => bx > defaultLeft0Px + Math.max(8, sysW * 0.022));
+    const usableBars = filteredBars.filter((bx) => bx > defaultLeft0Px + Math.max(8, sysW * 0.022));
 
     // Weighted target cuts for smart nearest barline matching when extra vertical lines exist
     const weightedCuts: number[] = [defaultLeft0Px];
@@ -321,11 +380,11 @@ export async function detectVisualMeasureBoxesFromImage(
     }
 
     let cutsPx: number[] = [];
-    if (filteredBars.length === cnt) {
-      cutsPx = [defaultLeft0Px, ...filteredBars];
-    } else if (filteredBars.length + 1 === cnt) {
-      cutsPx = [defaultLeft0Px, ...filteredBars, sys.x1];
-    } else if (filteredBars.length > cnt) {
+    if (usableBars.length === cnt) {
+      cutsPx = [defaultLeft0Px, ...usableBars];
+    } else if (usableBars.length + 1 === cnt) {
+      cutsPx = [defaultLeft0Px, ...usableBars, sys.x1];
+    } else if (usableBars.length > cnt) {
       // Pick the subset of detected barlines closest to expected weighted barline positions
       const picked: number[] = [];
       let searchStart = 0;
@@ -333,17 +392,17 @@ export async function detectVisualMeasureBoxesFromImage(
         const targetX = weightedCuts[c];
         let bestIdx = searchStart;
         let bestDist = Infinity;
-        for (let k = searchStart; k <= filteredBars.length - (cnt - c); k++) {
-          const d = Math.abs(filteredBars[k] - targetX);
+        for (let k = searchStart; k <= usableBars.length - (cnt - c); k++) {
+          const d = Math.abs(usableBars[k] - targetX);
           if (d < bestDist) {
             bestDist = d;
             bestIdx = k;
           }
         }
-        picked.push(filteredBars[bestIdx]);
+        picked.push(usableBars[bestIdx]);
         searchStart = bestIdx + 1;
       }
-      const endBar = filteredBars[filteredBars.length - 1];
+      const endBar = usableBars[usableBars.length - 1];
       cutsPx = [defaultLeft0Px, ...picked, endBar > (picked[picked.length - 1] ?? defaultLeft0Px) ? endBar : sys.x1];
     } else {
       cutsPx = weightedCuts;

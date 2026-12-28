@@ -18,7 +18,7 @@ const STAMPS_KEY = 'musiscan_stamps_v1';
 const LINKS_KEY = 'musiscan_links_v1';
 const BOOKMARKS_KEY = 'musiscan_bookmarks_v1';
 const LAYERS_KEY = 'musiscan_annotation_layers_v1';
-const MEASURE_BOXES_KEY = 'musiscan_measure_boxes_v1';
+const MEASURE_BOXES_KEY = 'musiscan_measure_boxes_v2';
 const PAGE_TRANSFORMS_KEY = 'musiscan_page_transforms_v1';
 
 export const MAX_ANNOTATION_LAYERS = 6;

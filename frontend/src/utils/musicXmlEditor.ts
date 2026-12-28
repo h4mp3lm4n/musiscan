@@ -3627,6 +3627,192 @@ export function resizeScoreHairpin(
   return serializeXmlDoc(doc);
 }
 
+export interface ScoreDynamicInfo {
+  id: string;
+  measureNumber: number;
+  staff: number;
+  value: string;
+  directionIndex: number;
+}
+
+const KNOWN_DYNAMIC_TAGS = ['ppp', 'pp', 'p', 'mp', 'mf', 'f', 'ff', 'fff', 'sfz', 'sf', 'fp', 'rfz'];
+
+/** Lists all dynamic markings (`pp..ff`, `sfz`, `fp`, etc.) across the score. */
+export function listScoreDynamics(xml: string): ScoreDynamicInfo[] {
+  const doc = parseXmlDoc(xml);
+  if (!doc) return [];
+  const part = doc.getElementsByTagName('part')[0];
+  if (!part) return [];
+  const out: ScoreDynamicInfo[] = [];
+  const measures = Array.from(part.children).filter((c) => c.tagName === 'measure');
+  measures.forEach((m, mIdx) => {
+    const mNum = getMeasureNumberAttr(m, mIdx);
+    const dirs = Array.from(m.children).filter((c) => c.tagName === 'direction');
+    dirs.forEach((dir, dIdx) => {
+      const dynEl = dir.getElementsByTagName('dynamics')[0];
+      if (!dynEl) return;
+      const valChild = Array.from(dynEl.children).find((c) => KNOWN_DYNAMIC_TAGS.includes(c.tagName));
+      if (!valChild) return;
+      const staff = Math.max(1, parseInt(dir.getElementsByTagName('staff')[0]?.textContent || '1', 10) || 1);
+      out.push({
+        id: `dyn-${mNum}-${dIdx}-${valChild.tagName}`,
+        measureNumber: mNum,
+        staff,
+        value: valChild.tagName,
+        directionIndex: dIdx,
+      });
+    });
+  });
+  return out;
+}
+
+/** Deletes a dynamic marking direction from `measureNumber`. */
+export function deleteScoreDynamic(
+  xml: string,
+  measureNumber: number,
+  value: string,
+  directionIndex?: number
+): string {
+  const doc = parseXmlDoc(xml);
+  if (!doc) return xml;
+  const m = findMeasureEl(doc, measureNumber);
+  if (!m) return xml;
+  const dirs = Array.from(m.children).filter((c) => c.tagName === 'direction');
+  const target =
+    directionIndex !== undefined && dirs[directionIndex]?.getElementsByTagName(value).length
+      ? dirs[directionIndex]
+      : dirs.find((d) => {
+          const dyn = d.getElementsByTagName('dynamics')[0];
+          return Boolean(dyn && dyn.getElementsByTagName(value).length > 0);
+        });
+  if (!target) return xml;
+  const dyn = target.getElementsByTagName('dynamics')[0];
+  if (dyn) {
+    const dt = dyn.parentNode as Element | null;
+    if (dt && dt.tagName === 'direction-type') {
+      dt.removeChild(dyn);
+      if (dt.children.length === 0 && dt.parentNode) dt.parentNode.removeChild(dt);
+    }
+  }
+  if (target.getElementsByTagName('direction-type').length === 0 && target.parentNode) {
+    target.parentNode.removeChild(target);
+  }
+  return serializeXmlDoc(doc);
+}
+
+/** Moves a dynamic marking from `fromMeasure` to `toMeasure` (optionally updating staff). */
+export function moveScoreDynamic(
+  xml: string,
+  fromMeasure: number,
+  value: string,
+  toMeasure: number,
+  staff?: number,
+  directionIndex?: number
+): string {
+  const doc = parseXmlDoc(xml);
+  if (!doc) return xml;
+  const srcM = findMeasureEl(doc, fromMeasure);
+  const dstM = findMeasureEl(doc, toMeasure);
+  if (!srcM || !dstM) return xml;
+  const dirs = Array.from(srcM.children).filter((c) => c.tagName === 'direction');
+  const target =
+    directionIndex !== undefined && dirs[directionIndex]?.getElementsByTagName(value).length
+      ? dirs[directionIndex]
+      : dirs.find((d) => {
+          const dyn = d.getElementsByTagName('dynamics')[0];
+          return Boolean(dyn && dyn.getElementsByTagName(value).length > 0);
+        });
+  if (!target) return xml;
+  const effStaff =
+    staff ?? (Math.max(1, parseInt(target.getElementsByTagName('staff')[0]?.textContent || '1', 10) || 1));
+
+  // Remove old dynamic cleanly
+  const cleaned = deleteScoreDynamic(xml, fromMeasure, value, directionIndex);
+  const doc2 = parseXmlDoc(cleaned);
+  if (!doc2) return cleaned;
+  const dstM2 = findMeasureEl(doc2, toMeasure);
+  if (!dstM2) return cleaned;
+  const dir = doc2.createElement('direction');
+  dir.setAttribute('placement', 'below');
+  const dt = doc2.createElement('direction-type');
+  const dyn = doc2.createElement('dynamics');
+  dyn.appendChild(doc2.createElement(value));
+  dt.appendChild(dyn);
+  dir.appendChild(dt);
+  if (effStaff > 1) dir.appendChild(createTextEl(doc2, 'staff', String(effStaff)));
+  const firstNote = Array.from(dstM2.children).find((c) => c.tagName === 'note') || null;
+  dstM2.insertBefore(dir, firstNote);
+  return serializeXmlDoc(doc2);
+}
+
+/**
+ * Updates a hairpin's start measure, end measure, and/or direction (`crescendo` <-> `diminuendo`).
+ * Automatically appends blank measures if dragged past the end of the score.
+ */
+export function updateScoreHairpin(
+  xml: string,
+  startMeasure: number,
+  type: 'crescendo' | 'diminuendo',
+  patch: { newStartMeasure?: number; newEndMeasure?: number; newType?: 'crescendo' | 'diminuendo' }
+): string {
+  const doc = parseXmlDoc(xml);
+  if (!doc) return xml;
+  const matches = scanScoreHairpinsDoc(doc);
+  const target = matches.find(
+    (m) => m.info.startMeasure === startMeasure && m.info.type === type
+  );
+  if (!target) return xml;
+
+  const rawStart = Math.max(1, Math.round(patch.newStartMeasure ?? target.info.startMeasure));
+  const rawEnd = Math.max(1, Math.round(patch.newEndMeasure ?? target.info.endMeasure));
+  const flipped = rawStart > rawEnd;
+  const nextStart = flipped ? rawEnd : rawStart;
+  const nextEnd = flipped ? rawStart : rawEnd;
+  const nextType: 'crescendo' | 'diminuendo' =
+    patch.newType ?? (flipped ? (type === 'crescendo' ? 'diminuendo' : 'crescendo') : type);
+  const staff = target.info.staff;
+
+  const withoutOld = deleteScoreHairpin(xml, startMeasure, type);
+  const doc2 = parseXmlDoc(withoutOld);
+  if (!doc2) return withoutOld;
+
+  let lastNum = getLastMeasureNumberDoc(doc2);
+  let guard = 0;
+  while (nextEnd > lastNum && guard < 8) {
+    guard++;
+    if (!appendBlankMeasureDoc(doc2)) break;
+    lastNum = getLastMeasureNumberDoc(doc2);
+  }
+
+  const startEl = findMeasureEl(doc2, nextStart);
+  const endEl = findMeasureEl(doc2, nextEnd);
+  if (!startEl || !endEl) return withoutOld;
+
+  const startDir = doc2.createElement('direction');
+  startDir.setAttribute('placement', target.startDir.getAttribute('placement') || 'below');
+  const sdt = doc2.createElement('direction-type');
+  const sw = doc2.createElement('wedge');
+  sw.setAttribute('type', nextType);
+  sdt.appendChild(sw);
+  startDir.appendChild(sdt);
+  if (staff > 1) startDir.appendChild(createTextEl(doc2, 'staff', String(staff)));
+  const firstNote = Array.from(startEl.children).find((c) => c.tagName === 'note') || null;
+  startEl.insertBefore(startDir, firstNote);
+
+  const stopDir = doc2.createElement('direction');
+  stopDir.setAttribute('placement', target.startDir.getAttribute('placement') || 'below');
+  const edt = doc2.createElement('direction-type');
+  const ew = doc2.createElement('wedge');
+  ew.setAttribute('type', 'stop');
+  edt.appendChild(ew);
+  stopDir.appendChild(edt);
+  if (staff > 1) stopDir.appendChild(createTextEl(doc2, 'staff', String(staff)));
+  const endBarline = Array.from(endEl.children).find((c) => c.tagName === 'barline') || null;
+  endEl.insertBefore(stopDir, endBarline);
+
+  return serializeXmlDoc(doc2);
+}
+
 /** Deletes an existing crescendo or diminuendo hairpin (both start and matching stop `<wedge>`). */
 export function deleteScoreHairpin(
   xml: string,
@@ -4678,25 +4864,127 @@ export interface MeasureHarmonyInfo {
   parsed: ParsedChordSymbol;
 }
 
+export interface ChordBuilderParts {
+  root: string;
+  acc: '' | '#' | 'b';
+  triad: '' | 'm' | 'dim' | 'aug' | 'sus2' | 'sus4' | '5';
+  ext: '' | '6' | '6/9' | '7' | 'maj7' | '9' | 'maj9' | '11' | 'maj11' | '13' | 'maj13' | 'add9' | 'add11';
+  alts: string[];
+  bassRoot: string;
+  bassAcc: '' | '#' | 'b';
+}
+
+/** Composes a classic music-book chord symbol string from modular builder parts. */
+export function composeChordSymbol(parts: ChordBuilderParts): string {
+  const rootAcc = parts.acc === '#' ? '♯' : parts.acc === 'b' ? '♭' : '';
+  let body = `${parts.root}${rootAcc}`;
+
+  const triad = parts.triad;
+  const ext = parts.ext;
+
+  if (triad === 'dim' && ext === '7') {
+    body += '°7';
+  } else if (triad === 'dim' && !ext) {
+    body += '°';
+  } else if (triad === 'm' && ext === 'maj7') {
+    body += 'mΔ7';
+  } else if (triad === 'm' && ext === 'maj9') {
+    body += 'mΔ9';
+  } else if (triad === 'm' && ext === 'maj11') {
+    body += 'mΔ11';
+  } else if (triad === 'm' && ext === 'maj13') {
+    body += 'mΔ13';
+  } else if (triad === 'm' && ext === '7' && parts.alts.length === 1 && parts.alts[0] === 'b5') {
+    body += 'ø7';
+  } else if (triad === 'sus4' && (ext === '7' || ext === '9' || ext === '13')) {
+    body += `${ext}sus4`;
+  } else if (triad === 'sus2' && ext === '7') {
+    body += '7sus2';
+  } else {
+    const triadDisp =
+      triad === 'dim' ? '°' : triad === 'aug' ? '+' : triad;
+    const extDisp =
+      ext === 'maj7'
+        ? 'Δ7'
+        : ext === 'maj9'
+          ? 'Δ9'
+          : ext === 'maj11'
+            ? 'Δ11'
+            : ext === 'maj13'
+              ? 'Δ13'
+              : ext;
+    body += `${triadDisp}${extDisp}`;
+  }
+
+  const suppressB5 = triad === 'm' && ext === '7' && parts.alts.length === 1 && parts.alts[0] === 'b5';
+  const filteredAlts = suppressB5 ? [] : parts.alts;
+  if (filteredAlts.length > 0) {
+    const prettyAlts = filteredAlts.map((a) => a.replace(/#/g, '♯').replace(/b/g, '♭'));
+    body += `(${prettyAlts.join(',')})`;
+  }
+
+  if (parts.bassRoot) {
+    const bAcc = parts.bassAcc === '#' ? '♯' : parts.bassAcc === 'b' ? '♭' : '';
+    body += `/${parts.bassRoot}${bAcc}`;
+  }
+  return body;
+}
+
 export function parseChordSymbolText(raw: string): ParsedChordSymbol | null {
   const cleaned = raw
     .trim()
     .replace(/♯/g, '#')
     .replace(/♭/g, 'b')
     .replace(/Δ|△/g, 'maj')
-    .replace(/ø/g, 'm7b5')
+    .replace(/ø7?/g, 'm7b5')
     .replace(/°/g, 'dim')
     .replace(/\s+/g, '');
-  if (!cleaned || cleaned.length > 24) return null;
+  if (!cleaned || cleaned.length > 32) return null;
 
-  const [mainPart, bassPart] = cleaned.split('/');
+  // Split optional slash bass (ignore `6/9`!)
+  let mainPart = cleaned;
+  let bassPart: string | undefined;
+  const slashMatch = cleaned.match(/^(.+)\/([A-Ga-g][#b]?)$/);
+  if (slashMatch) {
+    mainPart = slashMatch[1];
+    bassPart = slashMatch[2];
+  }
   if (!mainPart) return null;
   const rm = mainPart.match(/^([A-Ga-g])([#b]?)(.*)$/);
   if (!rm) return null;
 
   const rootStep = rm[1].toUpperCase();
   const rootAlter = rm[2] === '#' ? 1 : rm[2] === 'b' ? -1 : 0;
-  const qRaw = rm[3].replace(/[()]/g, '');
+  let qRaw = rm[3];
+
+  // Extract combinable alterations from parentheses or trailing alteration tokens
+  const extractedAlts: string[] = [];
+  qRaw = qRaw.replace(/\(([^)]+)\)/g, (_, inner: string) => {
+    inner.split(/[,/]+/).forEach((tok) => {
+      const t = tok.trim();
+      if (t) extractedAlts.push(t);
+    });
+    return '';
+  });
+
+  // Extract trailing chained alterations like b5, #5, b9, #9, #11, b13, alt
+  const altTailRe = /(b5|#5|b9|#9|#11|b13|alt|add9|add11)$/i;
+  let guard = 0;
+  while (guard < 6 && qRaw.length > 0) {
+    const low = qRaw.toLowerCase();
+    // Preserve standalone add9 / add11 / m7b5 when they are the entire quality
+    if (low === 'add9' || low === 'add11' || low === 'm7b5' || low === 'min7b5' || low === '-7b5') break;
+    const am = qRaw.match(altTailRe);
+    if (!am) break;
+    const prefix = qRaw.slice(0, qRaw.length - am[1].length);
+    if (prefix === '' || /^(m|min|-|dim|aug|\+)$/i.test(prefix)) {
+      if (am[1].toLowerCase() === 'add9' || am[1].toLowerCase() === 'add11') break;
+    }
+    extractedAlts.unshift(am[1]);
+    qRaw = prefix;
+    guard++;
+  }
+
   const qLow = qRaw.toLowerCase();
 
   let kind = 'major';
@@ -4710,48 +4998,60 @@ export function parseChordSymbolText(raw: string): ParsedChordSymbol | null {
     min: ['minor', 'm'],
     '-': ['minor', 'm'],
     '7': ['dominant', '7'],
-    maj7: ['major-seventh', 'maj7'],
-    ma7: ['major-seventh', 'maj7'],
+    maj7: ['major-seventh', 'Δ7'],
+    ma7: ['major-seventh', 'Δ7'],
     m7: ['minor-seventh', 'm7'],
     min7: ['minor-seventh', 'm7'],
     '-7': ['minor-seventh', 'm7'],
-    dim: ['diminished', 'dim'],
-    dim7: ['diminished-seventh', 'dim7'],
-    m7b5: ['half-diminished', 'm7b5'],
-    min7b5: ['half-diminished', 'm7b5'],
-    '-7b5': ['half-diminished', 'm7b5'],
-    aug: ['augmented', 'aug'],
-    '+': ['augmented', 'aug'],
-    aug7: ['augmented-seventh', 'aug7'],
-    '+7': ['augmented-seventh', 'aug7'],
-    '7#5': ['augmented-seventh', 'aug7'],
+    mmaj7: ['major-minor', 'mΔ7'],
+    mmaj9: ['major-minor', 'mΔ9'],
+    mmaj11: ['major-minor', 'mΔ11'],
+    mmaj13: ['major-minor', 'mΔ13'],
+    dim: ['diminished', '°'],
+    dim7: ['diminished-seventh', '°7'],
+    m7b5: ['half-diminished', 'ø7'],
+    min7b5: ['half-diminished', 'ø7'],
+    '-7b5': ['half-diminished', 'ø7'],
+    aug: ['augmented', '+'],
+    '+': ['augmented', '+'],
+    aug7: ['augmented-seventh', '+7'],
+    '+7': ['augmented-seventh', '+7'],
     sus4: ['suspended-fourth', 'sus4'],
     sus: ['suspended-fourth', 'sus4'],
     sus2: ['suspended-second', 'sus2'],
     '7sus4': ['dominant', '7sus4'],
+    '9sus4': ['dominant-ninth', '9sus4'],
+    '13sus4': ['dominant-13th', '13sus4'],
+    '7sus2': ['dominant', '7sus2'],
     '6': ['major-sixth', '6'],
     m6: ['minor-sixth', 'm6'],
+    '6/9': ['major-sixth', '6/9'],
+    '69': ['major-sixth', '6/9'],
+    'm6/9': ['minor-sixth', 'm6/9'],
     '9': ['dominant-ninth', '9'],
-    maj9: ['major-ninth', 'maj9'],
+    maj9: ['major-ninth', 'Δ9'],
     m9: ['minor-ninth', 'm9'],
+    min9: ['minor-ninth', 'm9'],
+    '-9': ['minor-ninth', 'm9'],
     add9: ['major', 'add9'],
+    madd9: ['minor', 'm(add9)'],
+    add11: ['major', 'add11'],
+    madd11: ['minor', 'm(add11)'],
     '11': ['dominant-11th', '11'],
+    maj11: ['major-11th', 'Δ11'],
     m11: ['minor-11th', 'm11'],
+    min11: ['minor-11th', 'm11'],
+    '-11': ['minor-11th', 'm11'],
     '13': ['dominant-13th', '13'],
-    maj13: ['major-13th', 'maj13'],
+    maj13: ['major-13th', 'Δ13'],
     m13: ['minor-13th', 'm13'],
+    min13: ['minor-13th', 'm13'],
+    '-13': ['minor-13th', 'm13'],
     '5': ['power', '5'],
   };
 
   if (kindMap[qLow]) {
     [kind, kindText] = kindMap[qLow];
-  } else if (/^(maj|m|min)?(7|9|11|13)?(b5|#5|b9|#9|#11|b13|alt)+$/i.test(qLow)) {
-    kind = qLow.startsWith('maj')
-      ? 'major-seventh'
-      : qLow.startsWith('m')
-        ? 'minor-seventh'
-        : 'dominant';
-    kindText = qRaw;
   } else {
     return null;
   }
@@ -4766,21 +5066,36 @@ export function parseChordSymbolText(raw: string): ParsedChordSymbol | null {
   }
 
   const degrees: ParsedChordSymbol['degrees'] = [];
-  if (qLow === 'add9') degrees.push({ value: 9, alter: 0, type: 'add' });
-  if (qLow.includes('b9')) degrees.push({ value: 9, alter: -1, type: 'alter' });
-  if (qLow.includes('#9')) degrees.push({ value: 9, alter: 1, type: 'alter' });
-  if (qLow.includes('#11')) degrees.push({ value: 11, alter: 1, type: 'alter' });
-  if (qLow.includes('b13')) degrees.push({ value: 13, alter: -1, type: 'alter' });
-  if (qLow.includes('b5') && kind !== 'half-diminished') {
-    degrees.push({ value: 5, alter: -1, type: 'alter' });
+  if (qLow === 'add9' || qLow === 'madd9') degrees.push({ value: 9, alter: 0, type: 'add' });
+  if (qLow === 'add11' || qLow === 'madd11') degrees.push({ value: 11, alter: 0, type: 'add' });
+  if (qLow === '6/9' || qLow === '69' || qLow === 'm6/9') {
+    degrees.push({ value: 9, alter: 0, type: 'add' });
   }
-  if (qLow.includes('#5') && kind !== 'augmented-seventh') {
-    degrees.push({ value: 5, alter: 1, type: 'alter' });
+  const prettyAlts: string[] = [];
+  for (const a of extractedAlts) {
+    const al = a.toLowerCase();
+    if (al === 'b5') degrees.push({ value: 5, alter: -1, type: 'alter' });
+    else if (al === '#5') degrees.push({ value: 5, alter: 1, type: 'alter' });
+    else if (al === 'b9') degrees.push({ value: 9, alter: -1, type: 'alter' });
+    else if (al === '#9') degrees.push({ value: 9, alter: 1, type: 'alter' });
+    else if (al === '#11') degrees.push({ value: 11, alter: 1, type: 'alter' });
+    else if (al === 'b13') degrees.push({ value: 13, alter: -1, type: 'alter' });
+    else if (al === 'add9') degrees.push({ value: 9, alter: 0, type: 'add' });
+    else if (al === 'add11') degrees.push({ value: 11, alter: 0, type: 'add' });
+    else if (al === 'alt') {
+      degrees.push({ value: 5, alter: -1, type: 'alter' });
+      degrees.push({ value: 9, alter: -1, type: 'alter' });
+    }
+    prettyAlts.push(a.replace(/#/g, '♯').replace(/b/g, '♭'));
   }
 
-  const rootAcc = rootAlter === 1 ? '#' : rootAlter === -1 ? 'b' : '';
+  if (prettyAlts.length > 0) {
+    kindText = `${kindText}(${prettyAlts.join(',')})`;
+  }
+
+  const rootAcc = rootAlter === 1 ? '♯' : rootAlter === -1 ? '♭' : '';
   const bassTxt = bassStep
-    ? `/${bassStep}${bassAlter === 1 ? '#' : bassAlter === -1 ? 'b' : ''}`
+    ? `/${bassStep}${bassAlter === 1 ? '♯' : bassAlter === -1 ? '♭' : ''}`
     : '';
   const displayText = `${rootStep}${rootAcc}${kindText}${bassTxt}`;
 

@@ -59,9 +59,11 @@ import { DEFAULT_ANNOTATION_LAYERS, MAX_ANNOTATION_LAYERS, scoreLibraryStore } f
 import { t } from '../utils/i18n';
 import { detectVisualMeasureBoxesFromImage } from '../utils/scanMeasureBoxes';
 import {
+  composeChordSymbol,
   copyMeasureXml,
   deleteHarmonyInMeasure,
   deleteMeasureFromScore,
+  deleteScoreDynamic,
   deleteScoreHairpin,
   duplicateMeasureAfter,
   findAdjacentSingableNote,
@@ -76,7 +78,9 @@ import {
   insertNoteSmart,
   insertOctaveShiftInMeasure,
   insertPedalMarkInMeasure,
+  listScoreDynamics,
   listScoreHairpins,
+  moveScoreDynamic,
   parseChordSymbolText,
   pasteMeasureAt,
   repairBrokenMusicXml,
@@ -91,6 +95,7 @@ import {
   toggleBeamBreakForTarget,
   toggleGraceNoteForTargets,
   toggleOrnamentForTargets,
+  updateScoreHairpin,
   upsertHarmonyInMeasure,
   batchApplyArticulation,
   toggleNoteSlur,
@@ -98,6 +103,7 @@ import {
   applyClassicalHeaderToXml,
   extractScoreHeaderMetadata,
   stripOpeningMetronomeForDisplay,
+  type ChordBuilderParts,
   type ChordPlacementMode,
   type EditorAccidental,
   type EditorDots,
@@ -876,6 +882,10 @@ export const ScorePreview: React.FC<ScorePreviewProps> = ({
     origScaleY: number;
   } | null>(null);
   const [editorMode, setEditorMode] = useState<NotationInputMode>('manual');
+  const [editorLinearMode, setEditorLinearMode] = useState<boolean>(true);
+  const editorLinearModeRef = useRef<boolean>(true);
+  editorLinearModeRef.current = editorLinearMode;
+  const pendingUndoHandlerRef = useRef<(() => boolean) | null>(null);
   const [editorChordMode, setEditorChordMode] = useState<ChordPlacementMode>('auto');
   const [editorVoiceLayer, setEditorVoiceLayer] = useState<1 | 2>(1);
   const [copiedMeasureXml, setCopiedMeasureXml] = useState<string | null>(null);
@@ -883,8 +893,11 @@ export const ScorePreview: React.FC<ScorePreviewProps> = ({
   const [chordBeatOffset, setChordBeatOffset] = useState(0);
   const [chordRoot, setChordRoot] = useState('C');
   const [chordAcc, setChordAcc] = useState<'' | '#' | 'b'>('');
-  const [chordQual, setChordQual] = useState('');
-  const [chordBass, setChordBass] = useState('');
+  const [chordTriad, setChordTriad] = useState<ChordBuilderParts['triad']>('');
+  const [chordExt, setChordExt] = useState<ChordBuilderParts['ext']>('');
+  const [chordAlts, setChordAlts] = useState<string[]>([]);
+  const [chordBassRoot, setChordBassRoot] = useState('');
+  const [chordBassAcc, setChordBassAcc] = useState<'' | '#' | 'b'>('');
   const [chordDraft, setChordDraft] = useState('C');
   const [lyricStripOpen, setLyricStripOpen] = useState(false);
   const [lyricVerse, setLyricVerse] = useState(1);
@@ -2022,7 +2035,11 @@ export const ScorePreview: React.FC<ScorePreviewProps> = ({
           containerEl.style.minWidth = `${lockedPrevWidth}px`;
         }
 
+        const wantLinear = editorActiveRef.current && editorLinearModeRef.current;
         let osmd = preservePlayback ? osmdRef.current : null;
+        if (osmd && Boolean(osmd.EngravingRules.RenderSingleHorizontalStaffline) !== wantLinear) {
+          osmd = null;
+        }
         if (osmd) {
           osmd.FollowCursor = shouldFollow;
           if (osmd.cursor?.CursorOptions) {
@@ -2045,9 +2062,10 @@ export const ScorePreview: React.FC<ScorePreviewProps> = ({
             drawComposer: false,
             drawLyricist: false,
             drawCredits: false,
-            drawPartNames: !isNarrowMobile,
+            drawPartNames: !isNarrowMobile && !wantLinear,
             drawMeasureNumbers: true,
-            drawMeasureNumbersOnlyAtSystemStart: true,
+            drawMeasureNumbersOnlyAtSystemStart: !wantLinear,
+            renderSingleHorizontalStaffline: wantLinear,
             autoGenerateMultipleRestMeasuresFromRestMeasures: wantMultiRest,
             followCursor: shouldFollow,
             cursorsOptions: [
@@ -2062,6 +2080,8 @@ export const ScorePreview: React.FC<ScorePreviewProps> = ({
           });
 
           osmd.EngravingRules.DefaultFontFamily = 'Georgia, "Times New Roman", serif';
+          osmd.EngravingRules.ChordSymbolTextHeight = 2.15;
+          osmd.EngravingRules.ChordSymbolRelativeXOffset = -0.3;
           osmd.EngravingRules.AutoGenerateMultipleRestMeasuresFromRestMeasures = wantMultiRest;
           osmd.EngravingRules.RenderMultipleRestMeasures = wantMultiRest;
           if (editorActiveRef.current) {
@@ -2357,7 +2377,7 @@ export const ScorePreview: React.FC<ScorePreviewProps> = ({
     return () => {
       cancelled = true;
     };
-  }, [musicXmlUrl, cacheKey, editedXml, projectId]);
+  }, [musicXmlUrl, cacheKey, editedXml, projectId, editorActive, editorLinearMode]);
 
   // Seamless switch between MusicXML (score/split) and Vorlage (scan) WITHOUT stopping playback!
   useEffect(() => {
@@ -3908,13 +3928,26 @@ export const ScorePreview: React.FC<ScorePreviewProps> = ({
 
   const activeScanPlayhead = (() => {
     if (!activeScanMeasureBox) return null;
-    const mSteps = stepsRef.current.filter((s) => s.measureNumber === activeScanMeasureBox.measure);
-    const idxInMeasure = mSteps.findIndex((s) => s.index === currentStepIdx);
-    const frac =
-      mSteps.length > 0 && idxInMeasure >= 0
-        ? (idxInMeasure + 0.35) / mSteps.length
-        : 0.12;
-    const clampedFrac = Math.max(0.03, Math.min(0.97, frac));
+    const allSteps = stepsRef.current;
+    const targetM = activeScanMeasureBox.measure;
+    let frac = 0.08;
+    if (allSteps.length > 0 && currentStepIdx >= 0 && currentStepIdx < allSteps.length) {
+      // Find ONLY the contiguous run containing `currentStepIdx` (handles repeats & uneven rhythms!)
+      let runStart = currentStepIdx;
+      while (runStart > 0 && allSteps[runStart - 1].measureNumber === targetM) runStart--;
+      let runEnd = currentStepIdx;
+      while (runEnd + 1 < allSteps.length && allSteps[runEnd + 1].measureNumber === targetM) runEnd++;
+      if (allSteps[runStart].measureNumber === targetM) {
+        const startBeat = allSteps[runStart].beat;
+        const endBeat =
+          runEnd + 1 < allSteps.length && allSteps[runEnd + 1].beat > startBeat
+            ? allSteps[runEnd + 1].beat
+            : startBeat + Math.max(0.5, beatsPerMeasureRef.current - (allSteps[runEnd].beat - startBeat));
+        const span = Math.max(0.25, endBeat - startBeat);
+        frac = (currentBeat - startBeat) / span;
+      }
+    }
+    const clampedFrac = Math.max(0.02, Math.min(0.98, frac));
     return {
       xPct:
         (activeScanMeasureBox.x0 +
@@ -4041,6 +4074,8 @@ export const ScorePreview: React.FC<ScorePreviewProps> = ({
   );
 
   const handleUndoEditor = () => {
+    // Unified Undo: if handwriting ink strokes are pending, undo the last stroke first
+    if (pendingUndoHandlerRef.current?.()) return;
     capturePendingScroll();
     captureEditorAnchor();
     setEditorUndoStack((prev) => {
@@ -4076,6 +4111,11 @@ export const ScorePreview: React.FC<ScorePreviewProps> = ({
   const scoreHairpins = useMemo(() => {
     const activeXml = editedXml ?? rawXmlRef.current ?? '';
     return activeXml ? listScoreHairpins(activeXml) : [];
+  }, [editedXml, scoreRenderVersion]);
+
+  const scoreDynamics = useMemo(() => {
+    const activeXml = editedXml ?? rawXmlRef.current ?? '';
+    return activeXml ? listScoreDynamics(activeXml) : [];
   }, [editedXml, scoreRenderVersion]);
 
   const scoreHeader = useMemo(() => {
@@ -5112,7 +5152,72 @@ export const ScorePreview: React.FC<ScorePreviewProps> = ({
                   </div>
                 );
               })()}
-              <div className="score-notation-stage">
+              {editorActive && displayMode === 'score' && (
+                <div
+                  className="row gap-2"
+                  style={{
+                    position: 'sticky',
+                    left: 0,
+                    zIndex: 30,
+                    padding: '4px 10px',
+                    width: 'fit-content',
+                    borderRadius: '0 0 10px 0',
+                    background: 'rgba(255,255,255,0.78)',
+                    backdropFilter: 'blur(6px)',
+                    borderBottom: '1px solid rgba(148,163,184,0.28)',
+                    borderRight: '1px solid rgba(148,163,184,0.28)',
+                  }}
+                >
+                  <button
+                    type="button"
+                    className={`btn btn-xs ${editorLinearMode ? 'btn-primary' : 'btn-secondary'}`}
+                    onClick={() => setEditorLinearMode((v) => !v)}
+                    title="Zwischen einzeiliger Band-Ansicht und Seiten-Layout umschalten"
+                  >
+                    {editorLinearMode ? 'Einzeilig (Band)' : 'Seitenansicht'}
+                  </button>
+                  {editorLinearMode && (
+                    <span className="tiny muted" style={{ userSelect: 'none' }}>
+                      Doppeltipp + Ziehen ↔
+                    </span>
+                  )}
+                </div>
+              )}
+              <div className="score-notation-stage" style={editorActive && editorLinearMode ? { position: 'relative' } : undefined}>
+              {editorActive && editorLinearMode && displayMode === 'score' && (
+                <div
+                  aria-hidden="true"
+                  style={{
+                    position: 'sticky',
+                    left: 0,
+                    top: 0,
+                    width: 44,
+                    marginRight: -44,
+                    zIndex: 14,
+                    pointerEvents: 'none',
+                    display: 'inline-flex',
+                    flexDirection: 'column',
+                    justifyContent: 'space-around',
+                    alignItems: 'center',
+                    alignSelf: 'stretch',
+                    minHeight: 160,
+                    background: 'linear-gradient(90deg, rgba(255,255,255,0.82) 60%, rgba(255,255,255,0) 100%)',
+                    backdropFilter: 'blur(3px)',
+                    color: 'rgba(15,23,42,0.48)',
+                    fontSize: 30,
+                    lineHeight: 1,
+                    float: 'left',
+                  }}
+                >
+                  <span>𝄞</span>
+                  {staffTracks.length >= 2 && <span>𝄢</span>}
+                  {editorKeyFifths !== 0 && (
+                    <span style={{ fontSize: 12, fontWeight: 700, fontFamily: 'Georgia, serif' }}>
+                      {editorKeyFifths > 0 ? `${editorKeyFifths}♯` : `${Math.abs(editorKeyFifths)}♭`}
+                    </span>
+                  )}
+                </div>
+              )}
               <div
                 ref={containerRef}
                 className="osmd-container clickable-score"
@@ -5151,6 +5256,27 @@ export const ScorePreview: React.FC<ScorePreviewProps> = ({
                   onApplyXmlBatch={applyXmlBatch}
                   onUndo={handleUndoEditor}
                   onRedo={handleRedoEditor}
+                  canUndo={editorUndoStack.length > 0}
+                  pendingUndoHandlerRef={pendingUndoHandlerRef}
+                  linearMode={editorActive && editorLinearMode}
+                  hairpins={scoreHairpins}
+                  dynamics={scoreDynamics}
+                  onUpdateHairpin={(startMeasure, type, patch) => {
+                    const cur = editedXml ?? rawXmlRef.current;
+                    if (cur) applyXmlEdit(updateScoreHairpin(cur, startMeasure, type, patch));
+                  }}
+                  onDeleteHairpin={(startMeasure, type) => {
+                    const cur = editedXml ?? rawXmlRef.current;
+                    if (cur) applyXmlEdit(deleteScoreHairpin(cur, startMeasure, type));
+                  }}
+                  onMoveDynamic={(fromM, val, toM, dirIdx) => {
+                    const cur = editedXml ?? rawXmlRef.current;
+                    if (cur) applyXmlEdit(moveScoreDynamic(cur, fromM, val, toM, undefined, dirIdx));
+                  }}
+                  onDeleteDynamic={(mNum, val, dirIdx) => {
+                    const cur = editedXml ?? rawXmlRef.current;
+                    if (cur) applyXmlEdit(deleteScoreDynamic(cur, mNum, val, dirIdx));
+                  }}
                   scrollContainerRef={scoreScrollRef}
                   onAccidentalConsumed={() => {
                     if (!editorAccidentalPinned) setEditorAccidental(null);
@@ -6665,7 +6791,32 @@ export const ScorePreview: React.FC<ScorePreviewProps> = ({
               </button>
             </div>
           </div>
+          {/* Classic Engraved Preview */}
+          {(() => {
+            const parsedPrev = parseChordSymbolText(chordDraft);
+            return (
+              <div
+                style={{
+                  textAlign: 'center',
+                  fontFamily: 'Georgia, "Times New Roman", serif',
+                  fontSize: 22,
+                  fontWeight: 700,
+                  padding: '4px 8px',
+                  marginBottom: 6,
+                  borderRadius: 8,
+                  background: 'rgba(15,23,42,0.06)',
+                  color: parsedPrev ? '#0f172a' : '#ef4444',
+                  letterSpacing: '0.02em',
+                }}
+              >
+                {parsedPrev ? parsedPrev.displayText : `${chordDraft || '—'} ?`}
+              </div>
+            );
+          })()}
+
+          {/* 1. Grundton */}
           <div className="ned-chip-row" style={{ marginBottom: 4 }}>
+            <span className="tiny muted" style={{ minWidth: 38 }}>Root</span>
             {['C', 'D', 'E', 'F', 'G', 'A', 'B'].map((r) => (
               <button
                 key={r}
@@ -6673,7 +6824,7 @@ export const ScorePreview: React.FC<ScorePreviewProps> = ({
                 className={`ned-chip ${chordRoot === r ? 'is-active' : ''}`}
                 onClick={() => {
                   setChordRoot(r);
-                  setChordDraft(`${r}${chordAcc}${chordQual}${chordBass ? `/${chordBass}` : ''}`);
+                  setChordDraft(composeChordSymbol({ root: r, acc: chordAcc, triad: chordTriad, ext: chordExt, alts: chordAlts, bassRoot: chordBassRoot, bassAcc: chordBassAcc }));
                 }}
               >
                 {r}
@@ -6686,28 +6837,141 @@ export const ScorePreview: React.FC<ScorePreviewProps> = ({
                 className={`ned-chip ${chordAcc === ac ? 'is-active' : ''}`}
                 onClick={() => {
                   setChordAcc(ac);
-                  setChordDraft(`${chordRoot}${ac}${chordQual}${chordBass ? `/${chordBass}` : ''}`);
+                  setChordDraft(composeChordSymbol({ root: chordRoot, acc: ac, triad: chordTriad, ext: chordExt, alts: chordAlts, bassRoot: chordBassRoot, bassAcc: chordBassAcc }));
                 }}
               >
                 {ac === '' ? '♮' : ac === '#' ? '♯' : '♭'}
               </button>
             ))}
           </div>
-          <div className="ned-chip-row" style={{ marginBottom: 6 }}>
-            {['', 'm', '7', 'maj7', 'm7', 'dim', 'm7b5', 'aug', 'sus4', 'add9', '9', '13'].map((q) => (
+
+          {/* 2. Dreiklang / Charakter */}
+          <div className="ned-chip-row" style={{ marginBottom: 4 }}>
+            <span className="tiny muted" style={{ minWidth: 38 }}>Typ</span>
+            {(
+              [
+                ['', 'Dur'],
+                ['m', 'm'],
+                ['dim', '°'],
+                ['aug', '+'],
+                ['sus2', 'sus2'],
+                ['sus4', 'sus4'],
+                ['5', '5'],
+              ] as const
+            ).map(([val, lbl]) => (
               <button
-                key={q || 'maj'}
+                key={val || 'dur'}
                 type="button"
-                className={`ned-chip ${chordQual === q ? 'is-active' : ''}`}
+                className={`ned-chip ${chordTriad === val ? 'is-active' : ''}`}
                 onClick={() => {
-                  setChordQual(q);
-                  setChordDraft(`${chordRoot}${chordAcc}${q}${chordBass ? `/${chordBass}` : ''}`);
+                  setChordTriad(val);
+                  setChordDraft(composeChordSymbol({ root: chordRoot, acc: chordAcc, triad: val, ext: chordExt, alts: chordAlts, bassRoot: chordBassRoot, bassAcc: chordBassAcc }));
                 }}
               >
-                {q || 'maj'}
+                {lbl}
               </button>
             ))}
           </div>
+
+          {/* 3. Erweiterung (inkl. 11, Δ9, Δ11, Δ13, 6/9, add11) */}
+          <div className="ned-chip-row" style={{ marginBottom: 4 }}>
+            <span className="tiny muted" style={{ minWidth: 38 }}>Erw.</span>
+            {(
+              [
+                ['', '—'],
+                ['6', '6'],
+                ['6/9', '6/9'],
+                ['7', '7'],
+                ['maj7', 'Δ7'],
+                ['9', '9'],
+                ['maj9', 'Δ9'],
+                ['11', '11'],
+                ['maj11', 'Δ11'],
+                ['13', '13'],
+                ['maj13', 'Δ13'],
+                ['add9', 'add9'],
+                ['add11', 'add11'],
+              ] as const
+            ).map(([val, lbl]) => (
+              <button
+                key={val || 'none'}
+                type="button"
+                className={`ned-chip ${chordExt === val ? 'is-active' : ''}`}
+                onClick={() => {
+                  setChordExt(val);
+                  setChordDraft(composeChordSymbol({ root: chordRoot, acc: chordAcc, triad: chordTriad, ext: val, alts: chordAlts, bassRoot: chordBassRoot, bassAcc: chordBassAcc }));
+                }}
+              >
+                {lbl}
+              </button>
+            ))}
+          </div>
+
+          {/* 4. Alterationen (frei kombinierbar) */}
+          <div className="ned-chip-row" style={{ marginBottom: 4 }}>
+            <span className="tiny muted" style={{ minWidth: 38 }}>Alt.</span>
+            {['b5', '#5', 'b9', '#9', '#11', 'b13', 'alt'].map((alt) => {
+              const active = chordAlts.includes(alt);
+              return (
+                <button
+                  key={alt}
+                  type="button"
+                  className={`ned-chip ${active ? 'is-active' : ''}`}
+                  onClick={() => {
+                    const nextAlts = active
+                      ? chordAlts.filter((a) => a !== alt)
+                      : [...chordAlts, alt];
+                    setChordAlts(nextAlts);
+                    setChordDraft(composeChordSymbol({ root: chordRoot, acc: chordAcc, triad: chordTriad, ext: chordExt, alts: nextAlts, bassRoot: chordBassRoot, bassAcc: chordBassAcc }));
+                  }}
+                >
+                  {alt.replace('#', '♯').replace('b', '♭')}
+                </button>
+              );
+            })}
+          </div>
+
+          {/* 5. Slash-Bass */}
+          <div className="ned-chip-row" style={{ marginBottom: 6 }}>
+            <span className="tiny muted" style={{ minWidth: 38 }}>Bass</span>
+            <button
+              type="button"
+              className={`ned-chip ${chordBassRoot === '' ? 'is-active' : ''}`}
+              onClick={() => {
+                setChordBassRoot('');
+                setChordDraft(composeChordSymbol({ root: chordRoot, acc: chordAcc, triad: chordTriad, ext: chordExt, alts: chordAlts, bassRoot: '', bassAcc: chordBassAcc }));
+              }}
+            >
+              —
+            </button>
+            {['C', 'D', 'E', 'F', 'G', 'A', 'B'].map((br) => (
+              <button
+                key={br}
+                type="button"
+                className={`ned-chip ${chordBassRoot === br ? 'is-active' : ''}`}
+                onClick={() => {
+                  setChordBassRoot(br);
+                  setChordDraft(composeChordSymbol({ root: chordRoot, acc: chordAcc, triad: chordTriad, ext: chordExt, alts: chordAlts, bassRoot: br, bassAcc: chordBassAcc }));
+                }}
+              >
+                {br}
+              </button>
+            ))}
+            {(['', '#', 'b'] as const).map((bac) => (
+              <button
+                key={`b-${bac || 'nat'}`}
+                type="button"
+                className={`ned-chip ${chordBassAcc === bac ? 'is-active' : ''}`}
+                onClick={() => {
+                  setChordBassAcc(bac);
+                  setChordDraft(composeChordSymbol({ root: chordRoot, acc: chordAcc, triad: chordTriad, ext: chordExt, alts: chordAlts, bassRoot: chordBassRoot, bassAcc: bac }));
+                }}
+              >
+                {bac === '' ? '♮' : bac === '#' ? '♯' : '♭'}
+              </button>
+            ))}
+          </div>
+
           <div className="row gap-1">
             <input
               type="text"
@@ -6721,21 +6985,9 @@ export const ScorePreview: React.FC<ScorePreviewProps> = ({
                   }
                 }
               }}
-              placeholder="z. B. F#m7b5/C (Stift/Tastatur)"
+              placeholder="z. B. F♯m11(♭5)/C"
               className="compact-tool-select"
-              style={{ flex: 1, fontSize: 13 }}
-            />
-            <input
-              type="text"
-              value={chordBass}
-              onChange={(e) => {
-                const b = e.target.value.trim();
-                setChordBass(b);
-                setChordDraft(`${chordRoot}${chordAcc}${chordQual}${b ? `/${b}` : ''}`);
-              }}
-              placeholder="/Bass"
-              className="compact-tool-select"
-              style={{ width: 58, fontSize: 12 }}
+              style={{ flex: 1, fontSize: 13, fontFamily: 'Georgia, serif' }}
             />
             <button
               type="button"
