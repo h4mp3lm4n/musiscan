@@ -68,6 +68,7 @@ import {
   insertNoteSmart,
   listScoreHairpins,
   repairBrokenMusicXml,
+  repairBrokenMusicXmlDoc,
   resizeScoreHairpin,
   setMeasureBarlineRepeat,
   setMeasureClef,
@@ -348,6 +349,7 @@ interface ScorePreviewProps {
   projectSubtitle?: string;
   musicXmlUrl: string | null;
   midiUrl: string | null;
+  isProjectLoading?: boolean;
   originalPages: OriginalPageAsset[];
   cacheKey: string;
   lang?: UiLanguage;
@@ -381,9 +383,10 @@ function formatTime(sec: number): string {
  */
 function sanitizeScoreXml(xmlText: string): string {
   try {
-    const repaired = repairBrokenMusicXml(xmlText);
-    const doc = new DOMParser().parseFromString(repaired, 'application/xml');
-    let modified = repaired !== xmlText;
+    const cleaned = xmlText.replace(/[\x00-\x08\x0B\x0C\x0E-\x1F]/g, '');
+    const doc = new DOMParser().parseFromString(cleaned, 'application/xml');
+    if (doc.getElementsByTagName('parsererror').length > 0) return xmlText;
+    let modified = cleaned !== xmlText || repairBrokenMusicXmlDoc(doc);
     const parts = Array.from(doc.getElementsByTagName('part'));
     for (const part of parts) {
       const repeats = Array.from(part.getElementsByTagName('repeat'));
@@ -633,6 +636,7 @@ export const ScorePreview: React.FC<ScorePreviewProps> = ({
   projectSubtitle,
   musicXmlUrl,
   midiUrl: _midiUrl,
+  isProjectLoading = false,
   originalPages,
   cacheKey,
   lang = 'de',
@@ -660,6 +664,7 @@ export const ScorePreview: React.FC<ScorePreviewProps> = ({
   const stepsRef = useRef<PlaybackStep[]>([]);
   const totalBeatsRef = useRef<number>(0);
   const rawXmlRef = useRef<string | null>(null);
+  const renderSeqRef = useRef<number>(0);
   const beatsPerMeasureRef = useRef<number>(4);
 
   // Audio engines
@@ -1032,11 +1037,22 @@ export const ScorePreview: React.FC<ScorePreviewProps> = ({
     setMeasureBoxes(projectId ? scoreLibraryStore.getMeasureBoxes(projectId) : []);
   }, [projectId, cacheKey]);
 
-  // Automatically compute & repair visual barline measureBoxes when missing OR stale (e.g. Chopin Row 1 mismatch)
+  // Lazy per-page visual barline measureBox detection (ONLY in scan/split mode, never during editing)
   useEffect(() => {
-    if (totalMeasures <= 0 || originalPages.length === 0 || !rawXmlRef.current) {
+    if (
+      displayMode === 'score' ||
+      editorActive ||
+      isProjectLoading ||
+      totalMeasures <= 0 ||
+      originalPages.length === 0 ||
+      !rawXmlRef.current
+    ) {
       return;
     }
+    const pIdx = Math.max(0, Math.min(originalPages.length - 1, scanPageIdx));
+    const pageAsset = originalPages[pIdx];
+    if (!pageAsset?.url) return;
+
     const xmlStr = rawXmlRef.current;
     const sysBreaks: number[] = [];
     const mWeights: number[] = [];
@@ -1058,70 +1074,72 @@ export const ScorePreview: React.FC<ScorePreviewProps> = ({
       mWeights.push(Math.max(0.35, Math.min(2.2, Math.sqrt(Math.max(4, durSum) / 24))));
     }
 
-    // Check if already cached measureBoxes match expected measure count & Row 1 break count
-    if (measureBoxes.length === totalMeasures) {
-      const expectedRow0 =
-        sysBreaks.length >= 2 && sysBreaks[0] === 1 ? sysBreaks[1] - 1 : 0;
-      if (expectedRow0 > 0 && measureBoxes.length > expectedRow0) {
-        const sameRowAsM1 = measureBoxes.filter(
-          (b) => b.pageIdx === 0 && Math.abs(b.y0 - measureBoxes[0].y0) < 0.045
-        ).length;
-        if (sameRowAsM1 === expectedRow0) {
+    const pageCount = originalPages.length;
+    const perPage = Math.ceil(totalMeasures / pageCount);
+    const mStart = pIdx * perPage + 1;
+    const mEnd = Math.min(totalMeasures, (pIdx + 1) * perPage);
+    const countForPage = Math.max(0, mEnd - mStart + 1);
+    if (countForPage === 0) return;
+
+    const existingForPage = measureBoxes.filter((b) => b.pageIdx === pIdx);
+    if (existingForPage.length === countForPage) {
+      if (pIdx === 0) {
+        const expectedRow0 =
+          sysBreaks.length >= 2 && sysBreaks[0] === 1 ? sysBreaks[1] - 1 : 0;
+        if (expectedRow0 > 0 && existingForPage.length > expectedRow0) {
+          const sameRowAsM1 = existingForPage.filter(
+            (b) => Math.abs(b.y0 - existingForPage[0].y0) < 0.045
+          ).length;
+          if (sameRowAsM1 === expectedRow0) return;
+        } else {
           return;
         }
       } else {
         return;
       }
     }
-    let cancelled = false;
 
-    const run = async () => {
-      try {
-        const allBoxes: ScoreMeasureBox[] = [];
-        const pageCount = originalPages.length;
-        const perPage = Math.ceil(totalMeasures / pageCount);
-        for (let pIdx = 0; pIdx < pageCount; pIdx++) {
-          const mStart = pIdx * perPage + 1;
-          const mEnd = Math.min(totalMeasures, (pIdx + 1) * perPage);
-          const countForPage = Math.max(0, mEnd - mStart + 1);
-          if (countForPage === 0) break;
+    let cancelled = false;
+    const timer = window.setTimeout(() => {
+      void (async () => {
+        try {
           const pageBreaks = sysBreaks
             .filter((b) => b >= mStart && b <= mEnd)
             .map((b) => b - mStart + 1);
           const pageWeights = mWeights.slice(mStart - 1, mEnd);
           const detected = await detectVisualMeasureBoxesFromImage(
-            originalPages[pIdx].url,
+            pageAsset.url,
             countForPage,
             pageBreaks.length > 0 ? pageBreaks : undefined,
             pageWeights.length === countForPage ? pageWeights : undefined
           );
-          if (cancelled) return;
-          for (const b of detected) {
-            allBoxes.push({
-              pageIdx: pIdx,
-              measure: mStart + b.measure - 1,
-              x0: b.x0,
-              y0: b.y0,
-              x1: b.x1,
-              y1: b.y1,
-            });
-          }
+          if (cancelled || detected.length === 0) return;
+          const mapped: ScoreMeasureBox[] = detected.map((b) => ({
+            pageIdx: pIdx,
+            measure: mStart + b.measure - 1,
+            x0: b.x0,
+            y0: b.y0,
+            x1: b.x1,
+            y1: b.y1,
+          }));
+          setMeasureBoxes((prev) => {
+            const next = [...prev.filter((b) => b.pageIdx !== pIdx), ...mapped];
+            if (projectId) {
+              scoreLibraryStore.saveMeasureBoxes(projectId, next);
+            }
+            return next;
+          });
+        } catch {
+          // graceful fallback handled by activeScanMeasureBox
         }
-        if (!cancelled && allBoxes.length > 0) {
-          setMeasureBoxes(allBoxes);
-          if (projectId) {
-            scoreLibraryStore.saveMeasureBoxes(projectId, allBoxes);
-          }
-        }
-      } catch {
-        // graceful fallback handled by activeScanMeasureBox
-      }
-    };
-    void run();
+      })();
+    }, 0);
+
     return () => {
       cancelled = true;
+      window.clearTimeout(timer);
     };
-  }, [measureBoxes.length, originalPages, projectId, totalMeasures, displayMode]);
+  }, [displayMode, editorActive, isProjectLoading, scanPageIdx, originalPages, projectId, totalMeasures]);
 
   useEffect(() => {
     return () => {
@@ -1176,6 +1194,10 @@ export const ScorePreview: React.FC<ScorePreviewProps> = ({
     pendingScrollRestoreRef.current = null;
     pendingEditorAnchorRef.current = null;
     osmdNeedsDeferredRenderRef.current = false;
+    renderSeqRef.current++;
+    rawXmlRef.current = null;
+    setError(null);
+    setLoading(false);
     try {
       osmdRef.current?.clear();
     } catch {
@@ -1251,12 +1273,13 @@ export const ScorePreview: React.FC<ScorePreviewProps> = ({
   }, [originalPages.length, scanPageIdx]);
 
   useEffect(() => {
+    if (isProjectLoading) return;
     if (!musicXmlUrl && hasOriginal) {
       setDisplayMode('scan');
     } else if (musicXmlUrl && !hasOriginal) {
       setDisplayMode('score');
     }
-  }, [musicXmlUrl, hasOriginal]);
+  }, [musicXmlUrl, hasOriginal, isProjectLoading]);
 
   // Single clean debounced resize / orientation handler (replaces OSMD's leaking global autoResize listener)
   useEffect(() => {
@@ -1689,6 +1712,7 @@ export const ScorePreview: React.FC<ScorePreviewProps> = ({
   const renderOsmdNowRef = useRef<(() => Promise<void>) | null>(null);
 
   useEffect(() => {
+    const seq = ++renderSeqRef.current;
     const isSameProjectEdit =
       editedXml !== null && lastLoadedProjectIdRef.current === projectId;
     lastLoadedProjectIdRef.current = projectId;
@@ -1720,7 +1744,12 @@ export const ScorePreview: React.FC<ScorePreviewProps> = ({
       stopPlayback(false);
     }
 
-    if (!musicXmlUrl) return;
+    if (!musicXmlUrl) {
+      rawXmlRef.current = null;
+      setError(null);
+      setLoading(false);
+      return;
+    }
 
     let cancelled = false;
 
@@ -1730,8 +1759,8 @@ export const ScorePreview: React.FC<ScorePreviewProps> = ({
           ? musicXmlUrl
           : `${musicXmlUrl}?v=${encodeURIComponent(cacheKey)}`;
         const rawXml = rawXmlInput ?? (await api.fetchText(fetchUrl));
+        if (cancelled || seq !== renderSeqRef.current) return;
         const xmlText = sanitizeScoreXml(rawXml);
-        if (cancelled) return;
         rawXmlRef.current = xmlText;
         const beatsMatch = xmlText.match(/<beats>\s*(\d+)\s*<\/beats>/i);
         beatsPerMeasureRef.current = beatsMatch
@@ -1768,7 +1797,7 @@ export const ScorePreview: React.FC<ScorePreviewProps> = ({
     };
 
     if (displayModeRef.current === 'scan' && (!osmdRef.current || !containerRef.current?.clientWidth)) {
-      void loadTimelineOnly(editedXml ?? undefined);
+      void loadTimelineOnly(isSameProjectEdit && editedXml !== null ? editedXml : undefined);
       return () => {
         cancelled = true;
       };
@@ -1785,14 +1814,22 @@ export const ScorePreview: React.FC<ScorePreviewProps> = ({
 
     const renderScore = async (preservePlayback = isSameProjectEdit) => {
       try {
+        // Yield 1 paint frame on full project switches so the loading spinner renders before heavy OSMD work
+        if (!preservePlayback) {
+          await new Promise<void>((r) =>
+            window.requestAnimationFrame(() => window.setTimeout(r, 0))
+          );
+          if (cancelled || seq !== renderSeqRef.current || !containerRef.current) return;
+        }
         const rawXml =
-          editedXml !== null
+          isSameProjectEdit && editedXml !== null
             ? editedXml
             : await api.fetchText(
                 musicXmlUrl.startsWith('blob:')
                   ? musicXmlUrl
                   : `${musicXmlUrl}?v=${encodeURIComponent(cacheKey)}`
               );
+        if (cancelled || seq !== renderSeqRef.current || !containerRef.current) return;
         const xmlText = sanitizeScoreXml(rawXml);
         rawXmlRef.current = xmlText;
         const beatsMatch = xmlText.match(/<beats>\s*(\d+)\s*<\/beats>/i);
@@ -2106,7 +2143,7 @@ export const ScorePreview: React.FC<ScorePreviewProps> = ({
           containerRef.current.style.minHeight = '';
           containerRef.current.style.minWidth = '';
         }
-        if (!cancelled) {
+        if (!cancelled && seq === renderSeqRef.current) {
           setError(
             err instanceof Error
               ? `Notenvorschau konnte nicht gerendert werden: ${err.message}`
@@ -2114,7 +2151,7 @@ export const ScorePreview: React.FC<ScorePreviewProps> = ({
           );
         }
       } finally {
-        if (!cancelled) setLoading(false);
+        if (!cancelled && seq === renderSeqRef.current) setLoading(false);
       }
     };
 
@@ -2123,7 +2160,7 @@ export const ScorePreview: React.FC<ScorePreviewProps> = ({
     return () => {
       cancelled = true;
     };
-  }, [musicXmlUrl, cacheKey, editedXml]);
+  }, [musicXmlUrl, cacheKey, editedXml, projectId]);
 
   // Seamless switch between MusicXML (score/split) and Vorlage (scan) WITHOUT stopping playback!
   useEffect(() => {
@@ -4674,10 +4711,10 @@ export const ScorePreview: React.FC<ScorePreviewProps> = ({
             ref={scoreScrollRef}
             className={`score-canvas-wrap noble-paper ${displayMode === 'scan' ? 'is-hidden-stage' : ''}`}
           >
-            {loading && (
+            {(loading || isProjectLoading) && (
               <div className="score-overlay">
                 <Loader2 size={28} className="spin" />
-                <span>Notensatz wird gestochen…</span>
+                <span>{isProjectLoading ? 'Projekt wird geladen…' : 'Notensatz wird gestochen…'}</span>
               </div>
             )}
             {error && (

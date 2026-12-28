@@ -38,8 +38,11 @@ const DEFAULT_GENRES = [
   'Chor',
 ];
 
+let dbPromise: Promise<IDBDatabase> | null = null;
+
 function openDb(): Promise<IDBDatabase> {
-  return new Promise((resolve, reject) => {
+  if (dbPromise) return dbPromise;
+  dbPromise = new Promise<IDBDatabase>((resolve, reject) => {
     const req = indexedDB.open(DB_NAME, DB_VERSION);
     req.onupgradeneeded = () => {
       const db = req.result;
@@ -50,9 +53,27 @@ function openDb(): Promise<IDBDatabase> {
         db.createObjectStore(STORE_BLOBS);
       }
     };
-    req.onsuccess = () => resolve(req.result);
-    req.onerror = () => reject(req.error);
+    req.onsuccess = () => {
+      const db = req.result;
+      db.onclose = () => {
+        dbPromise = null;
+      };
+      db.onversionchange = () => {
+        try {
+          db.close();
+        } catch {
+          // ignore
+        }
+        dbPromise = null;
+      };
+      resolve(db);
+    };
+    req.onerror = () => {
+      dbPromise = null;
+      reject(req.error);
+    };
   });
+  return dbPromise;
 }
 
 async function idbGet<T>(storeName: string, key: string): Promise<T | undefined> {
@@ -118,17 +139,38 @@ function uid(len = 10): string {
   return Math.random().toString(36).slice(2, 2 + len);
 }
 
-// Keep lightweight object URL cache for blobs in memory
+// Keep LRU-bounded object URL cache for blobs in memory (protecting the active project from eviction)
+const MAX_BLOB_CACHE_ENTRIES = 48;
+let protectedProjectId: string | null = null;
 const blobUrlCache = new Map<string, string>();
 
+function isProtectedBlobKey(blobKey: string): boolean {
+  return Boolean(protectedProjectId && blobKey.includes(`:${protectedProjectId}`));
+}
+
+function evictBlobCacheIfNeeded(): void {
+  if (blobUrlCache.size <= MAX_BLOB_CACHE_ENTRIES) return;
+  for (const [k, url] of blobUrlCache.entries()) {
+    if (blobUrlCache.size <= MAX_BLOB_CACHE_ENTRIES) break;
+    if (isProtectedBlobKey(k)) continue;
+    URL.revokeObjectURL(url);
+    blobUrlCache.delete(k);
+  }
+}
+
 async function getBlobUrl(blobKey: string): Promise<string | null> {
-  if (blobUrlCache.has(blobKey)) {
-    return blobUrlCache.get(blobKey)!;
+  const cached = blobUrlCache.get(blobKey);
+  if (cached) {
+    // Refresh recency for LRU ordering
+    blobUrlCache.delete(blobKey);
+    blobUrlCache.set(blobKey, cached);
+    return cached;
   }
   const blob = await idbGet<Blob>(STORE_BLOBS, blobKey);
   if (!blob) return null;
   const url = URL.createObjectURL(blob);
   blobUrlCache.set(blobKey, url);
+  evictBlobCacheIfNeeded();
   return url;
 }
 
@@ -785,6 +827,31 @@ export const localStore = {
   },
 
   getPageImageUrl: (projectId: string, pageId: string) => getBlobUrl(`img:${projectId}:${pageId}`),
+  setProtectedProjectId: (projectId: string | null) => {
+    protectedProjectId = projectId;
+    evictBlobCacheIfNeeded();
+  },
+  async getPageImageUrlsBatch(
+    projectId: string,
+    pageIds: string[],
+    chunkSize = 6
+  ): Promise<Record<string, string>> {
+    const out: Record<string, string> = {};
+    const step = Math.max(1, chunkSize);
+    for (let i = 0; i < pageIds.length; i += step) {
+      const slice = pageIds.slice(i, i + step);
+      const entries = await Promise.all(
+        slice.map(async (pid) => {
+          const url = await getBlobUrl(`img:${projectId}:${pid}`);
+          return [pid, url] as const;
+        })
+      );
+      for (const [pid, url] of entries) {
+        if (url) out[pid] = url;
+      }
+    }
+    return out;
+  },
   getPageMusicXmlUrl: (projectId: string, pageId: string) =>
     getBlobUrl(`xml:${projectId}:${pageId}`),
   getPageMidiUrl: (projectId: string, pageId: string) => getBlobUrl(`mid:${projectId}:${pageId}`),

@@ -525,14 +525,16 @@ export const App: React.FC = () => {
   const [selectedPageIds, setSelectedPageIds] = useState<string[]>([]);
   const bookmarkCsvInputRef = useRef<HTMLInputElement | null>(null);
 
-  // Resolved URLs for active project
+  // Resolved URLs for active project (strictly tagged with projectId to prevent cross-project stale flashes)
   const [pageImageUrls, setPageImageUrls] = useState<Record<string, string>>({});
+  const [pageImageUrlsProjectId, setPageImageUrlsProjectId] = useState<string | null>(null);
   const [activeUrls, setActiveUrls] = useState<{
+    projectId: string | null;
     mergedXml: string | null;
     mergedMidi: string | null;
     pageXml: string | null;
     pageMidi: string | null;
-  }>({ mergedXml: null, mergedMidi: null, pageXml: null, pageMidi: null });
+  }>({ projectId: null, mergedXml: null, mergedMidi: null, pageXml: null, pageMidi: null });
 
   // Library filtering, Setlists & view mode
   const [groupBy, setGroupBy] = useState<GroupByMode>('none');
@@ -977,64 +979,130 @@ export const App: React.FC = () => {
     setSelectedPageIds([]);
   }, [activeProject?.id]);
 
+  const activeProjectId = activeProject?.id ?? null;
+  const activeProjectUpdatedAt = activeProject?.updated_at ?? '';
+  const activeHasMergedXml = Boolean(activeProject?.has_merged_musicxml);
+  const activeHasMergedMidi = Boolean(activeProject?.has_merged_midi);
+  const activePagesSig = useMemo(
+    () =>
+      activeProject
+        ? activeProject.pages
+            .map((p) => `${p.id}:${p.status}:${p.has_musicxml ? 1 : 0}:${p.has_midi ? 1 : 0}`)
+            .join('|')
+        : '',
+    [activeProject]
+  );
+
   useEffect(() => {
     let cancelled = false;
+    const targetProject = activeProject;
     const resolveUrls = async () => {
-      if (!activeProject) {
+      if (!targetProject) {
+        localStore.setProtectedProjectId(null);
         setPageImageUrls({});
-        setActiveUrls({ mergedXml: null, mergedMidi: null, pageXml: null, pageMidi: null });
+        setPageImageUrlsProjectId(null);
+        setActiveUrls({
+          projectId: null,
+          mergedXml: null,
+          mergedMidi: null,
+          pageXml: null,
+          pageMidi: null,
+        });
         return;
       }
 
+      const pid = targetProject.id;
+      localStore.setProtectedProjectId(pid);
+
       if (backendConnected) {
         const imgs: Record<string, string> = {};
-        for (const p of activeProject.pages) {
-          imgs[p.id] = api.pageImageUrl(activeProject.id, p.id);
+        for (const p of targetProject.pages) {
+          imgs[p.id] = api.pageImageUrl(pid, p.id);
         }
         if (cancelled) return;
         setPageImageUrls(imgs);
+        setPageImageUrlsProjectId(pid);
         setActiveUrls({
-          mergedXml: activeProject.has_merged_musicxml
-            ? api.mergedMusicXmlUrl(activeProject.id)
-            : null,
-          mergedMidi: activeProject.has_merged_midi ? api.mergedMidiUrl(activeProject.id) : null,
-          pageXml: selectedPage?.has_musicxml
-            ? api.pageMusicXmlUrl(activeProject.id, selectedPage.id)
-            : null,
-          pageMidi: selectedPage?.has_midi
-            ? api.pageMidiUrl(activeProject.id, selectedPage.id)
-            : null,
+          projectId: pid,
+          mergedXml: targetProject.has_merged_musicxml ? api.mergedMusicXmlUrl(pid) : null,
+          mergedMidi: targetProject.has_merged_midi ? api.mergedMidiUrl(pid) : null,
+          pageXml: selectedPage?.has_musicxml ? api.pageMusicXmlUrl(pid, selectedPage.id) : null,
+          pageMidi: selectedPage?.has_midi ? api.pageMidiUrl(pid, selectedPage.id) : null,
         });
-      } else {
-        const imgs: Record<string, string> = {};
-        for (const p of activeProject.pages) {
-          const u = await localStore.getPageImageUrl(activeProject.id, p.id);
-          if (u) imgs[p.id] = u;
-        }
-        const [mergedXml, mergedMidi, pageXml, pageMidi] = await Promise.all([
-          activeProject.has_merged_musicxml
-            ? localStore.getMergedMusicXmlUrl(activeProject.id)
-            : Promise.resolve(null),
-          activeProject.has_merged_midi
-            ? localStore.getMergedMidiUrl(activeProject.id)
-            : Promise.resolve(null),
-          selectedPage?.has_musicxml
-            ? localStore.getPageMusicXmlUrl(activeProject.id, selectedPage.id)
-            : Promise.resolve(null),
-          selectedPage?.has_midi
-            ? localStore.getPageMidiUrl(activeProject.id, selectedPage.id)
-            : Promise.resolve(null),
-        ]);
+        return;
+      }
+
+      // Phase 1: Resolve MusicXML, MIDI, and ONLY immediate visible page(s) in parallel for instant open
+      const allPageIds = targetProject.pages.map((p) => p.id);
+      const priorityIds = Array.from(
+        new Set(
+          [
+            targetProject.pages[
+              Math.min(practiceStartPageIdx, Math.max(0, targetProject.pages.length - 1))
+            ]?.id,
+            targetProject.pages[0]?.id,
+            selectedPage?.id,
+          ].filter((id): id is string => Boolean(id))
+        )
+      );
+      const prioritySet = new Set(priorityIds);
+      const restIds = allPageIds.filter((id) => !prioritySet.has(id));
+
+      const [mergedXml, mergedMidi, pageXml, pageMidi, initialImgs] = await Promise.all([
+        targetProject.has_merged_musicxml
+          ? localStore.getMergedMusicXmlUrl(pid)
+          : Promise.resolve(null),
+        targetProject.has_merged_midi
+          ? localStore.getMergedMidiUrl(pid)
+          : Promise.resolve(null),
+        selectedPage?.has_musicxml
+          ? localStore.getPageMusicXmlUrl(pid, selectedPage.id)
+          : Promise.resolve(null),
+        selectedPage?.has_midi
+          ? localStore.getPageMidiUrl(pid, selectedPage.id)
+          : Promise.resolve(null),
+        priorityIds.length > 0
+          ? localStore.getPageImageUrlsBatch(pid, priorityIds, 4)
+          : Promise.resolve({} as Record<string, string>),
+      ]);
+      if (cancelled) return;
+
+      setPageImageUrls(initialImgs);
+      setPageImageUrlsProjectId(pid);
+      setActiveUrls({
+        projectId: pid,
+        mergedXml,
+        mergedMidi,
+        pageXml,
+        pageMidi,
+      });
+
+      // Phase 2: Progressively load remaining scan pages in parallel chunks without blocking UI
+      const chunkSize = 6;
+      for (let i = 0; i < restIds.length; i += chunkSize) {
         if (cancelled) return;
-        setPageImageUrls(imgs);
-        setActiveUrls({ mergedXml, mergedMidi, pageXml, pageMidi });
+        const slice = restIds.slice(i, i + chunkSize);
+        const batch = await localStore.getPageImageUrlsBatch(pid, slice, chunkSize);
+        if (cancelled) return;
+        if (Object.keys(batch).length > 0) {
+          setPageImageUrls((prev) => ({ ...prev, ...batch }));
+        }
       }
     };
     void resolveUrls();
     return () => {
       cancelled = true;
     };
-  }, [activeProject, selectedPage?.id, backendConnected]);
+  }, [
+    activeProjectId,
+    activeProjectUpdatedAt,
+    activeHasMergedXml,
+    activeHasMergedMidi,
+    activePagesSig,
+    selectedPage?.id,
+    practiceStartPageIdx,
+    backendConnected,
+  ]);
 
   const handleSaveBackendUrl = (e: React.FormEvent) => {
     e.preventDefault();
@@ -2993,8 +3061,13 @@ export const App: React.FC = () => {
     setActiveOverlay(overlay);
   };
 
+  const isUrlsReadyForActive =
+    !activeProject || activeUrls.projectId === activeProject.id;
+  const activeMergedXmlUrl = isUrlsReadyForActive ? activeUrls.mergedXml : null;
+  const activeMergedMidiUrl = isUrlsReadyForActive ? activeUrls.mergedMidi : null;
+
   const originalPages: OriginalPageAsset[] = useMemo(() => {
-    if (!activeProject) return [];
+    if (!activeProject || pageImageUrlsProjectId !== activeProject.id) return [];
     return activeProject.pages
       .map((p) => ({
         id: p.id,
@@ -3002,7 +3075,7 @@ export const App: React.FC = () => {
         filename: p.filename,
       }))
       .filter((p) => !!p.url);
-  }, [activeProject, pageImageUrls]);
+  }, [activeProject, pageImageUrls, pageImageUrlsProjectId]);
 
   const openLightboxAt = (idx: number) => {
     setLightboxZoom(1.0);
@@ -3073,7 +3146,11 @@ export const App: React.FC = () => {
 
       {/* ==================== PRIMARY SHEET-FIRST STAGE ==================== */}
       <main className="practice-shell">
-        {activeProject && (activeUrls.mergedXml || originalPages.length > 0) ? (
+        {activeProject &&
+        (activeProject.has_merged_musicxml ||
+          activeProject.pages.length > 0 ||
+          activeMergedXmlUrl ||
+          originalPages.length > 0) ? (
           <ScorePreview
             projectId={activeProject.id}
             title={
@@ -3084,8 +3161,9 @@ export const App: React.FC = () => {
             projectName={activeProject.name}
             projectComposer={activeProject.artist || undefined}
             projectSubtitle={activeProject.genre || undefined}
-            musicXmlUrl={activeUrls.mergedXml}
-            midiUrl={activeUrls.mergedMidi}
+            musicXmlUrl={activeMergedXmlUrl}
+            midiUrl={activeMergedMidiUrl}
+            isProjectLoading={!isUrlsReadyForActive}
             originalPages={originalPages}
             initialScanPageIdx={practiceStartPageIdx}
             cacheKey={`${activeProject.updated_at}-practice`}
@@ -5265,7 +5343,7 @@ export const App: React.FC = () => {
                       <Info size={15} className="text-sky" />
                       <strong>{t(uiPrefs.lang, 'sys.aboutLicenses')}</strong>
                     </span>
-                    <span className="badge">v0.9.19</span>
+                    <span className="badge">v0.9.20</span>
                   </summary>
                   <div className="licenses-body">
                     <p className="tiny muted">

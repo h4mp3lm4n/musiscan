@@ -4212,18 +4212,13 @@ export function createBlankMusicXml(spec: BlankScoreSpec): string {
 }
 
 /**
- * Repairs common structural MusicXML defects (orphaned `<chord/>` tags, invalid/zero durations,
- * missing `<type>`, empty expected staves, mismatched `<backup>` durations) so the score can
- * always be loaded and edited without becoming unrecoverable.
+ * In-place DOM repair for common structural MusicXML defects (orphaned `<chord/>` tags,
+ * invalid/zero durations, missing `<type>`, empty expected staves, mismatched `<backup>` durations).
+ * Returns `true` if the DOM was modified.
  */
-export function repairBrokenMusicXml(xml: string): string {
-  if (!xml || !xml.trim()) return xml;
-  const cleaned = xml.replace(/[\x00-\x08\x0B\x0C\x0E-\x1F]/g, '');
-  const doc = parseXmlDoc(cleaned);
-  if (!doc) return xml;
-
+export function repairBrokenMusicXmlDoc(doc: Document): boolean {
   const validTypes = new Set<string>(['whole', 'half', 'quarter', 'eighth', '16th', '32nd', '64th', '128th', 'breve', 'long']);
-  let modified = cleaned !== xml;
+  let modified = false;
 
   const parts = Array.from(doc.getElementsByTagName('part'));
   for (const part of parts) {
@@ -4364,6 +4359,20 @@ export function repairBrokenMusicXml(xml: string): string {
     }
   }
 
+  return modified;
+}
+
+/**
+ * Repairs common structural MusicXML defects (orphaned `<chord/>` tags, invalid/zero durations,
+ * missing `<type>`, empty expected staves, mismatched `<backup>` durations) so the score can
+ * always be loaded and edited without becoming unrecoverable.
+ */
+export function repairBrokenMusicXml(xml: string): string {
+  if (!xml || !xml.trim()) return xml;
+  const cleaned = xml.replace(/[\x00-\x08\x0B\x0C\x0E-\x1F]/g, '');
+  const doc = parseXmlDoc(cleaned);
+  if (!doc) return xml;
+  const modified = repairBrokenMusicXmlDoc(doc) || cleaned !== xml;
   return modified ? serializeXmlDoc(doc) : xml;
 }
 
