@@ -11,6 +11,9 @@ interface KeyboardRollProps {
   midiInNotes: number[];
   onKeyPress?: (midi: number) => void;
   onClose: () => void;
+  stepInputAvailable?: boolean;
+  stepInputActive?: boolean;
+  onToggleStepInput?: () => void;
 }
 
 const BLACK_SEMITONES = new Set([1, 3, 6, 8, 10]);
@@ -20,6 +23,9 @@ export const KeyboardRoll: React.FC<KeyboardRollProps> = ({
   midiInNotes,
   onKeyPress,
   onClose,
+  stepInputAvailable = false,
+  stepInputActive = false,
+  onToggleStepInput,
 }) => {
   const [keyScale, setKeyScale] = useState(1.25);
 
@@ -84,6 +90,16 @@ export const KeyboardRoll: React.FC<KeyboardRollProps> = ({
           </span>
         </div>
         <div className="row gap-1">
+          {stepInputAvailable && onToggleStepInput && (
+            <button
+              type="button"
+              className={`sec-pill-btn${stepInputActive ? ' is-accent' : ''}`}
+              onClick={onToggleStepInput}
+              title="Taste drücken, um Note direkt in den aktiven Takt einzufügen"
+            >
+              {stepInputActive ? 'Step-Input: Ein' : 'Step-Input'}
+            </button>
+          )}
           <button
             type="button"
             className="btn-icon"

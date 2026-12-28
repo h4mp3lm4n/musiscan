@@ -110,6 +110,7 @@ export interface NotationEditorBarProps {
   onAddMeasure: () => void;
   onDeleteMeasure: () => void;
   onDockPlacementChange?: (placement: EditorDockPlacement) => void;
+  dimmed?: boolean;
 }
 
 const NOTE_GLYPHS: Record<EditorDuration, string> = {
@@ -289,6 +290,7 @@ export const NotationEditorBar: React.FC<NotationEditorBarProps> = ({
   onAddMeasure,
   onDeleteMeasure,
   onDockPlacementChange,
+  dimmed = false,
 }) => {
   const [dock, setDock] = useState<EditorDockPlacement>(loadDockPlacement);
   const [floatPos, setFloatPos] = useState<{ x: number; y: number }>(loadFloatPos);
@@ -525,7 +527,7 @@ export const NotationEditorBar: React.FC<NotationEditorBarProps> = ({
   return (
     <>
       <div
-        className={`ned-rail-anchor dock-${dock}${chromeHidden ? ' chrome-hidden' : ''}`}
+        className={`ned-rail-anchor dock-${dock}${chromeHidden ? ' chrome-hidden' : ''}${dimmed ? ' is-dimmed' : ''}`}
         style={anchorStyle}
         role="toolbar"
         aria-label={t(lang, 'editor.title')}

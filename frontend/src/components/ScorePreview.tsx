@@ -65,6 +65,7 @@ import {
   insertBlankMeasureAfter,
   insertMeasureDirection,
   insertMultiMeasureHairpin,
+  insertNoteSmart,
   listScoreHairpins,
   repairBrokenMusicXml,
   resizeScoreHairpin,
@@ -781,6 +782,10 @@ export const ScorePreview: React.FC<ScorePreviewProps> = ({
   const [editorTripletMode, setEditorTripletMode] = useState(false);
   const [editorAccidental, setEditorAccidental] = useState<EditorAccidental>(null);
   const [editorAccidentalPinned, setEditorAccidentalPinned] = useState(false);
+  const [editorDrawingActive, setEditorDrawingActive] = useState(false);
+  const [writingFocusActive, setWritingFocusActive] = useState(false);
+  const writingFocusPrevZoomRef = useRef<number | null>(null);
+  const [keyboardStepInput, setKeyboardStepInput] = useState(false);
   const [practiceExactOctave, setPracticeExactOctave] = useState(false);
   const pendingScrollRestoreRef = useRef<{ top: number; left: number } | null>(null);
   const editorTargetMeasureRef = useRef<number>(1);
@@ -3819,9 +3824,105 @@ export const ScorePreview: React.FC<ScorePreviewProps> = ({
     }
   };
 
+  const handleRequestZoomFocus = useCallback(
+    (targetZoom: number | null, centerPoint?: { x: number; y: number }) => {
+      if (targetZoom === null) {
+        const restore = writingFocusPrevZoomRef.current;
+        writingFocusPrevZoomRef.current = null;
+        setWritingFocusActive(false);
+        if (restore !== null) {
+          setZoomMode('manual');
+          setZoom(restore);
+        }
+        return;
+      }
+      const prevZoom = zoomRef.current;
+      if (writingFocusPrevZoomRef.current === null) {
+        writingFocusPrevZoomRef.current = prevZoom;
+      }
+      const nextZoom = Math.max(prevZoom, targetZoom);
+      const ratio = prevZoom > 0 ? nextZoom / prevZoom : 1;
+      setWritingFocusActive(true);
+      setZoomMode('manual');
+      setZoom(nextZoom);
+      if (centerPoint && scoreScrollRef.current) {
+        const sc = scoreScrollRef.current;
+        window.requestAnimationFrame(() => {
+          window.requestAnimationFrame(() => {
+            sc.scrollLeft = Math.max(0, centerPoint.x * ratio - sc.clientWidth / 2);
+            sc.scrollTop = Math.max(0, centerPoint.y * ratio - sc.clientHeight / 2);
+          });
+        });
+      }
+    },
+    []
+  );
+
+  const handleKeyboardRollKeyPress = useCallback(
+    (midi: number) => {
+      playPreviewMidiKey(midi);
+      if (!editorActive || displayMode !== 'score' || !keyboardStepInput) return;
+      const cur = editedXml ?? rawXmlRef.current;
+      if (!cur) return;
+      const pitchMap: Array<{ step: string; alter: EditorAccidental }> = [
+        { step: 'C', alter: 0 },
+        { step: 'C', alter: 1 },
+        { step: 'D', alter: 0 },
+        { step: 'D', alter: 1 },
+        { step: 'E', alter: 0 },
+        { step: 'F', alter: 0 },
+        { step: 'F', alter: 1 },
+        { step: 'G', alter: 0 },
+        { step: 'G', alter: 1 },
+        { step: 'A', alter: 0 },
+        { step: 'A', alter: 1 },
+        { step: 'B', alter: 0 },
+      ];
+      const semi = ((midi % 12) + 12) % 12;
+      const octave = Math.floor(midi / 12) - 1;
+      const p = pitchMap[semi];
+      const nextXml = insertNoteSmart(cur, editorTargetMeasureRef.current, {
+        staff: editorTargetStaff,
+        step: p.step,
+        octave,
+        alter: p.alter === 0 ? null : p.alter,
+        durationType: editorDur,
+        dots: editorDots,
+        isRest: false,
+        isTriplet: editorTripletMode,
+        placementKind: 'single',
+      });
+      if (nextXml !== cur) {
+        applyXmlEdit(nextXml, { measureNumber: editorTargetMeasureRef.current });
+      }
+    },
+    [
+      displayMode,
+      editedXml,
+      editorActive,
+      editorDots,
+      editorDur,
+      editorTargetStaff,
+      editorTripletMode,
+      keyboardStepInput,
+      playPreviewMidiKey,
+    ]
+  );
+
   const handleCloseEditor = () => {
     if (editorDirty && !window.confirm('Ungespeicherte Noten-Änderungen verwerfen?')) {
       return;
+    }
+    setEditorDrawingActive(false);
+    setKeyboardStepInput(false);
+    if (writingFocusActive) {
+      const restore = writingFocusPrevZoomRef.current;
+      writingFocusPrevZoomRef.current = null;
+      setWritingFocusActive(false);
+      if (restore !== null) {
+        setZoomMode('manual');
+        setZoom(restore);
+      }
     }
     if (editorDirty) {
       setEditedXml(null);
@@ -4715,6 +4816,9 @@ export const ScorePreview: React.FC<ScorePreviewProps> = ({
                     }
                   }}
                   onPreviewMidi={playPreviewMidiKey}
+                  onDrawingActiveChange={setEditorDrawingActive}
+                  onRequestZoomFocus={handleRequestZoomFocus}
+                  writingFocusActive={writingFocusActive}
                 />
               )}
               {pitchEvalHistory.length > 0 && (
@@ -5913,6 +6017,7 @@ export const ScorePreview: React.FC<ScorePreviewProps> = ({
         <NotationEditorBar
           lang={lang}
           chromeHidden={chromeHidden}
+          dimmed={editorDrawingActive}
           mode={editorMode}
           onModeChange={setEditorMode}
           duration={editorDur}
@@ -6569,8 +6674,11 @@ export const ScorePreview: React.FC<ScorePreviewProps> = ({
         <KeyboardRoll
           playbackNotes={activePlaybackNotes}
           midiInNotes={activeMidiInNotes}
-          onKeyPress={playPreviewMidiKey}
+          onKeyPress={handleKeyboardRollKeyPress}
           onClose={() => setShowKeyboardRoll(false)}
+          stepInputAvailable={editorActive && displayMode === 'score'}
+          stepInputActive={keyboardStepInput}
+          onToggleStepInput={() => setKeyboardStepInput((v) => !v)}
         />
       )}
 

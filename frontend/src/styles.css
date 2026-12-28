@@ -4461,6 +4461,15 @@ html[data-theme-tone='light'] .studio-sheet-modal {
   z-index: 48;
   display: flex;
   pointer-events: none;
+  transition: opacity 140ms ease;
+}
+
+.ned-rail-anchor.is-dimmed {
+  opacity: 0.18;
+}
+
+.ned-rail-anchor.is-dimmed > * {
+  pointer-events: none !important;
 }
 
 .ned-rail-anchor > * {
@@ -4998,6 +5007,86 @@ html[data-theme-tone='light'] .studio-sheet-modal {
   stroke: var(--accent);
   stroke-width: 1.6;
   stroke-dasharray: 5 3;
+}
+
+.sec-lasso-poly {
+  fill: color-mix(in srgb, var(--accent) 14%, transparent);
+  stroke: var(--accent);
+  stroke-width: 2;
+  stroke-linejoin: round;
+  stroke-dasharray: 6 4;
+}
+
+.sec-ink-preview-chip {
+  position: absolute;
+  transform: translate(-50%, -100%);
+  padding: 0.12rem 0.42rem;
+  border-radius: 999px;
+  font-size: 0.66rem;
+  font-weight: 800;
+  white-space: nowrap;
+  pointer-events: none;
+  background: color-mix(in srgb, var(--surface) 92%, transparent);
+  color: var(--accent);
+  border: 1px solid color-mix(in srgb, var(--accent) 55%, var(--border));
+  box-shadow: 0 3px 10px rgba(0, 0, 0, 0.22);
+  z-index: 14;
+}
+
+.sec-beat-fill-pill {
+  position: absolute;
+  transform: translate(-100%, -100%);
+  padding: 0.14rem 0.48rem;
+  border-radius: 999px;
+  font-size: 0.66rem;
+  font-weight: 800;
+  white-space: nowrap;
+  pointer-events: none;
+  box-shadow: 0 3px 10px rgba(0, 0, 0, 0.24);
+  z-index: 15;
+}
+
+.sec-beat-fill-pill.is-under {
+  background: color-mix(in srgb, var(--surface) 92%, transparent);
+  color: var(--text);
+  border: 1px solid var(--border);
+}
+
+.sec-beat-fill-pill.is-exact {
+  background: rgba(16, 185, 129, 0.92);
+  color: #052e16;
+  border: 1px solid rgba(5, 150, 105, 0.85);
+}
+
+.sec-beat-fill-pill.is-over {
+  background: rgba(245, 158, 11, 0.95);
+  color: #451a03;
+  border: 1px solid rgba(217, 119, 6, 0.9);
+}
+
+.sec-stamp-banner {
+  position: fixed;
+  left: 50%;
+  bottom: calc(9.2rem + var(--safe-bottom));
+  transform: translateX(-50%);
+  z-index: 55;
+  display: inline-flex;
+  align-items: center;
+  gap: 0.45rem;
+  padding: 0.28rem 0.56rem;
+  border-radius: 999px;
+  background: color-mix(in srgb, var(--surface) 96%, transparent);
+  color: var(--text);
+  border: 1px solid var(--accent);
+  box-shadow: 0 10px 26px rgba(0, 0, 0, 0.34);
+  font-size: 0.74rem;
+  font-weight: 700;
+  backdrop-filter: blur(14px);
+}
+
+.sec-pill-btn.is-eraser-on {
+  background: rgba(239, 68, 68, 0.9);
+  color: #fff;
 }
 
 @media (max-width: 600px) {

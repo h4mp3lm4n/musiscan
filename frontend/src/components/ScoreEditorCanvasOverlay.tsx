@@ -1,27 +1,49 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
-import { ArrowDown, ArrowUp, Check, Copy, Trash2, Undo2, X } from 'lucide-react';
+import {
+  ArrowDown,
+  ArrowUp,
+  Check,
+  Copy,
+  Eraser,
+  Hand,
+  Minimize2,
+  PenTool,
+  Stamp,
+  Trash2,
+  Undo2,
+  Volume2,
+  VolumeX,
+  X,
+  ZoomIn,
+} from 'lucide-react';
 import {
   addSlurBetweenNotes,
   applyMixedBeamsToTargets,
+  batchApplyArticulation,
   batchDeleteNotes,
   batchModifyNotes,
   duplicateNotes,
+  eraseNoteModifier,
+  extractNoteClip,
   getMeasureNoteSlots,
   groupNotesIntoSubdivision,
+  insertBlankMeasureAfter,
   insertMultiMeasureHairpin,
   insertNoteSmart,
+  pasteNoteClipIntoMeasure,
   type ChordPlacementMode,
   type EditorAccidental,
   type EditorDots,
   type EditorDuration,
   type NotationInputMode,
+  type NoteClipItem,
   type NoteTarget,
 } from '../utils/musicXmlEditor';
 import {
   extractScoreGeometry,
   findNearestNoteHit,
-  findNotesInMarquee,
+  findNotesInPolygon,
   resolvePointerPlacement,
   type GhostPlacement,
   type MeasureStaffGeometry,
@@ -80,6 +102,9 @@ export interface ScoreEditorCanvasOverlayProps {
     endMeasure: number
   ) => void;
   onPreviewMidi: (midi: number) => void;
+  onDrawingActiveChange?: (drawing: boolean) => void;
+  onRequestZoomFocus?: (targetZoom: number | null, centerPoint?: { x: number; y: number }) => void;
+  writingFocusActive?: boolean;
 }
 
 const STEP_TO_SEMITONE: Record<string, number> = {
@@ -154,7 +179,36 @@ const AUTO_SLOW_DELAY_MS = 2400;
 const MULTI_TOUCH_INK_ABORT_MS = 280;
 const MULTI_TOUCH_TAP_MAX_MS = 320;
 const MULTI_TOUCH_TAP_MAX_PX = 18;
+const MULTI_TOUCH_SWIPE_MIN_PX = 52;
+const LIVE_PREVIEW_DEBOUNCE_MS = 110;
+const PEN_MODE_STORAGE_KEY = 'musiscan_editor_pen_mode_v1';
 const INK_COMMIT_MODE_ORDER: InkCommitMode[] = ['measure-change', 'manual', 'auto-slow'];
+type PenInputMode = 'auto' | 'pen-only' | 'all';
+
+const DURATION_TO_BEATS: Record<EditorDuration, number> = {
+  whole: 4,
+  half: 2,
+  quarter: 1,
+  eighth: 0.5,
+  '16th': 0.25,
+  '32nd': 0.125,
+  '64th': 0.0625,
+};
+
+function loadPenInputMode(): PenInputMode {
+  try {
+    const raw = window.localStorage.getItem(PEN_MODE_STORAGE_KEY);
+    if (raw === 'auto' || raw === 'pen-only' || raw === 'all') return raw;
+  } catch {
+    // ignore
+  }
+  return 'auto';
+}
+
+function formatBeatValue(val: number): string {
+  const rounded = Math.round(val * 100) / 100;
+  return Number.isInteger(rounded) ? String(rounded) : rounded.toFixed(1).replace(/\.0$/, '');
+}
 
 interface TrackedPointer {
   startX: number;
@@ -192,6 +246,9 @@ export const ScoreEditorCanvasOverlay: React.FC<ScoreEditorCanvasOverlayProps> =
   onBatchGroupSubdivision,
   onApplyHairpin,
   onPreviewMidi,
+  onDrawingActiveChange,
+  onRequestZoomFocus,
+  writingFocusActive = false,
 }) => {
   const overlayRef = useRef<HTMLDivElement | null>(null);
   const inkCanvasRef = useRef<HTMLCanvasElement | null>(null);
@@ -201,8 +258,9 @@ export const ScoreEditorCanvasOverlay: React.FC<ScoreEditorCanvasOverlayProps> =
   const [ghost, setGhost] = useState<GhostPlacement | null>(null);
   const [dragActive, setDragActive] = useState(false);
 
-  // Select / drag / marquee states
-  const [marquee, setMarquee] = useState<{ x1: number; y1: number; x2: number; y2: number } | null>(null);
+  // Select / drag / freeform lasso / clone-stamp states
+  const [lassoPoints, setLassoPoints] = useState<Array<{ x: number; y: number }> | null>(null);
+  const [stampClip, setStampClip] = useState<NoteClipItem[] | null>(null);
   const [pitchDragGhost, setPitchDragGhost] = useState<{
     ghost: GhostPlacement;
     originHit: RenderedNoteHit;
@@ -223,13 +281,31 @@ export const ScoreEditorCanvasOverlay: React.FC<ScoreEditorCanvasOverlayProps> =
   } | null>(null);
   const inkDrawingRef = useRef(false);
   const inkTimerRef = useRef<number | null>(null);
+  const livePreviewTimerRef = useRef<number | null>(null);
   const [inkStrokeCount, setInkStrokeCount] = useState(0);
   const [inkCommitMode, setInkCommitMode] = useState<InkCommitMode>('measure-change');
   const inkCommitModeRef = useRef<InkCommitMode>(inkCommitMode);
   inkCommitModeRef.current = inkCommitMode;
+  const [livePreviewActions, setLivePreviewActions] = useState<DirectInkAction[]>([]);
+  const [inkAudioPreview, setInkAudioPreview] = useState(true);
+  const lastAudioPreviewKeyRef = useRef<string | null>(null);
   const [activeInkStaff, setActiveInkStaff] = useState<MeasureStaffGeometry | null>(null);
   const [inkToast, setInkToast] = useState<{ label: string; applied: boolean } | null>(null);
   const toastTimerRef = useRef<number | null>(null);
+
+  // Stylus vs finger separation (universal-stylus-safe: only locks out finger after actual 'pen' event in auto mode)
+  const [penMode, setPenMode] = useState<PenInputMode>(loadPenInputMode);
+  const [hasHardwarePen, setHasHardwarePen] = useState(false);
+  const isPenOnlyActive = penMode === 'pen-only' || (penMode === 'auto' && hasHardwarePen);
+  const touchPanRef = useRef<{ pointerId: number; lastX: number; lastY: number } | null>(null);
+
+  // Precision & hardware pen eraser states
+  const [eraserActive, setEraserActive] = useState(false);
+  const erasingNowRef = useRef(false);
+  const eraserTrailRef = useRef<Array<{ x: number; y: number }>>([]);
+  const erasedTargetsRef = useRef<Map<string, NoteTarget>>(new Map());
+  const eraserStartPtRef = useRef<{ x: number; y: number } | null>(null);
+  const eraserMovedRef = useRef(false);
 
   // Multi-touch guard refs (shared across manual, select, and handwriting)
   const activePointersRef = useRef<Map<number, TrackedPointer>>(new Map());
@@ -237,14 +313,22 @@ export const ScoreEditorCanvasOverlay: React.FC<ScoreEditorCanvasOverlayProps> =
   const multiTouchStateRef = useRef<{
     maxTouches: number;
     startTime: number;
+    startMidX: number | null;
+    startMidY: number | null;
     lastMidX: number | null;
     lastMidY: number | null;
+    scrolledX: number;
+    scrolledY: number;
     maxMovePx: number;
   }>({
     maxTouches: 0,
     startTime: 0,
+    startMidX: null,
+    startMidY: null,
     lastMidX: null,
     lastMidY: null,
+    scrolledX: 0,
+    scrolledY: 0,
     maxMovePx: 0,
   });
 
@@ -255,9 +339,8 @@ export const ScoreEditorCanvasOverlay: React.FC<ScoreEditorCanvasOverlayProps> =
   const selectDragRef = useRef<
     | null
     | {
-        kind: 'marquee';
-        startX: number;
-        startY: number;
+        kind: 'lasso';
+        points: Array<{ x: number; y: number }>;
       }
     | {
         kind: 'pitch';
@@ -298,13 +381,19 @@ export const ScoreEditorCanvasOverlay: React.FC<ScoreEditorCanvasOverlayProps> =
     return () => window.removeEventListener('resize', onResize);
   }, [refreshGeometry]);
 
-  // Clear stale ghosts/marquee/popovers when switching modes
+  // Clear stale ghosts/lasso/popovers when switching modes
   useEffect(() => {
     setGhost(null);
     setDragActive(false);
-    setMarquee(null);
+    setLassoPoints(null);
     setPitchDragGhost(null);
     setDurPopoverOpen(false);
+    setStampClip(null);
+    setEraserActive(false);
+    erasingNowRef.current = false;
+    eraserTrailRef.current = [];
+    erasedTargetsRef.current.clear();
+    touchPanRef.current = null;
     manualDownRef.current = false;
     selectDragRef.current = null;
     activePointerIdRef.current = null;
@@ -313,14 +402,23 @@ export const ScoreEditorCanvasOverlay: React.FC<ScoreEditorCanvasOverlayProps> =
     multiTouchStateRef.current = {
       maxTouches: 0,
       startTime: 0,
+      startMidX: null,
+      startMidY: null,
       lastMidX: null,
       lastMidY: null,
+      scrolledX: 0,
+      scrolledY: 0,
       maxMovePx: 0,
     };
+    onDrawingActiveChange?.(false);
     if (mode !== 'handwriting') {
       if (inkTimerRef.current !== null) {
         window.clearTimeout(inkTimerRef.current);
         inkTimerRef.current = null;
+      }
+      if (livePreviewTimerRef.current !== null) {
+        window.clearTimeout(livePreviewTimerRef.current);
+        livePreviewTimerRef.current = null;
       }
       inkDrawingRef.current = false;
       inkStrokesRef.current = [];
@@ -328,9 +426,10 @@ export const ScoreEditorCanvasOverlay: React.FC<ScoreEditorCanvasOverlayProps> =
       inkStaffRef.current = null;
       pendingOutsideStrokeRef.current = null;
       setInkStrokeCount(0);
+      setLivePreviewActions([]);
       setActiveInkStaff(null);
     }
-  }, [mode]);
+  }, [mode, onDrawingActiveChange]);
 
   useEffect(() => {
     if (selectedTargets.length === 0) {
@@ -341,9 +440,11 @@ export const ScoreEditorCanvasOverlay: React.FC<ScoreEditorCanvasOverlayProps> =
   useEffect(() => {
     return () => {
       if (inkTimerRef.current !== null) window.clearTimeout(inkTimerRef.current);
+      if (livePreviewTimerRef.current !== null) window.clearTimeout(livePreviewTimerRef.current);
       if (toastTimerRef.current !== null) window.clearTimeout(toastTimerRef.current);
+      onDrawingActiveChange?.(false);
     };
-  }, []);
+  }, [onDrawingActiveChange]);
 
   const toLocalCoords = useCallback(
     (clientX: number, clientY: number): { x: number; y: number } => {
@@ -410,35 +511,59 @@ export const ScoreEditorCanvasOverlay: React.FC<ScoreEditorCanvasOverlayProps> =
       ctx.restore();
     }
 
-    // Crisp smooth ink strokes
+    // Crisp pressure- & velocity-sensitive calligraphic ink strokes
     ctx.save();
     ctx.strokeStyle = '#0284c7';
-    ctx.lineWidth = 2.8;
     ctx.lineCap = 'round';
     ctx.lineJoin = 'round';
     for (const stroke of inkStrokesRef.current) {
       if (stroke.length === 0) continue;
       if (stroke.length === 1) {
+        const p0 = stroke[0];
+        const r = p0.p && p0.p > 0 && Math.abs(p0.p - 0.5) > 0.02 ? 1.5 + p0.p * 2.2 : 2.2;
         ctx.fillStyle = '#0284c7';
         ctx.beginPath();
-        ctx.arc(stroke[0].x, stroke[0].y, 2.2, 0, Math.PI * 2);
+        ctx.arc(p0.x, p0.y, r, 0, Math.PI * 2);
         ctx.fill();
         continue;
       }
-      ctx.beginPath();
-      ctx.moveTo(stroke[0].x, stroke[0].y);
+      let prevW = 2.6;
       for (let i = 1; i < stroke.length; i++) {
-        const prev = stroke[i - 1];
-        const curr = stroke[i];
-        const mx = (prev.x + curr.x) / 2;
-        const my = (prev.y + curr.y) / 2;
-        ctx.quadraticCurveTo(prev.x, prev.y, mx, my);
+        const a = stroke[i - 1];
+        const b = stroke[i];
+        let targetW = 2.6;
+        if (typeof b.p === 'number' && b.p > 0 && Math.abs(b.p - 0.5) > 0.02) {
+          targetW = 1.5 + Math.min(1, b.p) * 2.9;
+        } else if (typeof a.t === 'number' && typeof b.t === 'number' && b.t > a.t) {
+          const dist = Math.hypot(b.x - a.x, b.y - a.y);
+          const speed = dist / Math.max(1, b.t - a.t); // px / ms
+          targetW = Math.max(1.9, Math.min(3.6, 3.6 - speed * 1.4));
+        }
+        prevW = prevW * 0.65 + targetW * 0.35;
+        ctx.lineWidth = prevW;
+        ctx.beginPath();
+        ctx.moveTo(a.x, a.y);
+        ctx.lineTo(b.x, b.y);
+        ctx.stroke();
       }
-      const last = stroke[stroke.length - 1];
-      ctx.lineTo(last.x, last.y);
-      ctx.stroke();
     }
     ctx.restore();
+
+    // Translucent red trail while erasing
+    if (eraserTrailRef.current.length > 1) {
+      ctx.save();
+      ctx.strokeStyle = 'rgba(239, 68, 68, 0.55)';
+      ctx.lineWidth = 10;
+      ctx.lineCap = 'round';
+      ctx.lineJoin = 'round';
+      ctx.beginPath();
+      ctx.moveTo(eraserTrailRef.current[0].x, eraserTrailRef.current[0].y);
+      for (let i = 1; i < eraserTrailRef.current.length; i++) {
+        ctx.lineTo(eraserTrailRef.current[i].x, eraserTrailRef.current[i].y);
+      }
+      ctx.stroke();
+      ctx.restore();
+    }
   }, [activeInkStaff, overlaySize.h, overlaySize.w]);
 
   useEffect(() => {
@@ -452,19 +577,71 @@ export const ScoreEditorCanvasOverlay: React.FC<ScoreEditorCanvasOverlayProps> =
       window.clearTimeout(inkTimerRef.current);
       inkTimerRef.current = null;
     }
+    if (livePreviewTimerRef.current !== null) {
+      window.clearTimeout(livePreviewTimerRef.current);
+      livePreviewTimerRef.current = null;
+    }
     inkStrokesRef.current = [];
     inkMeasureRef.current = null;
     inkStaffRef.current = null;
     pendingOutsideStrokeRef.current = null;
     inkDrawingRef.current = false;
+    erasingNowRef.current = false;
+    eraserTrailRef.current = [];
+    erasedTargetsRef.current.clear();
+    lastAudioPreviewKeyRef.current = null;
     setInkStrokeCount(0);
+    setLivePreviewActions([]);
     setActiveInkStaff(null);
+    onDrawingActiveChange?.(false);
     const canvas = inkCanvasRef.current;
     if (canvas) {
       const ctx = canvas.getContext('2d');
       ctx?.clearRect(0, 0, canvas.width, canvas.height);
     }
-  }, []);
+  }, [onDrawingActiveChange]);
+
+  const scheduleLivePreview = useCallback(() => {
+    if (livePreviewTimerRef.current !== null) {
+      window.clearTimeout(livePreviewTimerRef.current);
+    }
+    livePreviewTimerRef.current = window.setTimeout(() => {
+      livePreviewTimerRef.current = null;
+      if (!geom || inkStrokesRef.current.length === 0) {
+        setLivePreviewActions([]);
+        return;
+      }
+      try {
+        const preview = recognizeDirectInk(inkStrokesRef.current, geom);
+        setLivePreviewActions(preview);
+        if (inkAudioPreview && preview.length > 0) {
+          const pitched = preview.filter(
+            (a) => (a.kind === 'insert' && !a.isRest) || a.kind === 'chord'
+          );
+          const latest = pitched[pitched.length - 1];
+          if (latest) {
+            const key = `${pitched.length}:${latest.label}`;
+            if (lastAudioPreviewKeyRef.current !== key) {
+              lastAudioPreviewKeyRef.current = key;
+              if (latest.kind === 'insert') {
+                onPreviewMidi(pitchToMidi(latest.step, latest.octave, latest.alter ?? accidental));
+              } else if (latest.kind === 'chord' && latest.notes.length > 0) {
+                onPreviewMidi(
+                  pitchToMidi(
+                    latest.notes[0].step,
+                    latest.notes[0].octave,
+                    latest.notes[0].alter ?? accidental
+                  )
+                );
+              }
+            }
+          }
+        }
+      } catch {
+        setLivePreviewActions([]);
+      }
+    }, LIVE_PREVIEW_DEBOUNCE_MS);
+  }, [accidental, geom, inkAudioPreview, onPreviewMidi]);
 
   // ---------- MULTI-TOUCH GUARD (2-finger pan/undo, 3-finger redo, abort single-finger) ----------
   const getFirstTwoMidpoint = useCallback((): { x: number; y: number } | null => {
@@ -483,8 +660,12 @@ export const ScoreEditorCanvasOverlay: React.FC<ScoreEditorCanvasOverlayProps> =
     setGhost(null);
 
     selectDragRef.current = null;
-    setMarquee(null);
+    setLassoPoints(null);
     setPitchDragGhost(null);
+    erasingNowRef.current = false;
+    eraserTrailRef.current = [];
+    erasedTargetsRef.current.clear();
+    onDrawingActiveChange?.(false);
 
     // Pop any handwriting stroke started within the last 280ms so pinch/scroll never commits stray ink
     if (inkDrawingRef.current || inkStrokesRef.current.length > 0) {
@@ -510,22 +691,29 @@ export const ScoreEditorCanvasOverlay: React.FC<ScoreEditorCanvasOverlayProps> =
         setInkStrokeCount(nextCount);
         if (nextCount === 0) {
           inkMeasureRef.current = null;
+          inkStaffRef.current = null;
           setActiveInkStaff(null);
+          setLivePreviewActions([]);
         }
         redrawInk();
       }
     }
-  }, [redrawInk]);
+  }, [onDrawingActiveChange, redrawInk]);
 
   const resetMultiTouchState = useCallback(() => {
     activePointersRef.current.clear();
     multiTouchLockRef.current = false;
     pendingOutsideStrokeRef.current = null;
+    touchPanRef.current = null;
     multiTouchStateRef.current = {
       maxTouches: 0,
       startTime: 0,
+      startMidX: null,
+      startMidY: null,
       lastMidX: null,
       lastMidY: null,
+      scrolledX: 0,
+      scrolledY: 0,
       maxMovePx: 0,
     };
     abortActiveSingleTouch();
@@ -548,8 +736,20 @@ export const ScoreEditorCanvasOverlay: React.FC<ScoreEditorCanvasOverlayProps> =
     };
   }, [resetMultiTouchState]);
 
+  const registerPointerType = useCallback((e: React.PointerEvent) => {
+    if (e.pointerType === 'pen' && !hasHardwarePen) {
+      setHasHardwarePen(true);
+    }
+  }, [hasHardwarePen]);
+
+  const shouldFingerPan = useCallback(
+    (e: React.PointerEvent): boolean => isPenOnlyActive && e.pointerType === 'touch',
+    [isPenOnlyActive]
+  );
+
   const trackPointerDown = useCallback(
     (e: React.PointerEvent): boolean => {
+      registerPointerType(e);
       const now = Date.now();
       const map = activePointersRef.current;
       // Prune stale ghost pointers (e.g. dropped pointerup after mobile app switch / rotation)
@@ -574,13 +774,22 @@ export const ScoreEditorCanvasOverlay: React.FC<ScoreEditorCanvasOverlayProps> =
       if (map.size === 1 && !multiTouchLockRef.current) {
         mt.maxTouches = 1;
         mt.startTime = now;
+        mt.startMidX = null;
+        mt.startMidY = null;
         mt.lastMidX = null;
         mt.lastMidY = null;
+        mt.scrolledX = 0;
+        mt.scrolledY = 0;
         mt.maxMovePx = 0;
+        if (shouldFingerPan(e)) {
+          touchPanRef.current = { pointerId: e.pointerId, lastX: e.clientX, lastY: e.clientY };
+          return true;
+        }
         return false;
       }
 
       if (map.size >= 2) {
+        touchPanRef.current = null;
         mt.maxTouches = Math.max(mt.maxTouches, map.size);
         if (!multiTouchLockRef.current) {
           let earliest = now;
@@ -588,10 +797,16 @@ export const ScoreEditorCanvasOverlay: React.FC<ScoreEditorCanvasOverlayProps> =
             if (p.t < earliest) earliest = p.t;
           }
           mt.startTime = earliest;
+          mt.scrolledX = 0;
+          mt.scrolledY = 0;
           multiTouchLockRef.current = true;
           abortActiveSingleTouch();
         }
         const mid = getFirstTwoMidpoint();
+        if (mid && mt.startMidX === null) {
+          mt.startMidX = mid.x;
+          mt.startMidY = mid.y;
+        }
         mt.lastMidX = mid?.x ?? null;
         mt.lastMidY = mid?.y ?? null;
         return true;
@@ -599,7 +814,7 @@ export const ScoreEditorCanvasOverlay: React.FC<ScoreEditorCanvasOverlayProps> =
 
       return multiTouchLockRef.current;
     },
-    [abortActiveSingleTouch, getFirstTwoMidpoint]
+    [abortActiveSingleTouch, getFirstTwoMidpoint, registerPointerType, shouldFingerPan]
   );
 
   const trackPointerMove = useCallback(
@@ -616,6 +831,20 @@ export const ScoreEditorCanvasOverlay: React.FC<ScoreEditorCanvasOverlayProps> =
         }
       }
 
+      // 1-finger panning when hardware pen mode is active
+      if (touchPanRef.current && touchPanRef.current.pointerId === e.pointerId && map.size === 1) {
+        const dx = e.clientX - touchPanRef.current.lastX;
+        const dy = e.clientY - touchPanRef.current.lastY;
+        touchPanRef.current.lastX = e.clientX;
+        touchPanRef.current.lastY = e.clientY;
+        const scrollEl = scrollContainerRef?.current;
+        if (scrollEl && (dx !== 0 || dy !== 0)) {
+          scrollEl.scrollLeft -= dx;
+          scrollEl.scrollTop -= dy;
+        }
+        return true;
+      }
+
       if (multiTouchLockRef.current) {
         const mt = multiTouchStateRef.current;
         if (map.size === 2) {
@@ -627,6 +856,8 @@ export const ScoreEditorCanvasOverlay: React.FC<ScoreEditorCanvasOverlayProps> =
             if (scrollEl && (dx !== 0 || dy !== 0)) {
               scrollEl.scrollLeft -= dx;
               scrollEl.scrollTop -= dy;
+              mt.scrolledX += dx;
+              mt.scrolledY += dy;
             }
           }
           mt.lastMidX = mid?.x ?? null;
@@ -644,6 +875,9 @@ export const ScoreEditorCanvasOverlay: React.FC<ScoreEditorCanvasOverlayProps> =
 
   const trackPointerEnd = useCallback(
     (e: React.PointerEvent, allowTapGesture: boolean): boolean => {
+      const wasTouchPan = touchPanRef.current?.pointerId === e.pointerId;
+      if (wasTouchPan) touchPanRef.current = null;
+
       const map = activePointersRef.current;
       const entry = map.get(e.pointerId);
       if (entry) {
@@ -669,26 +903,57 @@ export const ScoreEditorCanvasOverlay: React.FC<ScoreEditorCanvasOverlayProps> =
         const elapsed = Date.now() - mt.startTime;
         const maxTouches = mt.maxTouches;
         const maxMovePx = mt.maxMovePx;
+        const totalDx =
+          mt.startMidX !== null && mt.scrolledX !== 0 ? mt.scrolledX : 0;
+        const totalDy =
+          mt.startMidY !== null && mt.scrolledY !== 0 ? mt.scrolledY : 0;
+        const scrolledX = mt.scrolledX;
+        const scrolledY = mt.scrolledY;
+
         multiTouchLockRef.current = false;
         mt.maxTouches = 0;
         mt.startTime = 0;
+        mt.startMidX = null;
+        mt.startMidY = null;
         mt.lastMidX = null;
         mt.lastMidY = null;
+        mt.scrolledX = 0;
+        mt.scrolledY = 0;
         mt.maxMovePx = 0;
 
-        if (wasLocked && allowTapGesture && elapsed < MULTI_TOUCH_TAP_MAX_MS && maxMovePx < MULTI_TOUCH_TAP_MAX_PX) {
-          if (maxTouches === 2) {
-            onUndo();
-            showToast(t(lang, 'editor.undoToast'), false);
-          } else if (maxTouches === 3 && onRedo) {
-            onRedo();
-            showToast(t(lang, 'editor.redoToast'), false);
+        if (wasLocked && allowTapGesture) {
+          if (elapsed < MULTI_TOUCH_TAP_MAX_MS && maxMovePx < MULTI_TOUCH_TAP_MAX_PX) {
+            if (maxTouches === 2) {
+              onUndo();
+              showToast(t(lang, 'editor.undoToast'), false);
+            } else if (maxTouches === 3 && onRedo) {
+              onRedo();
+              showToast(t(lang, 'editor.redoToast'), false);
+            }
+          } else if (
+            maxTouches === 2 &&
+            elapsed < MULTI_TOUCH_TAP_MAX_MS &&
+            Math.abs(totalDx) >= MULTI_TOUCH_SWIPE_MIN_PX &&
+            Math.abs(totalDx) > Math.abs(totalDy) * 2.2
+          ) {
+            const scrollEl = scrollContainerRef?.current;
+            if (scrollEl) {
+              scrollEl.scrollLeft += scrolledX;
+              scrollEl.scrollTop += scrolledY;
+            }
+            if (totalDx < 0) {
+              onUndo();
+              showToast(t(lang, 'editor.undoToast'), false);
+            } else if (onRedo) {
+              onRedo();
+              showToast(t(lang, 'editor.redoToast'), false);
+            }
           }
         }
       }
-      return wasLocked;
+      return wasLocked || wasTouchPan;
     },
-    [getFirstTwoMidpoint, lang, onRedo, onUndo, showToast]
+    [getFirstTwoMidpoint, lang, onRedo, onUndo, scrollContainerRef, showToast]
   );
 
   // ---------- MANUAL MODE POINTER HANDLERS ----------
@@ -813,7 +1078,7 @@ export const ScoreEditorCanvasOverlay: React.FC<ScoreEditorCanvasOverlayProps> =
     setGhost(null);
   };
 
-  // ---------- SELECT & MARQUEE MODE HANDLERS ----------
+  // ---------- SELECT, FREEFORM LASSO & CLONE-STAMP HANDLERS ----------
   const handleSelectDown = (e: React.PointerEvent<HTMLDivElement>) => {
     if (e.button !== 0 && e.pointerType === 'mouse') return;
     if (!geom) return;
@@ -825,11 +1090,43 @@ export const ScoreEditorCanvasOverlay: React.FC<ScoreEditorCanvasOverlayProps> =
       // ignore
     }
     if (trackPointerDown(e)) return;
+
+    const pt = toLocalCoords(e.clientX, e.clientY);
+
+    // Clone-Stamp mode: tap any measure/staff to stamp the captured motif copy!
+    if (stampClip && stampClip.length > 0) {
+      const hitStaff = geom.measures.find(
+        (m) =>
+          pt.x >= m.x - 10 &&
+          pt.x <= m.x + m.width + 10 &&
+          pt.y >= m.staffTopY - m.lineSpacing * 3.5 &&
+          pt.y <= m.staffBottomY + m.lineSpacing * 3.5
+      );
+      if (hitStaff) {
+        const nextXml = pasteNoteClipIntoMeasure(
+          xml,
+          hitStaff.measureNumber,
+          hitStaff.staff,
+          stampClip
+        );
+        if (nextXml !== xml) {
+          const firstPitched = stampClip.find((c) => !c.isRest && c.notes.length > 0);
+          if (firstPitched) {
+            const n0 = firstPitched.notes[0];
+            onPreviewMidi(pitchToMidi(n0.step, n0.octave, n0.alter));
+          }
+          onActiveMeasureChange?.(hitStaff.measureNumber);
+          onApplyXml(nextXml, { measureNumber: hitStaff.measureNumber });
+          showToast(`${t(lang, 'editor.stampTool')} → T.${hitStaff.measureNumber}`, true);
+        }
+      }
+      return;
+    }
+
     setPitchDragGhost(null);
-    setMarquee(null);
+    setLassoPoints(null);
     activePointerIdRef.current = e.pointerId;
     lastPreviewMidiRef.current = null;
-    const pt = toLocalCoords(e.clientX, e.clientY);
     const hit = findNearestNoteHit(geom, pt.x, pt.y, 18);
 
     if (hit) {
@@ -857,12 +1154,12 @@ export const ScoreEditorCanvasOverlay: React.FC<ScoreEditorCanvasOverlayProps> =
       };
     } else {
       setPitchDragGhost(null);
+      const pts = [{ x: pt.x, y: pt.y }];
       selectDragRef.current = {
-        kind: 'marquee',
-        startX: pt.x,
-        startY: pt.y,
+        kind: 'lasso',
+        points: pts,
       };
-      setMarquee({ x1: pt.x, y1: pt.y, x2: pt.x, y2: pt.y });
+      setLassoPoints(pts);
     }
   };
 
@@ -872,8 +1169,12 @@ export const ScoreEditorCanvasOverlay: React.FC<ScoreEditorCanvasOverlayProps> =
     if (!st || !geom) return;
     const pt = toLocalCoords(e.clientX, e.clientY);
 
-    if (st.kind === 'marquee') {
-      setMarquee({ x1: st.startX, y1: st.startY, x2: pt.x, y2: pt.y });
+    if (st.kind === 'lasso') {
+      const last = st.points[st.points.length - 1];
+      if (!last || Math.hypot(pt.x - last.x, pt.y - last.y) >= 4) {
+        st.points.push({ x: pt.x, y: pt.y });
+        setLassoPoints([...st.points]);
+      }
       return;
     }
 
@@ -920,21 +1221,20 @@ export const ScoreEditorCanvasOverlay: React.FC<ScoreEditorCanvasOverlayProps> =
     activePointerIdRef.current = null;
     lastPreviewMidiRef.current = null;
     setPitchDragGhost(null);
-    setMarquee(null);
+    setLassoPoints(null);
     if (!st || !geom) return;
 
-    if (st.kind === 'marquee') {
+    if (st.kind === 'lasso') {
       const pt = toLocalCoords(e.clientX, e.clientY);
-      const dist = Math.hypot(pt.x - st.startX, pt.y - st.startY);
-      if (dist < 6) {
+      const pts = st.points;
+      let pathLen = 0;
+      for (let i = 1; i < pts.length; i++) {
+        pathLen += Math.hypot(pts[i].x - pts[i - 1].x, pts[i].y - pts[i - 1].y);
+      }
+      if (pts.length < 3 || pathLen < 16) {
         onSelectedTargetsChange([]);
       } else {
-        const hits = findNotesInMarquee(geom, {
-          x1: st.startX,
-          y1: st.startY,
-          x2: pt.x,
-          y2: pt.y,
-        });
+        const hits = findNotesInPolygon(geom, [...pts, pt]);
         onSelectedTargetsChange(
           hits.map((h) => ({ measureNumber: h.measureNumber, noteIndex: h.noteIndex }))
         );
@@ -962,7 +1262,7 @@ export const ScoreEditorCanvasOverlay: React.FC<ScoreEditorCanvasOverlayProps> =
     trackPointerEnd(e, false);
     selectDragRef.current = null;
     activePointerIdRef.current = null;
-    setMarquee(null);
+    setLassoPoints(null);
     setPitchDragGhost(null);
   };
 
@@ -1042,6 +1342,22 @@ export const ScoreEditorCanvasOverlay: React.FC<ScoreEditorCanvasOverlayProps> =
             };
           }
           onActiveMeasureChange?.(act.target.measureNumber);
+        } else if (act.kind === 'articulation') {
+          nextXml = batchApplyArticulation(nextXml, [act.target], act.articulation);
+          if (nextXml !== xmlBefore) {
+            changed = true;
+            stepXmls.push(nextXml);
+            lastCursorTarget = { measureNumber: act.target.measureNumber };
+          }
+          onActiveMeasureChange?.(act.target.measureNumber);
+        } else if (act.kind === 'barline') {
+          nextXml = insertBlankMeasureAfter(nextXml, act.measureNumber);
+          if (nextXml !== xmlBefore) {
+            changed = true;
+            stepXmls.push(nextXml);
+            lastCursorTarget = { measureNumber: act.measureNumber + 1 };
+          }
+          onActiveMeasureChange?.(act.measureNumber + 1);
         } else if (act.kind === 'beam') {
           if (act.targets.length > 0) {
             nextXml = groupNotesIntoSubdivision(
@@ -1320,6 +1636,9 @@ export const ScoreEditorCanvasOverlay: React.FC<ScoreEditorCanvasOverlayProps> =
       inkStaffRef.current = null;
       pendingOutsideStrokeRef.current = null;
       setActiveInkStaff(null);
+      setLivePreviewActions([]);
+    } else {
+      scheduleLivePreview();
     }
     redrawInk();
     if (count > 0 && inkCommitMode === 'auto-slow') {
@@ -1330,7 +1649,7 @@ export const ScoreEditorCanvasOverlay: React.FC<ScoreEditorCanvasOverlayProps> =
         }
       }, AUTO_SLOW_DELAY_MS);
     }
-  }, [inkCommitMode, redrawInk, runInkRecognition]);
+  }, [inkCommitMode, redrawInk, runInkRecognition, scheduleLivePreview]);
 
   const cycleInkCommitMode = useCallback(() => {
     if (inkTimerRef.current !== null) {
@@ -1351,8 +1670,28 @@ export const ScoreEditorCanvasOverlay: React.FC<ScoreEditorCanvasOverlayProps> =
     }
   }, [inkCommitMode, runInkRecognition]);
 
+  const cyclePenMode = useCallback(() => {
+    const order: PenInputMode[] = ['auto', 'pen-only', 'all'];
+    const next = order[(order.indexOf(penMode) + 1) % order.length];
+    setPenMode(next);
+    try {
+      window.localStorage.setItem(PEN_MODE_STORAGE_KEY, next);
+    } catch {
+      // ignore
+    }
+  }, [penMode]);
+
+  const isEraserPointer = useCallback(
+    (e: React.PointerEvent): boolean =>
+      eraserActive ||
+      e.button === 5 ||
+      (e.buttons & 32) !== 0 ||
+      (e.pointerType === 'pen' && e.pressure >= 0.92),
+    [eraserActive]
+  );
+
   const handleInkDown = (e: React.PointerEvent<HTMLCanvasElement>) => {
-    if (e.button !== 0 && e.pointerType === 'mouse') return;
+    if (e.button !== 0 && e.button !== 5 && e.pointerType === 'mouse') return;
     e.preventDefault();
     e.stopPropagation();
     try {
@@ -1368,6 +1707,28 @@ export const ScoreEditorCanvasOverlay: React.FC<ScoreEditorCanvasOverlayProps> =
     }
 
     const pt = toLocalCoords(e.clientX, e.clientY);
+
+    // Hardware pen eraser tip / barrel button / force-erase / toggled Eraser tool
+    if (isEraserPointer(e)) {
+      erasingNowRef.current = true;
+      eraserStartPtRef.current = pt;
+      eraserMovedRef.current = false;
+      eraserTrailRef.current = [pt];
+      erasedTargetsRef.current.clear();
+      if (geom) {
+        const hit = findNearestNoteHit(geom, pt.x, pt.y, 18);
+        if (hit) {
+          erasedTargetsRef.current.set(`${hit.measureNumber}:${hit.noteIndex}`, {
+            measureNumber: hit.measureNumber,
+            noteIndex: hit.noteIndex,
+          });
+        }
+      }
+      onDrawingActiveChange?.(true);
+      redrawInk();
+      return;
+    }
+
     const hitStaff = geom
       ? geom.measures.find(
           (m) =>
@@ -1388,18 +1749,22 @@ export const ScoreEditorCanvasOverlay: React.FC<ScoreEditorCanvasOverlayProps> =
         (inkStaffRef.current !== null && hitStaff.staff !== inkStaffRef.current))
     ) {
       pendingOutsideStrokeRef.current = {
-        points: [{ x: pt.x, y: pt.y, t: Date.now() }],
+        points: [{ x: pt.x, y: pt.y, t: Date.now(), p: e.pointerType === 'pen' ? e.pressure : undefined }],
         hitStaff,
         startX: pt.x,
         startY: pt.y,
         t: Date.now(),
       };
       inkDrawingRef.current = true;
+      onDrawingActiveChange?.(true);
       return;
     }
 
     inkDrawingRef.current = true;
-    inkStrokesRef.current.push([{ x: pt.x, y: pt.y, t: Date.now() }]);
+    onDrawingActiveChange?.(true);
+    inkStrokesRef.current.push([
+      { x: pt.x, y: pt.y, t: Date.now(), p: e.pointerType === 'pen' ? e.pressure : undefined },
+    ]);
     setInkStrokeCount(inkStrokesRef.current.length);
 
     if (hitStaff) {
@@ -1413,12 +1778,33 @@ export const ScoreEditorCanvasOverlay: React.FC<ScoreEditorCanvasOverlayProps> =
 
   const handleInkMove = (e: React.PointerEvent<HTMLCanvasElement>) => {
     if (trackPointerMove(e)) return;
+    const pt = toLocalCoords(e.clientX, e.clientY);
+
+    if (erasingNowRef.current) {
+      e.preventDefault();
+      eraserTrailRef.current.push(pt);
+      if (eraserStartPtRef.current && Math.hypot(pt.x - eraserStartPtRef.current.x, pt.y - eraserStartPtRef.current.y) > 8) {
+        eraserMovedRef.current = true;
+      }
+      if (geom) {
+        const hit = findNearestNoteHit(geom, pt.x, pt.y, 18);
+        if (hit) {
+          erasedTargetsRef.current.set(`${hit.measureNumber}:${hit.noteIndex}`, {
+            measureNumber: hit.measureNumber,
+            noteIndex: hit.noteIndex,
+          });
+        }
+      }
+      redrawInk();
+      return;
+    }
+
     if (!inkDrawingRef.current) return;
     e.preventDefault();
-    const pt = toLocalCoords(e.clientX, e.clientY);
+    const pressure = e.pointerType === 'pen' ? e.pressure : undefined;
     const pending = pendingOutsideStrokeRef.current;
     if (pending) {
-      pending.points.push({ x: pt.x, y: pt.y, t: Date.now() });
+      pending.points.push({ x: pt.x, y: pt.y, t: Date.now(), p: pressure });
       if (Math.hypot(pt.x - pending.startX, pt.y - pending.startY) > 12) {
         pendingOutsideStrokeRef.current = null;
         if (
@@ -1443,7 +1829,7 @@ export const ScoreEditorCanvasOverlay: React.FC<ScoreEditorCanvasOverlayProps> =
     }
     const cur = inkStrokesRef.current[inkStrokesRef.current.length - 1];
     if (cur) {
-      cur.push({ x: pt.x, y: pt.y, t: Date.now() });
+      cur.push({ x: pt.x, y: pt.y, t: Date.now(), p: pressure });
     }
     redrawInk();
   };
@@ -1456,9 +1842,74 @@ export const ScoreEditorCanvasOverlay: React.FC<ScoreEditorCanvasOverlayProps> =
     } catch {
       // ignore
     }
-    if (trackPointerEnd(e, true)) return;
+    if (trackPointerEnd(e, true)) {
+      onDrawingActiveChange?.(false);
+      return;
+    }
+
+    if (erasingNowRef.current) {
+      erasingNowRef.current = false;
+      const startPt = eraserStartPtRef.current;
+      const moved = eraserMovedRef.current;
+      const collected = Array.from(erasedTargetsRef.current.values());
+      eraserTrailRef.current = [];
+      erasedTargetsRef.current.clear();
+      eraserStartPtRef.current = null;
+      eraserMovedRef.current = false;
+      onDrawingActiveChange?.(false);
+      redrawInk();
+
+      // Granular tap-erase: tapping slightly right removes dot; slightly left removes accidental
+      if (!moved && startPt && geom) {
+        for (const m of geom.measures) {
+          const ls = m.lineSpacing;
+          for (const h of m.notes) {
+            if (h.isRest) continue;
+            const dx = startPt.x - h.x;
+            const dy = Math.abs(startPt.y - h.y);
+            if (dy > ls * 1.3) continue;
+            if (dx >= ls * 0.35 && dx <= ls * 2.1) {
+              const slots = getMeasureNoteSlots(xml, h.measureNumber);
+              const sl = slots.find((s) => s.noteIndex === h.chordRootNoteIndex);
+              if (sl && sl.dots > 0) {
+                const nextXml = eraseNoteModifier(xml, { measureNumber: h.measureNumber, noteIndex: h.chordRootNoteIndex }, 'dot');
+                if (nextXml !== xml) {
+                  onApplyXml(nextXml, { measureNumber: h.measureNumber });
+                  showToast('Punktierung entfernt', true);
+                  return;
+                }
+              }
+            }
+            if (dx <= -ls * 0.35 && dx >= -ls * 2.2) {
+              const slots = getMeasureNoteSlots(xml, h.measureNumber);
+              const sl = slots.find((s) => s.noteIndex === h.noteIndex);
+              if (sl && sl.alter !== undefined && sl.alter !== 0) {
+                const nextXml = eraseNoteModifier(xml, { measureNumber: h.measureNumber, noteIndex: h.noteIndex }, 'accidental');
+                if (nextXml !== xml) {
+                  onApplyXml(nextXml, { measureNumber: h.measureNumber });
+                  showToast('Vorzeichen entfernt', true);
+                  return;
+                }
+              }
+            }
+          }
+        }
+      }
+
+      if (collected.length > 0) {
+        const nextXml = batchDeleteNotes(xml, collected);
+        if (nextXml !== xml) {
+          onActiveMeasureChange?.(collected[0].measureNumber);
+          onApplyXml(nextXml, { measureNumber: collected[0].measureNumber });
+          showToast(collected.length > 1 ? `Gelöscht (${collected.length})` : 'Gelöscht', true);
+        }
+      }
+      return;
+    }
+
     if (!inkDrawingRef.current) return;
     inkDrawingRef.current = false;
+    onDrawingActiveChange?.(false);
 
     // A short tap outside the active measure/staff (empty space, adjacent measure, other clef/staff)
     // immediately commits ("Set") the pending ink strokes!
@@ -1480,6 +1931,9 @@ export const ScoreEditorCanvasOverlay: React.FC<ScoreEditorCanvasOverlayProps> =
           inkMeasureRef.current = null;
           inkStaffRef.current = null;
           setActiveInkStaff(null);
+          setLivePreviewActions([]);
+        } else {
+          scheduleLivePreview();
         }
         redrawInk();
         const nextXml = batchDeleteNotes(xml, delAct.targets);
@@ -1503,11 +1957,14 @@ export const ScoreEditorCanvasOverlay: React.FC<ScoreEditorCanvasOverlayProps> =
         if (pathLen < 8) {
           inkStrokesRef.current.pop();
           setInkStrokeCount(0);
+          setLivePreviewActions([]);
           redrawInk();
           return;
         }
       }
     }
+
+    scheduleLivePreview();
 
     if (inkCommitMode === 'auto-slow') {
       if (inkTimerRef.current !== null) window.clearTimeout(inkTimerRef.current);
@@ -1524,6 +1981,11 @@ export const ScoreEditorCanvasOverlay: React.FC<ScoreEditorCanvasOverlayProps> =
     trackPointerEnd(e, false);
     pendingOutsideStrokeRef.current = null;
     inkDrawingRef.current = false;
+    erasingNowRef.current = false;
+    eraserTrailRef.current = [];
+    erasedTargetsRef.current.clear();
+    onDrawingActiveChange?.(false);
+    redrawInk();
   };
 
   // ---------- SELECTION HIGHLIGHTING & CONTEXTUAL PILL ----------
@@ -1648,6 +2110,58 @@ export const ScoreEditorCanvasOverlay: React.FC<ScoreEditorCanvasOverlayProps> =
     onApplyXml(batchDeleteNotes(xml, selectedTargets));
     onSelectedTargetsChange([]);
   };
+
+  const handleStartCloneStamp = () => {
+    if (selectedTargets.length === 0) return;
+    const clip = extractNoteClip(xml, selectedTargets);
+    if (clip.length === 0) return;
+    setStampClip(clip);
+    onSelectedTargetsChange([]);
+    showToast(`${t(lang, 'editor.stampBanner')} (${clip.length})`, false);
+  };
+
+  // Live beat-fill calculation for the active handwriting measure & staff
+  const activeBeatFill = useMemo<{
+    used: number;
+    capacity: number;
+    state: 'under' | 'exact' | 'over';
+  } | null>(() => {
+    if (mode !== 'handwriting' || !activeInkStaff || livePreviewActions.length === 0) {
+      return null;
+    }
+    const capacity = activeInkStaff.beats * (4 / Math.max(1, activeInkStaff.beatType));
+    let existing = 0;
+    try {
+      const slots = getMeasureNoteSlots(xml, activeInkStaff.measureNumber);
+      for (const s of slots) {
+        if (s.staff !== activeInkStaff.staff || s.isRest || s.isChord) continue;
+        existing += s.durationBeats;
+      }
+    } catch {
+      existing = 0;
+    }
+    let pending = 0;
+    for (const act of livePreviewActions) {
+      if (act.kind !== 'insert' && act.kind !== 'chord') continue;
+      if (
+        act.measureNumber !== activeInkStaff.measureNumber ||
+        act.staff !== activeInkStaff.staff
+      ) {
+        continue;
+      }
+      if (act.kind === 'insert' && act.placementKind === 'chord') continue;
+      if (act.kind === 'chord' && act.chordTargetNoteIndex !== undefined) continue;
+      let d = DURATION_TO_BEATS[act.durationType] ?? 1;
+      if (act.dotted) d *= 1.5;
+      if (act.isTriplet) d *= 2 / 3;
+      pending += d;
+    }
+    const used = Math.round((existing + pending) * 100) / 100;
+    const eps = 0.05;
+    const state =
+      used > capacity + eps ? 'over' : Math.abs(used - capacity) <= eps ? 'exact' : 'under';
+    return { used, capacity, state };
+  }, [activeInkStaff, livePreviewActions, mode, xml]);
 
   // ---------- GHOST NOTE SVG RENDERER ----------
   const renderGhostSvg = (g: GhostPlacement) => {
@@ -1859,19 +2373,50 @@ export const ScoreEditorCanvasOverlay: React.FC<ScoreEditorCanvasOverlayProps> =
               />
             ))}
 
-          {mode === 'select' && marquee && (
-            <rect
-              className="sec-marquee-rect"
-              x={Math.min(marquee.x1, marquee.x2)}
-              y={Math.min(marquee.y1, marquee.y2)}
-              width={Math.abs(marquee.x2 - marquee.x1)}
-              height={Math.abs(marquee.y2 - marquee.y1)}
-              rx={4}
+          {mode === 'select' && lassoPoints && lassoPoints.length >= 2 && (
+            <polygon
+              className="sec-lasso-poly"
+              points={lassoPoints.map((p) => `${p.x.toFixed(1)},${p.y.toFixed(1)}`).join(' ')}
             />
           )}
 
           {activeGhost && renderGhostSvg(activeGhost)}
         </svg>
+
+        {/* Live Handwriting Recognition Preview Badges (shown BEFORE committing with "Set") */}
+        {mode === 'handwriting' &&
+          livePreviewActions.map((act, idx) => {
+            const topY = activeInkStaff
+              ? Math.max(4, activeInkStaff.staffTopY - Math.max(18, activeInkStaff.lineSpacing * 2.1))
+              : Math.max(4, act.y - 26);
+            return (
+              <div
+                key={`lp-${idx}-${act.kind}`}
+                className="sec-ink-preview-chip"
+                style={{ left: `${act.x}px`, top: `${topY}px` }}
+              >
+                {act.label}
+              </div>
+            );
+          })}
+
+        {/* Live Measure Beat-Fill Meter on the active handwriting measure */}
+        {mode === 'handwriting' && activeInkStaff && activeBeatFill && (
+          <div
+            className={`sec-beat-fill-pill is-${activeBeatFill.state}`}
+            style={{
+              left: `${activeInkStaff.x + activeInkStaff.width}px`,
+              top: `${Math.max(4, activeInkStaff.staffTopY - Math.max(22, activeInkStaff.lineSpacing * 2.4))}px`,
+            }}
+          >
+            {formatBeatValue(activeBeatFill.used)} / {formatBeatValue(activeBeatFill.capacity)}
+            {activeBeatFill.state === 'exact'
+              ? ` · ${t(lang, 'editor.beatFillFull')}`
+              : activeBeatFill.state === 'over'
+                ? ` · ${t(lang, 'editor.beatFillOver')}`
+                : ''}
+          </div>
+        )}
 
         {/* Positioned HTML badge directly centered above ghost notehead (avoids Chromium foreignObject offset quirk) */}
         {activeGhost && activeGhostBadgeLabel && (
@@ -1973,6 +2518,14 @@ export const ScoreEditorCanvasOverlay: React.FC<ScoreEditorCanvasOverlayProps> =
             </button>
             <button
               type="button"
+              className="sec-pill-btn"
+              onClick={handleStartCloneStamp}
+              title={t(lang, 'editor.stampTool')}
+            >
+              <Stamp size={13} />
+            </button>
+            <button
+              type="button"
               className="sec-pill-btn is-danger"
               onClick={handleDeleteSelection}
               title={t(lang, 'editor.selDelete')}
@@ -2057,10 +2610,83 @@ export const ScoreEditorCanvasOverlay: React.FC<ScoreEditorCanvasOverlayProps> =
           document.body
         )}
 
+      {/* Clone-Stamp Mode Banner (Select Mode) */}
+      {mode === 'select' &&
+        stampClip &&
+        stampClip.length > 0 &&
+        createPortal(
+          <div className="sec-stamp-banner" role="status">
+            <Stamp size={13} />
+            <span>
+              {t(lang, 'editor.stampBanner')} ({stampClip.length})
+            </span>
+            <button
+              type="button"
+              className="sec-pill-btn is-accent"
+              onClick={() => setStampClip(null)}
+            >
+              <Check size={13} /> {t(lang, 'editor.stampDone')}
+            </button>
+          </div>,
+          document.body
+        )}
+
       {/* Floating Ink HUD (Handwriting Batch Mode) */}
       {mode === 'handwriting' &&
         createPortal(
           <div className="sec-ink-hud" role="toolbar" aria-label={t(lang, 'editor.modeHandwriting')}>
+            <button
+              type="button"
+              className={`sec-pill-btn${isPenOnlyActive ? ' is-accent' : ''}`}
+              onClick={cyclePenMode}
+              title={
+                penMode === 'pen-only'
+                  ? t(lang, 'editor.stylusModePen')
+                  : penMode === 'all'
+                    ? t(lang, 'editor.stylusModeAll')
+                    : `${t(lang, 'editor.stylusModeAuto')} (${isPenOnlyActive ? t(lang, 'editor.stylusModePen') : t(lang, 'editor.stylusModeAll')})`
+              }
+            >
+              {isPenOnlyActive ? <PenTool size={13} /> : <Hand size={13} />}
+            </button>
+            <button
+              type="button"
+              className={`sec-pill-btn${eraserActive ? ' is-eraser-on' : ''}`}
+              onClick={() => setEraserActive((v) => !v)}
+              title={t(lang, 'editor.eraserTool')}
+            >
+              <Eraser size={13} />
+            </button>
+            <button
+              type="button"
+              className={`sec-pill-btn${inkAudioPreview ? ' is-accent' : ''}`}
+              onClick={() => setInkAudioPreview((v) => !v)}
+              title={inkAudioPreview ? t(lang, 'editor.inkAudioOn') : t(lang, 'editor.inkAudioOff')}
+            >
+              {inkAudioPreview ? <Volume2 size={13} /> : <VolumeX size={13} />}
+            </button>
+            {onRequestZoomFocus && (
+              <button
+                type="button"
+                className={`sec-pill-btn${writingFocusActive ? ' is-accent' : ''}`}
+                onClick={() => {
+                  if (writingFocusActive) {
+                    onRequestZoomFocus(null);
+                  } else {
+                    const center = activeInkStaff
+                      ? {
+                          x: activeInkStaff.x + activeInkStaff.width / 2,
+                          y: (activeInkStaff.staffTopY + activeInkStaff.staffBottomY) / 2,
+                        }
+                      : undefined;
+                    onRequestZoomFocus(2.0, center);
+                  }
+                }}
+                title={t(lang, 'editor.focusZoom')}
+              >
+                {writingFocusActive ? <Minimize2 size={13} /> : <ZoomIn size={13} />}
+              </button>
+            )}
             <button
               type="button"
               className="sec-pill-btn sec-ink-mode-btn"

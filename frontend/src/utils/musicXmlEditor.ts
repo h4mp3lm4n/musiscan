@@ -4366,3 +4366,166 @@ export function repairBrokenMusicXml(xml: string): string {
 
   return modified ? serializeXmlDoc(doc) : xml;
 }
+
+export interface NoteClipItem {
+  isRest: boolean;
+  durationType: EditorDuration;
+  dots: EditorDots;
+  isTriplet: boolean;
+  notes: Array<{
+    step: string;
+    octave: number;
+    alter: EditorAccidental;
+  }>;
+}
+
+/**
+ * Extracts a chronological clip of notes, chords, and rests from `targets`
+ * for rapid Clone-Stamp pasting across measures and staves.
+ */
+export function extractNoteClip(xml: string, targets: NoteTarget[]): NoteClipItem[] {
+  if (!targets.length) return [];
+  const doc = parseXmlDoc(xml);
+  if (!doc) return [];
+
+  const byMeasure = new Map<number, Set<number>>();
+  for (const tgt of targets) {
+    let set = byMeasure.get(tgt.measureNumber);
+    if (!set) {
+      set = new Set<number>();
+      byMeasure.set(tgt.measureNumber, set);
+    }
+    set.add(tgt.noteIndex);
+  }
+
+  const clip: NoteClipItem[] = [];
+  const sortedMeasures = Array.from(byMeasure.keys()).sort((a, b) => a - b);
+
+  for (const mNum of sortedMeasures) {
+    const idxSet = byMeasure.get(mNum)!;
+    const slots = getMeasureNoteSlots(xml, mNum);
+    const seenRoots = new Set<number>();
+
+    const targetedSlots = slots
+      .filter((s) => idxSet.has(s.noteIndex))
+      .sort((a, b) => a.noteIndex - b.noteIndex);
+
+    for (const s of targetedSlots) {
+      if (seenRoots.has(s.chordRootNoteIndex)) continue;
+      seenRoots.add(s.chordRootNoteIndex);
+
+      if (s.isRest) {
+        clip.push({
+          isRest: true,
+          durationType: s.durationType ?? 'quarter',
+          dots: (s.dots ?? 0) as EditorDots,
+          isTriplet: Boolean(s.hasTuplet),
+          notes: [],
+        });
+        continue;
+      }
+
+      const groupMembers = slots
+        .filter((m) => m.chordRootNoteIndex === s.chordRootNoteIndex && !m.isRest && m.step && m.octave !== undefined)
+        .filter((m) => idxSet.has(m.noteIndex) || idxSet.has(s.chordRootNoteIndex))
+        .map((m) => ({
+          step: m.step as string,
+          octave: m.octave as number,
+          alter: (m.alter ?? null) as EditorAccidental,
+        }));
+
+      if (groupMembers.length > 0) {
+        clip.push({
+          isRest: false,
+          durationType: s.durationType ?? 'quarter',
+          dots: (s.dots ?? 0) as EditorDots,
+          isTriplet: Boolean(s.hasTuplet),
+          notes: groupMembers,
+        });
+      }
+    }
+  }
+
+  return clip;
+}
+
+/**
+ * Stamps a previously extracted `NoteClipItem[]` sequentially into `(measureNumber, staff)`,
+ * preserving chords, rests, durations, dots, and triplets while respecting measure normalization.
+ */
+export function pasteNoteClipIntoMeasure(
+  xml: string,
+  measureNumber: number,
+  staff: number,
+  clip: NoteClipItem[]
+): string {
+  if (!clip.length) return xml;
+  let nextXml = xml;
+
+  for (const item of clip) {
+    if (item.isRest) {
+      nextXml = insertNoteSmart(nextXml, measureNumber, {
+        staff,
+        step: 'B',
+        octave: staff === 2 ? 3 : 4,
+        alter: null,
+        durationType: item.durationType,
+        dots: item.dots,
+        isRest: true,
+        isTriplet: item.isTriplet,
+        placementKind: 'single',
+      });
+      continue;
+    }
+
+    const beforeSlots = getMeasureNoteSlots(nextXml, measureNumber);
+    let chordAnchorIdx: number | undefined;
+    item.notes.forEach((n, idx) => {
+      const useChord = idx > 0 && chordAnchorIdx !== undefined;
+      nextXml = insertNoteSmart(nextXml, measureNumber, {
+        staff,
+        step: n.step,
+        octave: n.octave,
+        alter: n.alter,
+        durationType: item.durationType,
+        dots: item.dots,
+        isRest: false,
+        isTriplet: item.isTriplet,
+        placementKind: useChord ? 'chord' : 'single',
+        chordTargetNoteIndex: useChord ? chordAnchorIdx : undefined,
+      });
+      if (idx === 0) {
+        const afterSlots = getMeasureNoteSlots(nextXml, measureNumber);
+        const inserted = afterSlots.find(
+          (s) =>
+            !s.isRest &&
+            s.staff === staff &&
+            s.step === n.step &&
+            s.octave === n.octave &&
+            (s.noteIndex >= beforeSlots.length ||
+              beforeSlots[s.noteIndex]?.isRest ||
+              beforeSlots[s.noteIndex]?.step !== n.step ||
+              beforeSlots[s.noteIndex]?.octave !== n.octave)
+        );
+        if (inserted) chordAnchorIdx = inserted.noteIndex;
+      }
+    });
+  }
+
+  return nextXml;
+}
+
+/**
+ * Granularly removes only a note's augmentation dot(s) or explicit accidental (reverting alter
+ * to the active key signature / measure context) without deleting the note itself.
+ */
+export function eraseNoteModifier(
+  xml: string,
+  target: NoteTarget,
+  modifier: 'dot' | 'accidental'
+): string {
+  if (modifier === 'dot') {
+    return batchModifyNotes(xml, [target], { dots: 0 });
+  }
+  return batchModifyNotes(xml, [target], { alter: null });
+}

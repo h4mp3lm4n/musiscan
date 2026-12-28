@@ -18,6 +18,7 @@ export interface InkPoint {
   x: number;
   y: number;
   t?: number;
+  p?: number;
 }
 
 export type InkStroke = InkPoint[];
@@ -130,6 +131,25 @@ export interface DirectInkHairpinAction {
   label: string;
 }
 
+export interface DirectInkArticulationAction {
+  kind: 'articulation';
+  target: NoteTarget;
+  articulation: 'staccato' | 'accent' | 'tenuto';
+  x: number;
+  y: number;
+  confidence: number;
+  label: string;
+}
+
+export interface DirectInkBarlineAction {
+  kind: 'barline';
+  measureNumber: number;
+  x: number;
+  y: number;
+  confidence: number;
+  label: string;
+}
+
 export type DirectInkAction =
   | DirectInkInsertAction
   | DirectInkChordAction
@@ -137,8 +157,10 @@ export type DirectInkAction =
   | DirectInkSlurAction
   | DirectInkAccidentalAction
   | DirectInkDotAction
+  | DirectInkArticulationAction
   | DirectInkBeamAction
-  | DirectInkHairpinAction;
+  | DirectInkHairpinAction
+  | DirectInkBarlineAction;
 
 interface StrokeMetrics {
   index: number;
@@ -973,6 +995,45 @@ export function recognizeDirectInk(
   }
 
   // =========================================================================
+  // 1c) Detect standalone vertical Barline stroke spanning all 5 staff lines
+  //     (inserts a new blank measure right after the struck measure!)
+  // =========================================================================
+  for (const m of metrics) {
+    if (consumed.has(m.index)) continue;
+    const measure = findMeasureForPoint(geom, m.cx, m.cy, 2.5);
+    if (!measure) continue;
+    const ls = measure.lineSpacing;
+    const staffH = Math.max(12, measure.staffBottomY - measure.staffTopY);
+    const isFullBarline =
+      m.height >= staffH * 0.95 &&
+      m.width <= Math.max(9, ls * 0.9) &&
+      m.xReversals === 0 &&
+      m.pathLen <= m.height * 1.25 &&
+      m.minY <= measure.staffTopY + ls * 0.4 &&
+      m.maxY >= measure.staffBottomY - ls * 0.4;
+    if (!isFullBarline) continue;
+
+    const nearOtherStroke = metrics.some(
+      (o) =>
+        o.index !== m.index &&
+        !consumed.has(o.index) &&
+        boxesClose(m, o, ls * 1.5, ls * 1.5)
+    );
+    if (nearOtherStroke) continue;
+    if (findOverlappingNotes(geom, m, ls * 0.4).length > 0) continue;
+
+    consumed.add(m.index);
+    actions.push({
+      kind: 'barline',
+      measureNumber: measure.measureNumber,
+      x: m.cx,
+      y: m.cy,
+      confidence: 0.85,
+      label: `Neuer Takt (nach T.${measure.measureNumber})`,
+    });
+  }
+
+  // =========================================================================
   // 2) Detect Slur / Tie Arc spanning two existing rendered notes
   // =========================================================================
   for (const m of metrics) {
@@ -1572,6 +1633,101 @@ export function recognizeDirectInk(
             label: 'Punktierung (.)',
           });
           continue;
+        }
+      }
+    }
+
+    // -----------------------------------------------------------------------
+    // 5.0c) Retroactive Articulations (`.` staccato, `−` tenuto, `>` accent)
+    //       drawn strictly ABOVE or BELOW an existing pitched notehead
+    // -----------------------------------------------------------------------
+    if (cluster.length === 1 && overlappingBeams === 0) {
+      const s = cluster[0];
+      let nearestVertHit: RenderedNoteHit | null = null;
+      let bestArtScore = Infinity;
+      for (const h of measure.notes) {
+        if (h.isRest) continue;
+        const absDx = Math.abs(s.cx - h.x);
+        const absDy = Math.abs(s.cy - h.y);
+        if (absDx <= ls * 1.25 && absDy >= ls * 0.55 && absDy <= ls * 2.8) {
+          const score = absDx * 2.2 + absDy;
+          if (score < bestArtScore) {
+            bestArtScore = score;
+            nearestVertHit = h;
+          }
+        }
+      }
+      if (nearestVertHit) {
+        const absDx = Math.abs(s.cx - nearestVertHit.x);
+        // Staccato dot directly above/below notehead
+        if (isSmallDotStroke(s, ls) && absDx <= ls * 0.85) {
+          actions.push({
+            kind: 'articulation',
+            target: {
+              measureNumber: nearestVertHit.measureNumber,
+              noteIndex: nearestVertHit.chordRootNoteIndex ?? nearestVertHit.noteIndex,
+            },
+            articulation: 'staccato',
+            x: s.cx,
+            y: s.cy,
+            confidence: 0.86,
+            label: 'Staccato (·)',
+          });
+          continue;
+        }
+        // Tenuto horizontal bar directly above/below notehead
+        if (isHorizontalBarStroke(s, ls) && s.width <= ls * 2.0 && absDx <= ls * 1.1) {
+          actions.push({
+            kind: 'articulation',
+            target: {
+              measureNumber: nearestVertHit.measureNumber,
+              noteIndex: nearestVertHit.chordRootNoteIndex ?? nearestVertHit.noteIndex,
+            },
+            articulation: 'tenuto',
+            x: s.cx,
+            y: s.cy,
+            confidence: 0.84,
+            label: 'Tenuto (−)',
+          });
+          continue;
+        }
+        // Accent (`>`) compact right-pointing chevron above/below notehead
+        const xRevsAcc = countAxisReversals(s.points, 'x', Math.max(2, ls * 0.18));
+        if (
+          s.width >= ls * 0.65 &&
+          s.width <= ls * 2.45 &&
+          s.height >= ls * 0.4 &&
+          s.height <= ls * 1.9 &&
+          xRevsAcc === 1
+        ) {
+          const band = Math.max(2.5, s.width * 0.32);
+          const leftPts = s.points.filter((p) => p.x <= s.minX + band);
+          const rightPts = s.points.filter((p) => p.x >= s.maxX - band);
+          const spreadY = (pts: InkPoint[]) => {
+            if (!pts.length) return 0;
+            let lo = Infinity;
+            let hi = -Infinity;
+            for (const p of pts) {
+              if (p.y < lo) lo = p.y;
+              if (p.y > hi) hi = p.y;
+            }
+            return hi - lo;
+          };
+          if (leftPts.length && rightPts.length && spreadY(leftPts) >= Math.max(ls * 0.35, spreadY(rightPts) * 1.6)) {
+            actions.push({
+              kind: 'articulation',
+              target: {
+                measureNumber: nearestVertHit.measureNumber,
+                noteIndex: nearestVertHit.chordRootNoteIndex ?? nearestVertHit.noteIndex,
+              },
+              articulation: 'accent',
+              x: s.cx,
+              y: s.cy,
+              confidence: 0.85,
+              label: 'Akzent (>)',
+            });
+            continue;
+          }
         }
       }
     }
@@ -2421,10 +2577,11 @@ export function recognizeDirectInk(
   actions.sort((a, b) => {
     const rank = (k: DirectInkAction['kind']) => {
       if (k === 'delete') return 0;
-      if (k === 'accidental' || k === 'dot') return 1;
+      if (k === 'accidental' || k === 'dot' || k === 'articulation') return 1;
       if (k === 'beam') return 2;
       if (k === 'slur') return 3;
       if (k === 'hairpin') return 4;
+      if (k === 'barline') return 6;
       return 5;
     };
     const ra = rank(a.kind);

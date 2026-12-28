@@ -948,6 +948,64 @@ export function findNotesInMarquee(
   });
 }
 
+function pointToSegmentDist(
+  px: number,
+  py: number,
+  ax: number,
+  ay: number,
+  bx: number,
+  by: number
+): number {
+  const dx = bx - ax;
+  const dy = by - ay;
+  const lenSq = dx * dx + dy * dy;
+  if (lenSq <= 0.0001) return Math.hypot(px - ax, py - ay);
+  const t = Math.max(0, Math.min(1, ((px - ax) * dx + (py - ay) * dy) / lenSq));
+  return Math.hypot(px - (ax + t * dx), py - (ay + t * dy));
+}
+
+/**
+ * Returns all rendered notes enclosed by (or closely grazed by) a freeform lasso polygon.
+ * Ideal for isolating diagonal eighth/16th runs without grabbing neighboring staves or beats.
+ */
+export function findNotesInPolygon(
+  geom: ScoreGeometryMap,
+  polygon: Array<{ x: number; y: number }>
+): RenderedNoteHit[] {
+  if (polygon.length < 3) return [];
+  let minX = Infinity;
+  let maxX = -Infinity;
+  let minY = Infinity;
+  let maxY = -Infinity;
+  for (const p of polygon) {
+    if (p.x < minX) minX = p.x;
+    if (p.x > maxX) maxX = p.x;
+    if (p.y < minY) minY = p.y;
+    if (p.y > maxY) maxY = p.y;
+  }
+  const pad = 8;
+
+  return geom.notes.filter((n) => {
+    if (n.x < minX - pad || n.x > maxX + pad || n.y < minY - pad || n.y > maxY + pad) {
+      return false;
+    }
+    let inside = false;
+    const edgeTol = Math.max(6, n.width * 0.45);
+    for (let i = 0, j = polygon.length - 1; i < polygon.length; j = i++) {
+      const pi = polygon[i];
+      const pj = polygon[j];
+      const intersects =
+        pi.y > n.y !== pj.y > n.y &&
+        n.x < ((pj.x - pi.x) * (n.y - pi.y)) / (pj.y - pi.y + 1e-9) + pi.x;
+      if (intersects) inside = !inside;
+      if (pointToSegmentDist(n.x, n.y, pj.x, pj.y, pi.x, pi.y) <= edgeTol) {
+        return true;
+      }
+    }
+    return inside;
+  });
+}
+
 /** Finds the nearest rendered notehead/rest within `maxDist` pixels (default 24px). */
 export function findNearestNoteHit(
   geom: ScoreGeometryMap,
