@@ -664,6 +664,11 @@ export const ScorePreview: React.FC<ScorePreviewProps> = ({
   const stepsRef = useRef<PlaybackStep[]>([]);
   const totalBeatsRef = useRef<number>(0);
   const rawXmlRef = useRef<string | null>(null);
+  const xmlSystemBreaksRef = useRef<number[]>([]);
+  const prevMusicXmlByProjectRef = useRef<{ projectId?: string; url: string | null }>({
+    projectId: undefined,
+    url: null,
+  });
   const renderSeqRef = useRef<number>(0);
   const beatsPerMeasureRef = useRef<number>(4);
 
@@ -810,12 +815,28 @@ export const ScorePreview: React.FC<ScorePreviewProps> = ({
       osmd.cursor.CursorOptions.follow = shouldFollow;
     }
     const wantMultiRest = !editorActive;
+    const cw = containerRef.current?.clientWidth || window.innerWidth;
+    const isNarrow = cw < 560;
     if (
       osmd.EngravingRules.AutoGenerateMultipleRestMeasuresFromRestMeasures !== wantMultiRest ||
-      osmd.EngravingRules.RenderMultipleRestMeasures !== wantMultiRest
+      osmd.EngravingRules.RenderMultipleRestMeasures !== wantMultiRest ||
+      osmd.EngravingRules.StretchLastSystemLine !== editorActive
     ) {
       osmd.EngravingRules.AutoGenerateMultipleRestMeasuresFromRestMeasures = wantMultiRest;
       osmd.EngravingRules.RenderMultipleRestMeasures = wantMultiRest;
+      if (editorActive) {
+        osmd.EngravingRules.StaffDistance = isNarrow ? 7.4 : 8.5;
+        osmd.EngravingRules.BetweenStaffDistance = isNarrow ? 6.2 : 7.2;
+        osmd.EngravingRules.MinimumDistanceBetweenSystems = isNarrow ? 5.5 : 6.5;
+        osmd.EngravingRules.VoiceSpacingAddendVexflow = isNarrow ? 3.2 : 4.2;
+        osmd.EngravingRules.StretchLastSystemLine = true;
+      } else {
+        osmd.EngravingRules.StaffDistance = isNarrow ? 6.2 : 7.0;
+        osmd.EngravingRules.BetweenStaffDistance = isNarrow ? 5.0 : 6.0;
+        osmd.EngravingRules.MinimumDistanceBetweenSystems = isNarrow ? 3.2 : 4.2;
+        osmd.EngravingRules.VoiceSpacingAddendVexflow = isNarrow ? 1.8 : 3.0;
+        osmd.EngravingRules.StretchLastSystemLine = false;
+      }
       if (displayModeRef.current !== 'scan' && containerRef.current && osmd.Sheet) {
         const sTop = scoreScrollRef.current?.scrollTop ?? 0;
         const sLeft = scoreScrollRef.current?.scrollLeft ?? 0;
@@ -1054,16 +1075,12 @@ export const ScorePreview: React.FC<ScorePreviewProps> = ({
     if (!pageAsset?.url) return;
 
     const xmlStr = rawXmlRef.current;
-    const sysBreaks: number[] = [];
+    const sysBreaks = xmlSystemBreaksRef.current;
     const mWeights: number[] = [];
     const measureRegex = /<measure\b[^>]*number="(\d+)"[^>]*>([\s\S]*?)(?=<\/measure>)/gi;
     let mMatch: RegExpExecArray | null;
     while ((mMatch = measureRegex.exec(xmlStr)) !== null) {
-      const mNum = parseInt(mMatch[1], 10);
       const body = mMatch[2];
-      if (mNum === 1 || /<print\b[^>]*new-system="yes"/i.test(body)) {
-        sysBreaks.push(mNum);
-      }
       const durMatches = Array.from(body.matchAll(/<note\b[^>]*>([\s\S]*?)<\/note>/gi)).filter(
         (nm) => !/<chord\b/i.test(nm[1])
       );
@@ -1074,6 +1091,16 @@ export const ScorePreview: React.FC<ScorePreviewProps> = ({
       mWeights.push(Math.max(0.35, Math.min(2.2, Math.sqrt(Math.max(4, durSum) / 24))));
     }
 
+    const isPageBoxesValid = (boxes: ScoreMeasureBox[], expectedCount: number): boolean => {
+      if (boxes.length === 0) return false;
+      if (expectedCount >= 3) {
+        for (const b of boxes) {
+          if (b.x1 - b.x0 > 0.72 || b.y1 - b.y0 > 0.45) return false;
+        }
+      }
+      return true;
+    };
+
     const pageCount = originalPages.length;
     const perPage = Math.ceil(totalMeasures / pageCount);
     const mStart = pIdx * perPage + 1;
@@ -1082,10 +1109,24 @@ export const ScorePreview: React.FC<ScorePreviewProps> = ({
     if (countForPage === 0) return;
 
     const existingForPage = measureBoxes.filter((b) => b.pageIdx === pIdx);
-    if (existingForPage.length === countForPage) {
-      if (pIdx === 0) {
-        const expectedRow0 =
-          sysBreaks.length >= 2 && sysBreaks[0] === 1 ? sysBreaks[1] - 1 : 0;
+    // Preserve valid exact boxes (e.g. native Rust OMR measureBoxes) whenever ALL measures 1..totalMeasures are cached
+    if (measureBoxes.length === totalMeasures && isPageBoxesValid(existingForPage, existingForPage.length)) {
+      if (pIdx === 0 && sysBreaks.length >= 2 && sysBreaks[0] === 1) {
+        const expectedRow0 = sysBreaks[1] - 1;
+        if (expectedRow0 > 0 && existingForPage.length > expectedRow0) {
+          const sameRowAsM1 = existingForPage.filter(
+            (b) => Math.abs(b.y0 - existingForPage[0].y0) < 0.045
+          ).length;
+          if (sameRowAsM1 === expectedRow0) return;
+        } else {
+          return;
+        }
+      } else {
+        return;
+      }
+    } else if (existingForPage.length === countForPage && isPageBoxesValid(existingForPage, countForPage)) {
+      if (pIdx === 0 && sysBreaks.length >= 2 && sysBreaks[0] === 1) {
+        const expectedRow0 = sysBreaks[1] - 1;
         if (expectedRow0 > 0 && existingForPage.length > expectedRow0) {
           const sameRowAsM1 = existingForPage.filter(
             (b) => Math.abs(b.y0 - existingForPage[0].y0) < 0.045
@@ -1110,7 +1151,7 @@ export const ScorePreview: React.FC<ScorePreviewProps> = ({
           const detected = await detectVisualMeasureBoxesFromImage(
             pageAsset.url,
             countForPage,
-            pageBreaks.length > 0 ? pageBreaks : undefined,
+            pageBreaks.length >= 2 ? pageBreaks : undefined,
             pageWeights.length === countForPage ? pageWeights : undefined
           );
           if (cancelled || detected.length === 0) return;
@@ -1196,6 +1237,7 @@ export const ScorePreview: React.FC<ScorePreviewProps> = ({
     osmdNeedsDeferredRenderRef.current = false;
     renderSeqRef.current++;
     rawXmlRef.current = null;
+    xmlSystemBreaksRef.current = [];
     setError(null);
     setLoading(false);
     try {
@@ -1274,12 +1316,20 @@ export const ScorePreview: React.FC<ScorePreviewProps> = ({
 
   useEffect(() => {
     if (isProjectLoading) return;
+    const prev = prevMusicXmlByProjectRef.current;
+    const justGainedXmlOnSameProject =
+      prev.projectId === projectId && !prev.url && Boolean(musicXmlUrl);
+    prevMusicXmlByProjectRef.current = { projectId, url: musicXmlUrl };
+    if (justGainedXmlOnSameProject) {
+      setDisplayMode('score');
+      return;
+    }
     if (!musicXmlUrl && hasOriginal) {
       setDisplayMode('scan');
     } else if (musicXmlUrl && !hasOriginal) {
       setDisplayMode('score');
     }
-  }, [musicXmlUrl, hasOriginal, isProjectLoading]);
+  }, [musicXmlUrl, hasOriginal, isProjectLoading, projectId]);
 
   // Single clean debounced resize / orientation handler (replaces OSMD's leaking global autoResize listener)
   useEffect(() => {
@@ -1746,12 +1796,26 @@ export const ScorePreview: React.FC<ScorePreviewProps> = ({
 
     if (!musicXmlUrl) {
       rawXmlRef.current = null;
+      xmlSystemBreaksRef.current = [];
       setError(null);
       setLoading(false);
       return;
     }
 
     let cancelled = false;
+
+    const extractRawSystemBreaks = (xml: string): number[] => {
+      const breaks: number[] = [];
+      const re = /<measure\b[^>]*number="(\d+)"[^>]*>([\s\S]*?)(?=<\/measure>)/gi;
+      let match: RegExpExecArray | null;
+      while ((match = re.exec(xml)) !== null) {
+        const mNum = parseInt(match[1], 10);
+        if (mNum === 1 || /<print\b[^>]*new-system="yes"/i.test(match[2])) {
+          breaks.push(mNum);
+        }
+      }
+      return breaks;
+    };
 
     const loadTimelineOnly = async (rawXmlInput?: string) => {
       try {
@@ -1760,6 +1824,7 @@ export const ScorePreview: React.FC<ScorePreviewProps> = ({
           : `${musicXmlUrl}?v=${encodeURIComponent(cacheKey)}`;
         const rawXml = rawXmlInput ?? (await api.fetchText(fetchUrl));
         if (cancelled || seq !== renderSeqRef.current) return;
+        xmlSystemBreaksRef.current = extractRawSystemBreaks(rawXml);
         const xmlText = sanitizeScoreXml(rawXml);
         rawXmlRef.current = xmlText;
         const beatsMatch = xmlText.match(/<beats>\s*(\d+)\s*<\/beats>/i);
@@ -1796,26 +1861,15 @@ export const ScorePreview: React.FC<ScorePreviewProps> = ({
       }
     };
 
-    if (displayModeRef.current === 'scan' && (!osmdRef.current || !containerRef.current?.clientWidth)) {
-      void loadTimelineOnly(isSameProjectEdit && editedXml !== null ? editedXml : undefined);
-      return () => {
-        cancelled = true;
-      };
-    }
-
-    if (!containerRef.current) return;
-
-    if (!isSameProjectEdit || !osmdRef.current) {
-      setLoading(true);
-    }
-    setError(null);
     const savedScrollTop = scoreScrollRef.current?.scrollTop ?? 0;
     const savedScrollLeft = scoreScrollRef.current?.scrollLeft ?? 0;
 
     const renderScore = async (preservePlayback = isSameProjectEdit) => {
+      if (!containerRef.current) return;
       try {
-        // Yield 1 paint frame on full project switches so the loading spinner renders before heavy OSMD work
         if (!preservePlayback) {
+          setLoading(true);
+          setError(null);
           await new Promise<void>((r) =>
             window.requestAnimationFrame(() => window.setTimeout(r, 0))
           );
@@ -1830,6 +1884,7 @@ export const ScorePreview: React.FC<ScorePreviewProps> = ({
                   : `${musicXmlUrl}?v=${encodeURIComponent(cacheKey)}`
               );
         if (cancelled || seq !== renderSeqRef.current || !containerRef.current) return;
+        xmlSystemBreaksRef.current = extractRawSystemBreaks(rawXml);
         const xmlText = sanitizeScoreXml(rawXml);
         rawXmlRef.current = xmlText;
         const beatsMatch = xmlText.match(/<beats>\s*(\d+)\s*<\/beats>/i);
@@ -1893,7 +1948,18 @@ export const ScorePreview: React.FC<ScorePreviewProps> = ({
           osmd.EngravingRules.DefaultFontFamily = 'Georgia, "Times New Roman", serif';
           osmd.EngravingRules.AutoGenerateMultipleRestMeasuresFromRestMeasures = wantMultiRest;
           osmd.EngravingRules.RenderMultipleRestMeasures = wantMultiRest;
-          if (isNarrowMobile) {
+          if (editorActiveRef.current) {
+            osmd.EngravingRules.PageTopMargin = isNarrowMobile ? 1.2 : 1.6;
+            osmd.EngravingRules.PageLeftMargin = isNarrowMobile ? 0.8 : 2.0;
+            osmd.EngravingRules.PageRightMargin = isNarrowMobile ? 0.8 : 2.0;
+            osmd.EngravingRules.StaffDistance = isNarrowMobile ? 7.4 : 8.5;
+            osmd.EngravingRules.BetweenStaffDistance = isNarrowMobile ? 6.2 : 7.2;
+            osmd.EngravingRules.MinimumDistanceBetweenSystems = isNarrowMobile ? 5.5 : 6.5;
+            osmd.EngravingRules.MinSkyBottomDistBetweenSystems = isNarrowMobile ? 3.8 : 4.8;
+            osmd.EngravingRules.VoiceSpacingMultiplierVexflow = isNarrowMobile ? 0.82 : 0.92;
+            osmd.EngravingRules.VoiceSpacingAddendVexflow = isNarrowMobile ? 3.2 : 4.2;
+            osmd.EngravingRules.StretchLastSystemLine = true;
+          } else if (isNarrowMobile) {
             osmd.EngravingRules.CompactMode = true;
             osmd.EngravingRules.PageTopMargin = 1.1;
             osmd.EngravingRules.PageLeftMargin = 0.6;
@@ -1903,6 +1969,7 @@ export const ScorePreview: React.FC<ScorePreviewProps> = ({
             osmd.EngravingRules.MinSkyBottomDistBetweenSystems = 3.2;
             osmd.EngravingRules.VoiceSpacingMultiplierVexflow = 0.74;
             osmd.EngravingRules.VoiceSpacingAddendVexflow = 1.8;
+            osmd.EngravingRules.StretchLastSystemLine = false;
           } else {
             osmd.EngravingRules.PageTopMargin = 1.5;
             osmd.EngravingRules.PageLeftMargin = 2.2;
@@ -1910,6 +1977,7 @@ export const ScorePreview: React.FC<ScorePreviewProps> = ({
             osmd.EngravingRules.StaffDistance = 7.0;
             osmd.EngravingRules.BetweenStaffDistance = 6.0;
             osmd.EngravingRules.MinSkyBottomDistBetweenSystems = 4.2;
+            osmd.EngravingRules.StretchLastSystemLine = false;
           }
           osmdRef.current = osmd;
         }
@@ -2155,7 +2223,20 @@ export const ScorePreview: React.FC<ScorePreviewProps> = ({
       }
     };
 
-    renderOsmdNowRef.current = () => renderScore(true);
+    renderOsmdNowRef.current = () => renderScore(isSameProjectEdit);
+    if (displayModeRef.current === 'scan' && (!osmdRef.current || !containerRef.current?.clientWidth)) {
+      renderOsmdNowRef.current = () => renderScore(false);
+      void loadTimelineOnly(isSameProjectEdit && editedXml !== null ? editedXml : undefined);
+      return () => {
+        cancelled = true;
+      };
+    }
+
+    if (!containerRef.current) return;
+    if (!isSameProjectEdit || !osmdRef.current) {
+      setLoading(true);
+    }
+    setError(null);
     void renderScore(isSameProjectEdit);
     return () => {
       cancelled = true;
@@ -2172,7 +2253,7 @@ export const ScorePreview: React.FC<ScorePreviewProps> = ({
       return;
     }
     if (!musicXmlUrl) return;
-    if (osmdNeedsDeferredRenderRef.current && renderOsmdNowRef.current) {
+    if ((osmdNeedsDeferredRenderRef.current || !osmdRef.current) && renderOsmdNowRef.current) {
       window.requestAnimationFrame(() => {
         void renderOsmdNowRef.current?.();
       });

@@ -143,10 +143,10 @@ export async function detectVisualMeasureBoxesFromImage(
 
   let systems: StaffBand[] = [];
   if (singleStaves.length >= 2) {
-    if (expectedSystems > 0 && Math.abs(singleStaves.length - expectedSystems) <= 1) {
+    if (expectedSystems >= 2 && Math.abs(singleStaves.length - expectedSystems) <= 1) {
       systems = singleStaves;
     } else if (
-      expectedSystems > 0 &&
+      expectedSystems >= 2 &&
       Math.abs(Math.round(singleStaves.length / 2) - expectedSystems) <= 1
     ) {
       for (let i = 0; i < singleStaves.length; i += 2) {
@@ -189,7 +189,7 @@ export async function detectVisualMeasureBoxesFromImage(
   }
 
   // If stray lines caused systems > expectedSystems, merge the vertically closest pair until exact match
-  if (expectedSystems > 0) {
+  if (expectedSystems >= 2) {
     while (systems.length > expectedSystems) {
       let bestIdx = 0;
       let bestGap = Infinity;

@@ -410,10 +410,10 @@ function isSmallDotStroke(m: StrokeMetrics, ls: number): boolean {
 
 function isVerticalStemStroke(m: StrokeMetrics, ls: number): boolean {
   return (
-    m.height >= ls * 1.5 &&
-    m.width <= Math.max(ls * 0.85, m.height * 0.42) &&
+    m.height >= ls * 1.35 &&
+    m.width <= Math.max(ls * 0.95, m.height * 0.48) &&
     m.xReversals <= 1 &&
-    m.pathLen <= m.height * 1.45
+    m.pathLen <= m.height * 1.5
   );
 }
 
@@ -584,7 +584,13 @@ function classifyNoteheadStroke(m: StrokeMetrics, ls: number): HeadCandidate | n
     const diagLen = Math.hypot(m.width, m.height);
     const diagSlope = m.height / Math.max(1, m.width);
     const isBottomLeftToTopRight =
-      diagDx * diagDy < 0 && Math.abs(diagDx) >= ls * 0.25 && Math.abs(diagDy) >= ls * 0.22;
+      diagDx * diagDy < 0 && Math.abs(diagDx) >= ls * 0.22 && Math.abs(diagDy) >= ls * 0.18;
+    const isTopLeftToBottomRightFlag =
+      diagDx * diagDy > 0 &&
+      m.xReversals === 0 &&
+      m.yReversals === 0 &&
+      m.pathLen <= diagLen * 1.35 &&
+      m.interiorDensity < 0.22;
     const isCompactSlashHead =
       isBottomLeftToTopRight &&
       m.width <= ls * 2.0 &&
@@ -608,34 +614,25 @@ function classifyNoteheadStroke(m: StrokeMetrics, ls: number): HeadCandidate | n
       };
     }
 
-    const isOpenStraightOrCurve =
-      m.startEndDist >= Math.max(m.width, m.height) * 0.78 &&
-      m.pathLen <= m.startEndDist * 1.45 &&
-      m.xReversals <= 1 &&
-      m.yReversals <= 1;
-    if (isOpenStraightOrCurve) {
-      return null;
-    }
-
     const perimeterApprox = Math.PI * ((m.width + m.height) / 2);
-    const isClosed = m.startEndDist <= Math.max(m.width, m.height) * 0.72;
-    const isVerySmallFilled = m.width <= ls * 0.85 && m.height <= ls * 0.85 && m.pathLen >= (m.width + m.height) * 1.2;
+    const isClosed = m.startEndDist <= Math.max(m.width, m.height) * 0.95;
+    const isVerySmallFilled =
+      m.width <= ls * 0.85 && m.height <= ls * 0.85 && m.pathLen >= (m.width + m.height) * 1.1;
     const isDenseFilled =
-      m.interiorDensity >= 0.14 ||
-      m.pathLen >= perimeterApprox * 1.55 ||
+      m.interiorDensity >= 0.16 ||
+      m.pathLen >= perimeterApprox * 1.52 ||
       m.xReversals >= 3 ||
       m.yReversals >= 3 ||
       isVerySmallFilled;
 
     const isHollowOval =
-      isClosed &&
       !isDenseFilled &&
-      m.aspect >= 0.55 &&
-      m.aspect <= 2.15 &&
-      m.width >= ls * 0.55 &&
-      m.height >= ls * 0.45 &&
-      m.pathLen >= perimeterApprox * 0.65 &&
-      m.pathLen <= perimeterApprox * 1.52;
+      m.aspect >= 0.5 &&
+      m.aspect <= 2.3 &&
+      m.width >= ls * 0.5 &&
+      m.height >= ls * 0.42 &&
+      ((isClosed && m.pathLen >= perimeterApprox * 0.6 && m.pathLen <= perimeterApprox * 1.55) ||
+        (m.xReversals >= 1 && m.yReversals >= 1 && m.interiorDensity < 0.15));
 
     if (isHollowOval) {
       return {
@@ -649,7 +646,26 @@ function classifyNoteheadStroke(m: StrokeMetrics, ls: number): HeadCandidate | n
       };
     }
 
-    if (isDenseFilled || (isClosed && m.aspect >= 0.5 && m.aspect <= 2.1)) {
+    if (isTopLeftToBottomRightFlag) {
+      return null;
+    }
+
+    const isOpenStraightOrCurve =
+      m.startEndDist >= Math.max(m.width, m.height) * 0.78 &&
+      m.pathLen <= m.startEndDist * 1.45 &&
+      m.xReversals <= 1 &&
+      m.yReversals <= 1;
+    if (isOpenStraightOrCurve) {
+      return null;
+    }
+
+    if (
+      isDenseFilled ||
+      (isClosed && m.aspect >= 0.48 && m.aspect <= 2.2) ||
+      (m.width <= ls * 2.2 &&
+        m.height <= ls * 1.75 &&
+        Math.max(m.width, m.height) >= Math.max(3, ls * 0.3))
+    ) {
       return {
         cx: m.cx,
         cy: m.cy,
@@ -829,12 +845,7 @@ function findOverlappingNotes(
 function boxesClose(a: StrokeMetrics, b: StrokeMetrics, hGap: number, vGap: number): boolean {
   const dx = Math.max(0, Math.max(a.minX - b.maxX, b.minX - a.maxX));
   const dy = Math.max(0, Math.max(a.minY - b.maxY, b.minY - a.maxY));
-  if (dx > hGap || dy > vGap) return false;
-  if (a.tStart > 0 && b.tStart > 0) {
-    const dt = Math.min(Math.abs(a.tStart - b.tEnd), Math.abs(b.tStart - a.tEnd));
-    if (dt > 4000) return false;
-  }
-  return true;
+  return dx <= hGap && dy <= vGap;
 }
 
 function detectScribbleDeleteFromMetrics(
@@ -845,8 +856,8 @@ function detectScribbleDeleteFromMetrics(
   const measure = findMeasureForPoint(geom, m.cx, m.cy);
   const ls = measure?.lineSpacing ?? avgLs;
   const xRevs = countAxisReversals(m.points, 'x', Math.max(3.5, ls * 0.32));
-  if (xRevs >= 3 && m.width >= ls * 0.9 && m.pathLen >= (m.width + m.height) * 1.7) {
-    const hits = findOverlappingNotes(geom, m, Math.max(6, ls * 0.6));
+  if (xRevs >= 4 && m.width >= ls * 1.45 && m.pathLen >= (m.width + m.height) * 2.2) {
+    const hits = findOverlappingNotes(geom, m, Math.max(6, ls * 0.55)).filter((h) => !h.isRest);
     if (hits.length > 0) {
       const dedupTargets = new Map<string, NoteTarget>();
       for (const h of hits) {
@@ -992,45 +1003,6 @@ export function recognizeDirectInk(
         break;
       }
     }
-  }
-
-  // =========================================================================
-  // 1c) Detect standalone vertical Barline stroke spanning all 5 staff lines
-  //     (inserts a new blank measure right after the struck measure!)
-  // =========================================================================
-  for (const m of metrics) {
-    if (consumed.has(m.index)) continue;
-    const measure = findMeasureForPoint(geom, m.cx, m.cy, 2.5);
-    if (!measure) continue;
-    const ls = measure.lineSpacing;
-    const staffH = Math.max(12, measure.staffBottomY - measure.staffTopY);
-    const isFullBarline =
-      m.height >= staffH * 0.95 &&
-      m.width <= Math.max(9, ls * 0.9) &&
-      m.xReversals === 0 &&
-      m.pathLen <= m.height * 1.25 &&
-      m.minY <= measure.staffTopY + ls * 0.4 &&
-      m.maxY >= measure.staffBottomY - ls * 0.4;
-    if (!isFullBarline) continue;
-
-    const nearOtherStroke = metrics.some(
-      (o) =>
-        o.index !== m.index &&
-        !consumed.has(o.index) &&
-        boxesClose(m, o, ls * 1.5, ls * 1.5)
-    );
-    if (nearOtherStroke) continue;
-    if (findOverlappingNotes(geom, m, ls * 0.4).length > 0) continue;
-
-    consumed.add(m.index);
-    actions.push({
-      kind: 'barline',
-      measureNumber: measure.measureNumber,
-      x: m.cx,
-      y: m.cy,
-      confidence: 0.85,
-      label: `Neuer Takt (nach T.${measure.measureNumber})`,
-    });
   }
 
   // =========================================================================
@@ -1376,81 +1348,228 @@ export function recognizeDirectInk(
   };
 
   // =========================================================================
-  // 4) Cluster remaining strokes by spatial proximity on the same measure/staff
-  //    (strictly stem-driven so melodic runs NEVER collapse into chords!)
+  // 4) Per-(measure, staff) Stem-First & Beam-First Column Assembly
+  //    (replaces fragile BFS chaining so rapid multi-note runs NEVER drop heads or merge!)
   // =========================================================================
   const activeMetrics = metrics.filter((m) => !consumed.has(m.index));
-  const strokeRoleCache = new Map<number, { isHead: boolean; isStem: boolean }>();
+  const strokesByStaff = new Map<string, { measure: MeasureStaffGeometry; strokes: StrokeMetrics[] }>();
   for (const m of activeMetrics) {
-    const meas = findMeasureForPoint(geom, m.cx, m.cy);
-    const ls = meas?.lineSpacing ?? avgLs;
-    strokeRoleCache.set(m.index, {
-      isHead: classifyNoteheadStroke(m, ls) !== null,
-      isStem: isVerticalStemStroke(m, ls),
-    });
+    const meas = findMeasureForPoint(geom, m.cx, m.cy, 5.0);
+    if (!meas) continue;
+    const key = `${meas.measureNumber}:${meas.staff}`;
+    let entry = strokesByStaff.get(key);
+    if (!entry) {
+      entry = { measure: meas, strokes: [] };
+      strokesByStaff.set(key, entry);
+    }
+    entry.strokes.push(m);
   }
 
-  const visited = new Set<number>();
   const clusters: StrokeMetrics[][] = [];
 
-  for (const seed of activeMetrics) {
-    if (visited.has(seed.index)) continue;
-    const queue: StrokeMetrics[] = [seed];
-    const cluster: StrokeMetrics[] = [];
-    const clusterStems: StrokeMetrics[] = [];
-    const clusterHeads: StrokeMetrics[] = [];
-    visited.add(seed.index);
+  for (const { measure: meas, strokes } of strokesByStaff.values()) {
+    const ls = meas.lineSpacing;
+    const rawStems: StrokeMetrics[] = [];
+    const rawHeads: Array<{ m: StrokeMetrics; head: HeadCandidate }> = [];
+    const others: StrokeMetrics[] = [];
 
-    const seedRole = strokeRoleCache.get(seed.index)!;
-    if (seedRole.isStem) clusterStems.push(seed);
-    if (seedRole.isHead) clusterHeads.push(seed);
+    for (const s of strokes) {
+      if (isVerticalStemStroke(s, ls)) {
+        rawStems.push(s);
+      } else {
+        const h = classifyNoteheadStroke(s, ls);
+        if (h) rawHeads.push({ m: s, head: h });
+        else others.push(s);
+      }
+    }
 
-    const seedMeasure = findMeasureForPoint(geom, seed.cx, seed.cy);
-    const ls = seedMeasure?.lineSpacing ?? avgLs;
+    // Protect accidental vertical bars (`#`, `b`, `♮`) sitting strictly left of a notehead/stem
+    const noteStems: StrokeMetrics[] = [];
+    for (const st of rawStems) {
+      const hasRightAnchor =
+        rawHeads.some((rh) => rh.m.cx > st.cx + ls * 0.95 && Math.abs(rh.m.cy - st.cy) <= ls * 3.0) ||
+        rawStems.some((o) => o !== st && o.cx > st.cx + ls * 0.95 && Math.abs(o.cy - st.cy) <= ls * 3.0);
+      const crossesHorizBar = others.some(
+        (o) =>
+          o.width >= o.height * 0.9 &&
+          Math.abs(o.cy - st.cy) <= st.height * 0.7 &&
+          o.minX <= st.maxX + ls * 0.5 &&
+          o.maxX >= st.minX - ls * 0.5
+      );
+      const besideVertAcc = rawStems.some(
+        (o) => o !== st && Math.abs(o.cx - st.cx) <= ls * 0.95 && Math.abs(o.cy - st.cy) <= ls * 1.4
+      );
+      if (hasRightAnchor && (crossesHorizBar || besideVertAcc)) {
+        others.push(st);
+      } else {
+        noteStems.push(st);
+      }
+    }
 
-    while (queue.length > 0) {
-      const cur = queue.shift()!;
-      cluster.push(cur);
-      const curRole = strokeRoleCache.get(cur.index)!;
+    // Build stem columns sorted left-to-right (deduplicated within ls * 0.65)
+    interface ColBucket {
+      cx: number;
+      stems: StrokeMetrics[];
+      strokes: StrokeMetrics[];
+      heads: StrokeMetrics[];
+    }
+    const cols: ColBucket[] = [];
+    for (const st of [...noteStems].sort((a, b) => a.cx - b.cx)) {
+      const existing = cols.find((c) => c.stems.length > 0 && Math.abs(c.cx - st.cx) <= ls * 0.65);
+      if (existing) {
+        existing.stems.push(st);
+        existing.strokes.push(st);
+        existing.cx = existing.stems.reduce((acc, s) => acc + s.cx, 0) / existing.stems.length;
+      } else {
+        cols.push({ cx: st.cx, stems: [st], strokes: [st], heads: [] });
+      }
+    }
 
-      for (const cand of activeMetrics) {
-        if (visited.has(cand.index)) continue;
-        const candMeasure = findMeasureForPoint(geom, cand.cx, cand.cy);
+    // Attach each HeadCandidate to its closest stem column if horizontally & vertically near
+    const unattachedHeads: StrokeMetrics[] = [];
+    for (const rh of rawHeads) {
+      let bestCol: ColBucket | null = null;
+      let bestDist = Infinity;
+      for (const col of cols) {
+        const sMinY = Math.min(...col.stems.map((s) => s.minY));
+        const sMaxY = Math.max(...col.stems.map((s) => s.maxY));
+        const dx = Math.abs(rh.m.cx - col.cx);
         if (
-          seedMeasure &&
-          candMeasure &&
-          (seedMeasure.measureNumber !== candMeasure.measureNumber ||
-            seedMeasure.staff !== candMeasure.staff)
+          dx <= ls * 1.45 &&
+          rh.m.cy >= sMinY - ls * 1.15 &&
+          rh.m.cy <= sMaxY + ls * 1.15 &&
+          dx < bestDist
         ) {
-          continue;
+          bestDist = dx;
+          bestCol = col;
         }
-        const candRole = strokeRoleCache.get(cand.index)!;
-        const cxDiff = Math.abs(cur.cx - cand.cx);
+      }
+      if (bestCol) {
+        bestCol.heads.push(rh.m);
+        bestCol.strokes.push(rh.m);
+      } else {
+        unattachedHeads.push(rh.m);
+      }
+    }
 
-        // Strictly prevent merging horizontally separated stems or notehead columns!
-        if (curRole.isHead && candRole.isHead && cxDiff > ls * 0.85) continue;
-        if (curRole.isStem && candRole.isStem && cxDiff > ls * 0.65) continue;
-        if (candRole.isStem && clusterStems.some((s) => Math.abs(s.cx - cand.cx) > ls * 0.65)) {
-          continue;
-        }
-        if (candRole.isHead && clusterHeads.some((h) => Math.abs(h.cx - cand.cx) > ls * 0.85)) {
-          continue;
-        }
-
-        // Allow vertical chord stacks at tightly aligned X even across a wider interval
-        const sameColumn = cxDiff <= Math.max(9, ls * 0.95);
-        const hGap = Math.max(8, ls * 1.05);
-        const vGap = sameColumn ? Math.max(44, ls * 5.2) : Math.max(20, ls * 2.5);
-        if (boxesClose(cur, cand, hGap, vGap)) {
-          visited.add(cand.index);
-          queue.push(cand);
-          if (candRole.isStem) clusterStems.push(cand);
-          if (candRole.isHead) clusterHeads.push(cand);
+    // Rescue stem columns that still have 0 HeadCandidates by grabbing ALL compact strokes hugging the stem
+    const usedOthers = new Set<number>();
+    for (const col of cols) {
+      if (col.heads.length > 0) continue;
+      const sMinY = Math.min(...col.stems.map((s) => s.minY));
+      const sMaxY = Math.max(...col.stems.map((s) => s.maxY));
+      for (const u of others) {
+        if (usedOthers.has(u.index)) continue;
+        const diagDx = u.end.x - u.start.x;
+        const diagDy = u.end.y - u.start.y;
+        const isTipFlag =
+          diagDx * diagDy > 0 &&
+          u.xReversals === 0 &&
+          u.yReversals === 0 &&
+          u.cx > col.cx + ls * 0.25 &&
+          (Math.abs(u.cy - sMinY) <= ls * 1.1 || Math.abs(u.cy - sMaxY) <= ls * 1.1);
+        const isRightDot = isSmallDotStroke(u, ls) && u.cx > col.cx + ls * 0.45;
+        if (
+          !isTipFlag &&
+          !isRightDot &&
+          u.width <= ls * 2.1 &&
+          u.height <= ls * 1.6 &&
+          u.pathLen >= ls * 0.3 &&
+          Math.abs(u.cx - col.cx) <= ls * 1.35 &&
+          u.cy >= sMinY - ls * 0.7 &&
+          u.cy <= sMaxY + ls * 0.7
+        ) {
+          col.heads.push(u);
+          col.strokes.push(u);
+          usedOthers.add(u.index);
         }
       }
     }
 
-    clusters.push(cluster);
+    // Group remaining unattached heads into tight stemless columns (<= ls * 0.85)
+    for (const hm of [...unattachedHeads].sort((a, b) => a.cx - b.cx)) {
+      const existing = cols.find((c) => c.stems.length === 0 && Math.abs(c.cx - hm.cx) <= ls * 0.85);
+      if (existing) {
+        existing.heads.push(hm);
+        existing.strokes.push(hm);
+        existing.cx = existing.heads.reduce((acc, h) => acc + h.cx, 0) / existing.heads.length;
+      } else {
+        cols.push({ cx: hm.cx, stems: [], strokes: [hm], heads: [hm] });
+      }
+    }
+
+    cols.sort((a, b) => a.cx - b.cx);
+
+    // Attach remaining non-head, non-stem strokes (ledgers, flags, dots, accidentals) or keep isolated
+    const isolatedOthers: StrokeMetrics[] = [];
+    for (const u of others) {
+      if (usedOthers.has(u.index)) continue;
+      if (cols.length === 0) {
+        isolatedOthers.push(u);
+        continue;
+      }
+      // Find nearest column horizontally
+      let targetCol: ColBucket | null = null;
+      let bestScore = Infinity;
+      for (const col of cols) {
+        const dx = u.cx - col.cx;
+        const absDx = Math.abs(dx);
+        const hYs = col.heads.length > 0 ? col.heads.map((h) => h.cy) : col.stems.map((s) => s.cy);
+        const minY = Math.min(...hYs) - ls * 1.5;
+        const maxY = Math.max(...hYs) + ls * 1.5;
+        const isLedger =
+          isHorizontalBarStroke(u, ls) &&
+          u.width <= ls * 2.8 &&
+          absDx <= ls * 1.4 &&
+          (u.cy > meas.staffBottomY + ls * 0.35 || u.cy < meas.staffTopY - ls * 0.35);
+        const isDot =
+          isSmallDotStroke(u, ls) && dx >= ls * 0.35 && dx <= ls * 2.2 && u.cy >= minY && u.cy <= maxY;
+        const isAcc = dx <= -ls * 0.55 && dx >= -ls * 3.4 && u.cy >= minY - ls * 1.2 && u.cy <= maxY + ls * 1.2;
+        const isFlag =
+          col.stems.length > 0 &&
+          dx >= -ls * 0.4 &&
+          dx <= ls * 2.1 &&
+          (Math.abs(u.cy - Math.min(...col.stems.map((s) => s.minY))) <= ls * 2.1 ||
+            Math.abs(u.cy - Math.max(...col.stems.map((s) => s.maxY))) <= ls * 2.1);
+
+        if (isLedger || isDot || isAcc || isFlag) {
+          if (absDx < bestScore) {
+            bestScore = absDx;
+            targetCol = col;
+          }
+        }
+      }
+      if (targetCol) {
+        targetCol.strokes.push(u);
+      } else {
+        isolatedOthers.push(u);
+      }
+    }
+
+    for (const col of cols) {
+      if (col.strokes.length > 0) clusters.push(col.strokes);
+    }
+
+    // Group any leftover isolated strokes tightly (e.g. 2-stroke eighth rests, standalone accidentals, '3')
+    const isoVisited = new Set<number>();
+    for (const seed of isolatedOthers) {
+      if (isoVisited.has(seed.index)) continue;
+      const isoCluster: StrokeMetrics[] = [];
+      const q: StrokeMetrics[] = [seed];
+      isoVisited.add(seed.index);
+      while (q.length > 0) {
+        const cur = q.shift()!;
+        isoCluster.push(cur);
+        for (const cand of isolatedOthers) {
+          if (isoVisited.has(cand.index)) continue;
+          if (boxesClose(cur, cand, Math.max(8, ls * 1.05), Math.max(16, ls * 2.0))) {
+            isoVisited.add(cand.index);
+            q.push(cand);
+          }
+        }
+      }
+      clusters.push(isoCluster);
+    }
   }
 
   // Sort clusters chronologically left-to-right per measure/staff

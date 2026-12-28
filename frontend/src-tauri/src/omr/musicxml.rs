@@ -1176,6 +1176,7 @@ fn finalize_measure(
     beam_group_ticks: i64,
     division: i64,
     is_pickup_allowed: bool,
+    has_two_staves: bool,
 ) -> Vec<Vec<MeasureItem>> {
     // 1. Separate non-note structural elements (attributes, dynamics, left/right barlines)
     let mut left_barlines: Vec<MeasureItem> = Vec::new();
@@ -1359,6 +1360,78 @@ fn finalize_measure(
                     n.voice = v_num;
                 }
                 by_voice.entry((staff, v_num)).or_default().push(ev);
+            }
+        }
+
+        // Ensure grand-staff slices always contain both staff 1 and staff 2 so an empty
+        // treble (or bass) staff gets a canonical full-measure rest ordered Staff 1 -> <backup> -> Staff 2.
+        if has_two_staves {
+            let has_s1 = by_voice.keys().any(|&(st, _)| st == 1);
+            let has_s2 = by_voice.keys().any(|&(st, _)| st == 2);
+            if has_s1 != has_s2 {
+                let max_staff_dur = by_voice
+                    .values()
+                    .map(|evs| evs.iter().map(|e| e.start + e.dur).max().unwrap_or(0))
+                    .max()
+                    .unwrap_or(0);
+                let is_pickup_bar = is_pickup_allowed
+                    && slice_idx == 0
+                    && max_staff_dur > 0
+                    && expected_ticks > 0
+                    && max_staff_dur < expected_ticks;
+                let rest_ticks = if is_pickup_bar {
+                    max_staff_dur
+                } else if expected_ticks > 0 {
+                    expected_ticks
+                } else {
+                    max_staff_dur.max(1)
+                };
+                let missing_staff: u8 = if !has_s1 { 1 } else { 2 };
+                let voice = xml_voice(missing_staff, 0);
+                let (note_type, dots) = if is_pickup_bar {
+                    let (nt, d) = ticks_to_note_type_dots(rest_ticks, division);
+                    (Some(nt), d)
+                } else {
+                    (None, 0)
+                };
+                let rest_note = NoteItem {
+                    is_chord: false,
+                    is_grace: false,
+                    is_measure_rest: !is_pickup_bar,
+                    pitch: None,
+                    duration: Some(rest_ticks),
+                    note_type,
+                    dots,
+                    time_mod: None,
+                    voice,
+                    staff: missing_staff,
+                    position: if missing_staff == 2 {
+                        "lower".into()
+                    } else {
+                        "upper".into()
+                    },
+                    beams: Vec::new(),
+                    articulations: Vec::new(),
+                    ornaments: Vec::new(),
+                    fermata: false,
+                    arpeggiate: false,
+                    slur_start: false,
+                    slur_stop: false,
+                    tie_start: false,
+                    tie_stop: false,
+                    tuplet_start: false,
+                    tuplet_stop: false,
+                };
+                by_voice.insert(
+                    (missing_staff, voice),
+                    vec![TimedChordEvent {
+                        staff: missing_staff,
+                        voice,
+                        start: 0,
+                        dur: rest_ticks,
+                        notes: vec![rest_note],
+                    }],
+                );
             }
         }
 
@@ -2701,8 +2774,14 @@ fn build_part_measures(
         let expected = calc_expected_ticks(active_beats, active_beat_type);
         let beam_group = calc_beam_group_ticks(active_beats, active_beat_type);
         let is_pickup = measures.is_empty();
-        let finalized_list =
-            finalize_measure(std::mem::take(cur), expected, beam_group, division, is_pickup);
+        let finalized_list = finalize_measure(
+            std::mem::take(cur),
+            expected,
+            beam_group,
+            division,
+            is_pickup,
+            has_two_staves,
+        );
         measures.extend(finalized_list);
         if *volta_closed_in_cur {
             *last_volta_measure = measures.len() as isize;

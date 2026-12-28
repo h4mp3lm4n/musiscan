@@ -1657,6 +1657,39 @@ mod tests {
     }
 
     #[test]
+    fn grand_staff_bass_only_measure_emits_treble_rest_and_backup_first() {
+        let mk = |rhythm: &str, pitch: &str, pos: &str| EncodedSymbol {
+            rhythm: rhythm.into(),
+            pitch: pitch.into(),
+            lift: "empty".into(),
+            articulation: "empty".into(),
+            slur: "empty".into(),
+            position: pos.into(),
+        };
+        let syms = vec![
+            mk("clef_G2", "nonote", "upper"),
+            mk("clef_F4", "nonote", "lower"),
+            mk("time_4_4", "nonote", "upper"),
+            mk("note_1", "C3", "lower"),
+            mk("barline", "nonote", "nonote"),
+        ];
+        let xml = super::musicxml::generate_musicxml(&syms, "Bass Only Test");
+        let rest_pos = xml
+            .find("<rest measure=\"yes\"/>")
+            .unwrap_or_else(|| panic!("Expected full-measure rest for empty treble staff:\n{xml}"));
+        let backup_pos = xml
+            .find("<backup><duration>4</duration></backup>")
+            .unwrap_or_else(|| panic!("Expected <backup><duration>4</duration></backup> between treble rest and bass note:\n{xml}"));
+        let bass_pos = xml
+            .find("<step>C</step><octave>3</octave>")
+            .unwrap_or_else(|| panic!("Expected bass C3 note in staff 2:\n{xml}"));
+        assert!(
+            rest_pos < backup_pos && backup_pos < bass_pos,
+            "Expected Staff 1 rest -> <backup> -> Staff 2 note order:\n{xml}"
+        );
+    }
+
+    #[test]
     fn generates_synchronized_multipart_vocal_and_piano_musicxml() {
         let mk = |rhythm: &str, pitch: &str, pos: &str| EncodedSymbol {
             rhythm: rhythm.into(),

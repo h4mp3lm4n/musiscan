@@ -2432,26 +2432,46 @@ export function setMeasureBarlineRepeat(
 export function insertBlankMeasureAfter(xml: string, measureNumber: number): string {
   const doc = parseXmlDoc(xml);
   if (!doc) return xml;
-  const part = doc.getElementsByTagName('part')[0];
-  if (!part) return xml;
-  const ref = findMeasureEl(doc, measureNumber);
-  const div = getDivisionsForMeasure(doc, measureNumber);
-  const newM = doc.createElement('measure');
-  newM.setAttribute('number', String(measureNumber + 1));
-  const restNote = doc.createElement('note');
-  const r = doc.createElement('rest');
-  r.setAttribute('measure', 'yes');
-  restNote.appendChild(r);
-  restNote.appendChild(createTextEl(doc, 'duration', String(div * 4)));
-  restNote.appendChild(createTextEl(doc, 'voice', '1'));
-  restNote.appendChild(createTextEl(doc, 'staff', '1'));
-  newM.appendChild(restNote);
+  const parts = Array.from(doc.getElementsByTagName('part'));
+  if (!parts.length) return xml;
 
-  if (ref && ref.nextSibling) part.insertBefore(newM, ref.nextSibling);
-  else part.appendChild(newM);
+  for (const part of parts) {
+    const measures = Array.from(part.children).filter((c) => c.tagName === 'measure');
+    const ref =
+      measures.find((m, idx) => getMeasureNumberAttr(m, idx) === measureNumber) ||
+      measures[measureNumber - 1] ||
+      measures[measures.length - 1] ||
+      null;
+    const refNum = ref ? getMeasureNumberAttr(ref, measures.indexOf(ref)) : measureNumber;
+    const info = getMeasureTimeInfoDoc(doc, Math.max(1, refNum), part);
 
-  const all = Array.from(part.children).filter((c) => c.tagName === 'measure');
-  all.forEach((m, i) => m.setAttribute('number', String(i + 1)));
+    const newM = doc.createElement('measure');
+    newM.setAttribute('number', String(refNum + 1));
+
+    for (let s = 1; s <= info.stavesCount; s++) {
+      if (s > 1) {
+        const backup = doc.createElement('backup');
+        backup.appendChild(createTextEl(doc, 'duration', String(info.barTicks)));
+        newM.appendChild(backup);
+      }
+      const voice = detectPrimaryVoiceForStaffDoc(doc, s, part);
+      const restNote = doc.createElement('note');
+      const r = doc.createElement('rest');
+      r.setAttribute('measure', 'yes');
+      restNote.appendChild(r);
+      restNote.appendChild(createTextEl(doc, 'duration', String(info.barTicks)));
+      restNote.appendChild(createTextEl(doc, 'voice', voice));
+      restNote.appendChild(createTextEl(doc, 'staff', String(s)));
+      newM.appendChild(restNote);
+    }
+
+    if (ref && ref.nextSibling) part.insertBefore(newM, ref.nextSibling);
+    else part.appendChild(newM);
+
+    const all = Array.from(part.children).filter((c) => c.tagName === 'measure');
+    all.forEach((m, i) => m.setAttribute('number', String(i + 1)));
+  }
+
   return serializeXmlDoc(doc);
 }
 
@@ -4232,25 +4252,41 @@ export function repairBrokenMusicXmlDoc(doc: Document): boolean {
       const seenBySv = new Map<string, boolean>();
       const prevWasRestBySv = new Map<string, boolean>();
       const staffHasAnyNote = new Set<number>();
+      let curStreamTicks = 0;
+      let prevNoteStaff: number | null = null;
+      let prevNoteVoice: string | null = null;
 
       for (const ch of children) {
         if (ch.tagName === 'forward') {
           const dEl = ch.getElementsByTagName('duration')[0];
-          const val = dEl ? parseInt(dEl.textContent || '', 10) : NaN;
+          let val = dEl ? parseInt(dEl.textContent || '', 10) : NaN;
           if (!Number.isFinite(val) || val < 0) {
+            val = 0;
             if (dEl) dEl.textContent = '0';
             else ch.appendChild(createTextEl(doc, 'duration', '0'));
             modified = true;
           }
+          curStreamTicks += val;
           continue;
         }
         if (ch.tagName === 'backup') {
           const dEl = ch.getElementsByTagName('duration')[0];
           const val = dEl ? parseInt(dEl.textContent || '', 10) : NaN;
-          if (!Number.isFinite(val) || val <= 0 || (stavesCount > 1 && val !== barTicks)) {
-            if (dEl) dEl.textContent = String(barTicks);
-            else ch.appendChild(createTextEl(doc, 'duration', String(barTicks)));
+          let effVal = val;
+          if (
+            !Number.isFinite(val) ||
+            val <= 0 ||
+            (stavesCount > 1 && curStreamTicks > 0 && val !== curStreamTicks && val !== barTicks)
+          ) {
+            effVal = Math.max(1, curStreamTicks > 0 ? curStreamTicks : barTicks);
+            if (dEl) dEl.textContent = String(effVal);
+            else ch.appendChild(createTextEl(doc, 'duration', String(effVal)));
             modified = true;
+          }
+          curStreamTicks = Math.max(0, curStreamTicks - effVal);
+          if (curStreamTicks === 0) {
+            prevNoteStaff = null;
+            prevNoteVoice = null;
           }
           continue;
         }
@@ -4282,8 +4318,10 @@ export function repairBrokenMusicXmlDoc(doc: Document): boolean {
 
         // Strip orphaned <chord/> on the first note of a (staff, voice), after a rest, or on a rest
         const chordEl = Array.from(ch.children).find((c) => c.tagName === 'chord');
+        let isChord = Boolean(chordEl);
         if (chordEl && (!seenBySv.get(svKey) || hasRest || prevWasRestBySv.get(svKey))) {
           ch.removeChild(chordEl);
+          isChord = false;
           modified = true;
         }
         seenBySv.set(svKey, true);
@@ -4291,6 +4329,8 @@ export function repairBrokenMusicXmlDoc(doc: Document): boolean {
 
         // Ensure positive integer <duration> on non-grace notes
         const isGrace = ch.getElementsByTagName('grace').length > 0;
+        const isFullRest =
+          hasRest && ch.getElementsByTagName('rest')[0]?.getAttribute('measure') === 'yes';
         if (!isGrace) {
           const dEl = ch.getElementsByTagName('duration')[0];
           const durVal = dEl ? parseInt(dEl.textContent || '', 10) : NaN;
@@ -4311,8 +4351,6 @@ export function repairBrokenMusicXmlDoc(doc: Document): boolean {
           }
 
           // Ensure valid <type> unless full-measure rest
-          const isFullRest =
-            hasRest && ch.getElementsByTagName('rest')[0]?.getAttribute('measure') === 'yes';
           if (!isFullRest) {
             const typeEl = ch.getElementsByTagName('type')[0];
             const typeTxt = typeEl?.textContent?.trim() || '';
@@ -4332,6 +4370,31 @@ export function repairBrokenMusicXmlDoc(doc: Document): boolean {
             }
           }
         }
+
+        const effDur = isGrace
+          ? 0
+          : parseInt(ch.getElementsByTagName('duration')[0]?.textContent || String(divisions), 10) || divisions;
+        // Self-heal already-saved broken grand-staff measures where notes jump between staves without <backup>
+        if (
+          stavesCount > 1 &&
+          !isChord &&
+          !isGrace &&
+          prevNoteStaff !== null &&
+          staff !== prevNoteStaff &&
+          curStreamTicks > 0 &&
+          (voice !== prevNoteVoice || isFullRest || curStreamTicks + effDur > barTicks)
+        ) {
+          const backupEl = doc.createElement('backup');
+          backupEl.appendChild(createTextEl(doc, 'duration', String(curStreamTicks)));
+          measureEl.insertBefore(backupEl, ch);
+          curStreamTicks = 0;
+          modified = true;
+        }
+        if (!isChord && !isGrace) {
+          curStreamTicks += effDur;
+          prevNoteStaff = staff;
+          prevNoteVoice = voice;
+        }
       }
 
       // Fill any missing expected staff with a valid full-measure rest
@@ -4340,11 +4403,6 @@ export function repairBrokenMusicXmlDoc(doc: Document): boolean {
         const barlineAnchor =
           Array.from(measureEl.children).find((c) => c.tagName === 'barline' && c.getAttribute('location') === 'right') ||
           null;
-        if (st > 1) {
-          const backupEl = doc.createElement('backup');
-          backupEl.appendChild(createTextEl(doc, 'duration', String(barTicks)));
-          measureEl.insertBefore(backupEl, barlineAnchor);
-        }
         const voice = st === 2 ? '5' : st === 3 ? '9' : String(st);
         const restNote = doc.createElement('note');
         const r = doc.createElement('rest');
@@ -4353,7 +4411,26 @@ export function repairBrokenMusicXmlDoc(doc: Document): boolean {
         restNote.appendChild(createTextEl(doc, 'duration', String(barTicks)));
         restNote.appendChild(createTextEl(doc, 'voice', voice));
         restNote.appendChild(createTextEl(doc, 'staff', String(st)));
-        measureEl.insertBefore(restNote, barlineAnchor);
+
+        if (st === 1 && staffHasAnyNote.size > 0) {
+          const firstNoteAnchor =
+            Array.from(measureEl.children).find((c) => c.tagName === 'note') || barlineAnchor;
+          measureEl.insertBefore(restNote, firstNoteAnchor);
+          const backupEl = doc.createElement('backup');
+          backupEl.appendChild(createTextEl(doc, 'duration', String(barTicks)));
+          measureEl.insertBefore(backupEl, firstNoteAnchor);
+        } else if (st === 1) {
+          measureEl.insertBefore(restNote, barlineAnchor);
+          curStreamTicks = barTicks;
+        } else {
+          const backupEl = doc.createElement('backup');
+          backupEl.appendChild(
+            createTextEl(doc, 'duration', String(Math.max(1, curStreamTicks > 0 ? curStreamTicks : barTicks)))
+          );
+          measureEl.insertBefore(backupEl, barlineAnchor);
+          measureEl.insertBefore(restNote, barlineAnchor);
+          curStreamTicks = barTicks;
+        }
         modified = true;
       }
     }
