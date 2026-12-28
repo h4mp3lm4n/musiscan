@@ -298,6 +298,9 @@ jobs:
                   for f in ("$(inherited)", "-lonnxruntime", "-lc++", "-lz"):
                       if f not in ld_flags:
                           ld_flags.append(f)
+                  for fw in ("CoreML", "Accelerate"):
+                      if fw not in ld_flags:
+                          ld_flags.extend(["-framework", fw])
                   cfg[k] = ld_flags
 
               cfg["ENABLE_USER_SCRIPT_SANDBOXING"] = "NO"

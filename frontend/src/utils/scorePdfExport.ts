@@ -436,3 +436,233 @@ export async function downloadOrSharePdfBlob(
   a.remove();
   window.setTimeout(() => URL.revokeObjectURL(url), 1500);
 }
+
+export interface SetlistPdfEntry {
+  title: string;
+  composer?: string;
+  xmlText?: string;
+  imageDataUrls?: string[];
+  transposeSemitones?: number;
+  capo?: number;
+  bpm?: number;
+}
+
+function drawSetlistCoverCanvas(setlistName: string, entries: SetlistPdfEntry[]): Uint8Array {
+  const c = document.createElement('canvas');
+  c.width = A4_PX_W;
+  c.height = A4_PX_H;
+  const ctx = c.getContext('2d');
+  if (!ctx) return new Uint8Array();
+  ctx.fillStyle = '#ffffff';
+  ctx.fillRect(0, 0, A4_PX_W, A4_PX_H);
+
+  ctx.fillStyle = '#0f172a';
+  ctx.textAlign = 'center';
+  ctx.font = 'bold 68px Georgia, serif';
+  ctx.fillText(setlistName || 'Setlist', A4_PX_W / 2, 290);
+
+  ctx.fillStyle = '#64748b';
+  ctx.font = 'italic 30px Georgia, serif';
+  ctx.fillText(`${entries.length} ${entries.length === 1 ? 'Stück' : 'Stücke'}`, A4_PX_W / 2, 345);
+
+  ctx.strokeStyle = '#cbd5e1';
+  ctx.lineWidth = 3;
+  ctx.beginPath();
+  ctx.moveTo(MARGIN_X + 120, 395);
+  ctx.lineTo(A4_PX_W - MARGIN_X - 120, 395);
+  ctx.stroke();
+
+  ctx.textAlign = 'left';
+  let y = 480;
+  entries.forEach((e, i) => {
+    if (y > A4_PX_H - 160) return;
+    ctx.fillStyle = '#0f172a';
+    ctx.font = 'bold 34px Georgia, serif';
+    ctx.fillText(`${i + 1}.  ${e.title}`, MARGIN_X + 90, y);
+
+    const metaParts: string[] = [];
+    if (e.composer) metaParts.push(e.composer);
+    if (e.transposeSemitones) metaParts.push(`Transp. ${e.transposeSemitones > 0 ? '+' : ''}${e.transposeSemitones} HT`);
+    if (e.capo) metaParts.push(`Capo ${e.capo}`);
+    if (e.bpm) metaParts.push(`${e.bpm} BPM`);
+    if (metaParts.length > 0) {
+      ctx.fillStyle = '#475569';
+      ctx.font = '24px Georgia, serif';
+      ctx.fillText(metaParts.join(' · '), MARGIN_X + 145, y + 36);
+      y += 98;
+    } else {
+      y += 70;
+    }
+  });
+
+  drawPageFooter(ctx, 1, Math.max(1, entries.length + 1));
+  return canvasToJpegBytes(c, 0.9);
+}
+
+/**
+ * Renders an entire setlist (cover page + every project's MusicXML or original scan images)
+ * into a single multi-page A4 PDF Blob.
+ */
+export async function exportSetlistCombinedPdf(
+  setlistName: string,
+  entries: SetlistPdfEntry[],
+  onProgress?: (idx: number, total: number, label: string) => void
+): Promise<Blob> {
+  const pages: Array<{ jpegBytes: Uint8Array; width: number; height: number }> = [
+    { jpegBytes: drawSetlistCoverCanvas(setlistName, entries), width: A4_PX_W, height: A4_PX_H },
+  ];
+
+  const loadImg = (src: string) =>
+    new Promise<HTMLImageElement>((resolve, reject) => {
+      const im = new Image();
+      im.crossOrigin = 'anonymous';
+      im.onload = () => resolve(im);
+      im.onerror = reject;
+      im.src = src;
+    });
+
+  for (let i = 0; i < entries.length; i++) {
+    const entry = entries[i];
+    onProgress?.(i + 1, entries.length, entry.title);
+    if (entry.xmlText && entry.xmlText.trim()) {
+      const host = document.createElement('div');
+      host.style.position = 'fixed';
+      host.style.left = '-99999px';
+      host.style.top = '0';
+      host.style.width = `${A4_PX_W - MARGIN_X * 2}px`;
+      host.style.background = '#ffffff';
+      document.body.appendChild(host);
+      try {
+        const meta = extractScoreHeaderMetadata(entry.xmlText, {
+          title: entry.title,
+          composer: entry.composer,
+          bpm: entry.bpm,
+        });
+        const osmd = new OpenSheetMusicDisplay(host, {
+          autoResize: false,
+          drawTitle: false,
+          drawSubtitle: false,
+          drawComposer: false,
+          drawLyricist: false,
+          drawCredits: false,
+          drawPartNames: true,
+          drawMeasureNumbers: true,
+          renderSingleHorizontalStaffline: false,
+        });
+        await osmd.load(stripOpeningMetronomeForDisplay(entry.xmlText));
+        if (entry.transposeSemitones) {
+          osmd.Sheet.Transpose = entry.transposeSemitones;
+          osmd.updateGraphic();
+        }
+        osmd.render();
+        const svg = host.querySelector('svg');
+        if (svg) {
+          const clone = svg.cloneNode(true) as SVGSVGElement;
+          const vb = svg.viewBox?.baseVal;
+          const rawW = vb && vb.width > 0 ? vb.width : svg.getBoundingClientRect().width || 1200;
+          const rawH = vb && vb.height > 0 ? vb.height : svg.getBoundingClientRect().height || 1600;
+          const targetW = A4_PX_W - MARGIN_X * 2;
+          const targetH = Math.max(100, Math.round((rawH * targetW) / Math.max(1, rawW)));
+          clone.setAttribute('width', String(targetW));
+          clone.setAttribute('height', String(targetH));
+          const svgStr = new XMLSerializer().serializeToString(clone);
+          const svgBlob = new Blob([svgStr], { type: 'image/svg+xml;charset=utf-8' });
+          const svgUrl = URL.createObjectURL(svgBlob);
+          try {
+            const img = await loadImg(svgUrl);
+            const srcCanvas = document.createElement('canvas');
+            srcCanvas.width = targetW;
+            srcCanvas.height = targetH;
+            const sctx = srcCanvas.getContext('2d');
+            if (sctx) {
+              sctx.fillStyle = '#ffffff';
+              sctx.fillRect(0, 0, targetW, targetH);
+              sctx.drawImage(img, 0, 0, targetW, targetH);
+              const firstAvailH = A4_PX_H - MARGIN_TOP_FIRST - MARGIN_BOTTOM;
+              const nextAvailH = A4_PX_H - MARGIN_TOP_NEXT - MARGIN_BOTTOM;
+              let y = 0;
+              let first = true;
+              while (y < targetH) {
+                const avail = first ? firstAvailH : nextAvailH;
+                const y1 = Math.min(targetH, y + avail);
+                const pc = document.createElement('canvas');
+                pc.width = A4_PX_W;
+                pc.height = A4_PX_H;
+                const pctx = pc.getContext('2d');
+                if (pctx) {
+                  pctx.fillStyle = '#ffffff';
+                  pctx.fillRect(0, 0, A4_PX_W, A4_PX_H);
+                  if (first) {
+                    drawClassicalHeaderOnCanvas(pctx, {
+                      title: meta.title || entry.title,
+                      subtitle: entry.capo ? `Capo ${entry.capo}` : meta.subtitle,
+                      composer: meta.composer,
+                      tempoText: meta.tempoText || classicalTempoLabel(entry.bpm || meta.tempoBpm || 100),
+                      bpm: entry.bpm || meta.tempoBpm || 100,
+                    });
+                  }
+                  const sliceH = y1 - y;
+                  pctx.drawImage(
+                    srcCanvas,
+                    0,
+                    y,
+                    targetW,
+                    sliceH,
+                    MARGIN_X,
+                    first ? MARGIN_TOP_FIRST : MARGIN_TOP_NEXT,
+                    targetW,
+                    sliceH
+                  );
+                  drawPageFooter(pctx, pages.length + 1, entries.length + 1);
+                  pages.push({
+                    jpegBytes: canvasToJpegBytes(pc, 0.9),
+                    width: A4_PX_W,
+                    height: A4_PX_H,
+                  });
+                }
+                y = y1;
+                first = false;
+              }
+            }
+          } finally {
+            URL.revokeObjectURL(svgUrl);
+          }
+        }
+      } finally {
+        host.remove();
+      }
+    } else if (entry.imageDataUrls && entry.imageDataUrls.length > 0) {
+      for (const imgUrl of entry.imageDataUrls) {
+        try {
+          const im = await loadImg(imgUrl);
+          const pc = document.createElement('canvas');
+          pc.width = A4_PX_W;
+          pc.height = A4_PX_H;
+          const pctx = pc.getContext('2d');
+          if (!pctx) continue;
+          pctx.fillStyle = '#ffffff';
+          pctx.fillRect(0, 0, A4_PX_W, A4_PX_H);
+          const maxW = A4_PX_W - 64;
+          const maxH = A4_PX_H - 96;
+          const scale = Math.min(maxW / im.naturalWidth, maxH / im.naturalHeight);
+          const dw = im.naturalWidth * scale;
+          const dh = im.naturalHeight * scale;
+          pctx.drawImage(im, (A4_PX_W - dw) / 2, (A4_PX_H - dh) / 2, dw, dh);
+          pages.push({
+            jpegBytes: canvasToJpegBytes(pc, 0.88),
+            width: A4_PX_W,
+            height: A4_PX_H,
+          });
+        } catch {
+          // skip unreadable page
+        }
+      }
+    }
+  }
+
+  const pdfBytes = buildPdfFromJpegPages(pages);
+  return new Blob(
+    [pdfBytes.buffer.slice(pdfBytes.byteOffset, pdfBytes.byteOffset + pdfBytes.byteLength) as ArrayBuffer],
+    { type: 'application/pdf' }
+  );
+}

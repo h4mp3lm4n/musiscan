@@ -27,12 +27,19 @@ export interface LibraryTaxonomy {
   tags: string[];
 }
 
+export interface SetlistItemOverride {
+  transposeSemitones?: number;
+  bpm?: number;
+  capo?: number;
+}
+
 export interface SetlistInfo {
   id: string;
   name: string;
   project_ids: string[];
   created_at: string;
   updated_at: string;
+  item_overrides?: Record<string, SetlistItemOverride>;
 }
 
 export interface PageInfo {

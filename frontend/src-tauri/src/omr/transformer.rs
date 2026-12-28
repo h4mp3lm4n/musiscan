@@ -1,6 +1,6 @@
 use image::GrayImage;
 use ndarray::{Array1, Array2, Array3, Array4};
-use ort::session::{builder::GraphOptimizationLevel, Session, SessionInputValue, SessionInputs};
+use ort::session::{Session, SessionInputValue, SessionInputs};
 use ort::value::{DynValue, Tensor};
 use std::borrow::Cow;
 use std::path::{Path, PathBuf};
@@ -29,27 +29,8 @@ pub struct HomrTransformer {
 
 impl HomrTransformer {
     pub fn load(encoder_path: &Path, decoder_path: &Path, threads: usize) -> Result<Self, String> {
-        let encoder = Session::builder()
-            .map_err(|e| format!("Encoder Session-Builder Fehler: {e}"))?
-            .with_optimization_level(GraphOptimizationLevel::Level3)
-            .map_err(|e| format!("Encoder Optimierung Fehler: {e}"))?
-            .with_intra_threads(threads)
-            .map_err(|e| format!("Encoder Thread Fehler: {e}"))?
-            .with_inter_threads(1)
-            .map_err(|e| format!("Encoder Inter-Thread Fehler: {e}"))?
-            .commit_from_file(encoder_path)
-            .map_err(|e| format!("Encoder Modell konnte nicht geladen werden: {e}"))?;
-
-        let decoder = Session::builder()
-            .map_err(|e| format!("Decoder Session-Builder Fehler: {e}"))?
-            .with_optimization_level(GraphOptimizationLevel::Level3)
-            .map_err(|e| format!("Decoder Optimierung Fehler: {e}"))?
-            .with_intra_threads(threads)
-            .map_err(|e| format!("Decoder Thread Fehler: {e}"))?
-            .with_inter_threads(1)
-            .map_err(|e| format!("Decoder Inter-Thread Fehler: {e}"))?
-            .commit_from_file(decoder_path)
-            .map_err(|e| format!("Decoder Modell konnte nicht geladen werden: {e}"))?;
+        let encoder = super::ep::build_accelerated_session(encoder_path, threads, "Encoder")?;
+        let decoder = super::ep::build_accelerated_session(decoder_path, threads, "Decoder")?;
 
         Ok(Self {
             encoder,

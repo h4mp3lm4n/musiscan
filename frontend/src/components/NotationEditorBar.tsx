@@ -38,7 +38,7 @@ import type { UiLanguage } from '../utils/uiTheme';
 const DOCK_STORAGE_KEY = 'musiscan_editor_dock_v1';
 const FLOAT_POS_STORAGE_KEY = 'musiscan_editor_float_pos_v1';
 
-type FlyoutId = null | 'notes' | 'accidentals' | 'expression' | 'measure' | 'actions';
+type FlyoutId = null | 'notes' | 'accidentals' | 'expression' | 'measure' | 'lead' | 'actions';
 
 export type BarlineRepeatKind =
   | 'forward'
@@ -111,6 +111,21 @@ export interface NotationEditorBarProps {
   onDeleteMeasure: () => void;
   onDockPlacementChange?: (placement: EditorDockPlacement) => void;
   dimmed?: boolean;
+  voiceLayer?: 1 | 2;
+  onVoiceLayerChange?: (v: 1 | 2) => void;
+  onOpenChordStrip?: () => void;
+  onOpenLyricStrip?: () => void;
+  onSetRehearsalMark?: (label: string | null) => void;
+  onCopyMeasure?: () => void;
+  onPasteMeasure?: () => void;
+  hasCopiedMeasure?: boolean;
+  onDuplicateMeasure?: () => void;
+  onFlipStem?: () => void;
+  onToggleBeamBreak?: () => void;
+  onToggleGraceNote?: () => void;
+  onToggleOrnament?: (orn: 'trill-mark' | 'mordent' | 'turn' | 'arpeggiate') => void;
+  onInsertOctaveShift?: (mode: '8va' | '8vb' | 'stop') => void;
+  onInsertPedal?: (type: 'start' | 'change' | 'stop') => void;
 }
 
 const NOTE_GLYPHS: Record<EditorDuration, string> = {
@@ -291,6 +306,21 @@ export const NotationEditorBar: React.FC<NotationEditorBarProps> = ({
   onDeleteMeasure,
   onDockPlacementChange,
   dimmed = false,
+  voiceLayer = 1,
+  onVoiceLayerChange,
+  onOpenChordStrip,
+  onOpenLyricStrip,
+  onSetRehearsalMark,
+  onCopyMeasure,
+  onPasteMeasure,
+  hasCopiedMeasure = false,
+  onDuplicateMeasure,
+  onFlipStem,
+  onToggleBeamBreak,
+  onToggleGraceNote,
+  onToggleOrnament,
+  onInsertOctaveShift,
+  onInsertPedal,
 }) => {
   const [dock, setDock] = useState<EditorDockPlacement>(loadDockPlacement);
   const [floatPos, setFloatPos] = useState<{ x: number; y: number }>(loadFloatPos);
@@ -664,6 +694,40 @@ export const NotationEditorBar: React.FC<NotationEditorBarProps> = ({
               >
                 <span className="ned-sym-lg">𝄞</span>
               </button>
+
+              <button
+                ref={(el) => {
+                  btnRefs.current.lead = el;
+                }}
+                type="button"
+                className={`ned-btn ${openFlyout === 'lead' ? 'is-open' : ''}`}
+                onClick={() => toggleFlyout('lead')}
+                title="Akkorde, Liedtext & Form-Marker"
+                aria-label="Akkorde, Liedtext & Form-Marker"
+              >
+                <span className="ned-sym" style={{ fontSize: 10.5, fontWeight: 800 }}>
+                  Cm
+                </span>
+              </button>
+
+              {onVoiceLayerChange && (
+                <button
+                  type="button"
+                  className={`ned-btn ${voiceLayer === 2 ? 'is-active' : ''}`}
+                  onClick={() => onVoiceLayerChange(voiceLayer === 1 ? 2 : 1)}
+                  title="Stimme umschalten (V1 / V2)"
+                  aria-label="Stimme umschalten"
+                  style={
+                    voiceLayer === 2
+                      ? { background: '#10b981', color: '#fff', borderColor: '#059669' }
+                      : undefined
+                  }
+                >
+                  <span className="ned-sym" style={{ fontSize: 10.5, fontWeight: 800 }}>
+                    V{voiceLayer}
+                  </span>
+                </button>
+              )}
 
               <span className="ned-divider" aria-hidden="true" />
 
@@ -1045,6 +1109,132 @@ export const NotationEditorBar: React.FC<NotationEditorBarProps> = ({
                       </button>
                     </div>
                   </div>
+                  {(onFlipStem || onToggleBeamBreak || onToggleGraceNote || onToggleOrnament || onInsertOctaveShift || onInsertPedal) && (
+                    <div className="ned-flyout-section">
+                      <span className="ned-flyout-label">Hälse, Ornamente, 8va &amp; Pedal</span>
+                      <div className="ned-chip-row">
+                        {onFlipStem && (
+                          <button type="button" className="ned-chip" disabled={!hasSelection} onClick={() => closeAfter(onFlipStem)}>
+                            ↕ Hals
+                          </button>
+                        )}
+                        {onToggleBeamBreak && (
+                          <button type="button" className="ned-chip" disabled={!hasSelection} onClick={() => closeAfter(onToggleBeamBreak)}>
+                            ⊓ Balken
+                          </button>
+                        )}
+                        {onToggleGraceNote && (
+                          <button type="button" className="ned-chip" disabled={!hasSelection} onClick={() => closeAfter(onToggleGraceNote)}>
+                            𝆕 Vorschlag
+                          </button>
+                        )}
+                        {onToggleOrnament && (
+                          <>
+                            <button type="button" className="ned-chip" disabled={!hasSelection} onClick={() => closeAfter(() => onToggleOrnament('trill-mark'))}>
+                              tr
+                            </button>
+                            <button type="button" className="ned-chip" disabled={!hasSelection} onClick={() => closeAfter(() => onToggleOrnament('mordent'))}>
+                              Mord
+                            </button>
+                            <button type="button" className="ned-chip" disabled={!hasSelection} onClick={() => closeAfter(() => onToggleOrnament('turn'))}>
+                              Turn
+                            </button>
+                            <button type="button" className="ned-chip" disabled={!hasSelection} onClick={() => closeAfter(() => onToggleOrnament('arpeggiate'))}>
+                              Arp
+                            </button>
+                          </>
+                        )}
+                        {onInsertOctaveShift && (
+                          <>
+                            <button type="button" className="ned-chip" onClick={() => closeAfter(() => onInsertOctaveShift('8va'))}>
+                              8va
+                            </button>
+                            <button type="button" className="ned-chip" onClick={() => closeAfter(() => onInsertOctaveShift('8vb'))}>
+                              8vb
+                            </button>
+                            <button type="button" className="ned-chip" onClick={() => closeAfter(() => onInsertOctaveShift('stop'))}>
+                              8-Ende
+                            </button>
+                          </>
+                        )}
+                        {onInsertPedal && (
+                          <>
+                            <button type="button" className="ned-chip" onClick={() => closeAfter(() => onInsertPedal('start'))}>
+                              Ped.
+                            </button>
+                            <button type="button" className="ned-chip" onClick={() => closeAfter(() => onInsertPedal('stop'))}>
+                              *
+                            </button>
+                          </>
+                        )}
+                      </div>
+                    </div>
+                  )}
+                </>
+              )}
+
+              {openFlyout === 'lead' && (
+                <>
+                  <div className="ned-flyout-head">
+                    <span>Lead Sheet · T.{targetMeasure}</span>
+                    <button
+                      type="button"
+                      className="btn-icon"
+                      onClick={() => setOpenFlyout(null)}
+                      aria-label={t(lang, 'editor.close')}
+                    >
+                      <X size={13} />
+                    </button>
+                  </div>
+                  <div className="ned-flyout-section">
+                    <span className="ned-flyout-label">Akkorde &amp; Liedtext</span>
+                    <div className="ned-chip-row">
+                      {onOpenChordStrip && (
+                        <button
+                          type="button"
+                          className="ned-chip is-active"
+                          onClick={() => closeAfter(onOpenChordStrip)}
+                        >
+                          Cmaj7 Akkord
+                        </button>
+                      )}
+                      {onOpenLyricStrip && (
+                        <button
+                          type="button"
+                          className="ned-chip"
+                          onClick={() => closeAfter(onOpenLyricStrip)}
+                        >
+                          Aa Liedtext
+                        </button>
+                      )}
+                    </div>
+                  </div>
+                  {onSetRehearsalMark && (
+                    <div className="ned-flyout-section">
+                      <span className="ned-flyout-label">Form- &amp; Sektions-Marker</span>
+                      <div className="ned-chip-row">
+                        {['Intro', 'A', 'B', 'C', 'Verse', 'Chorus', 'Bridge', 'Solo', 'Outro', 'Fine', 'D.S. al Coda'].map(
+                          (lbl) => (
+                            <button
+                              key={lbl}
+                              type="button"
+                              className="ned-chip"
+                              onClick={() => closeAfter(() => onSetRehearsalMark(lbl))}
+                            >
+                              {lbl}
+                            </button>
+                          )
+                        )}
+                        <button
+                          type="button"
+                          className="ned-chip is-danger"
+                          onClick={() => closeAfter(() => onSetRehearsalMark(null))}
+                        >
+                          ×
+                        </button>
+                      </div>
+                    </div>
+                  )}
                 </>
               )}
 
@@ -1109,6 +1299,33 @@ export const NotationEditorBar: React.FC<NotationEditorBarProps> = ({
                       <Trash2 size={13} />
                     </button>
                   </div>
+                  {(onCopyMeasure || onPasteMeasure || onDuplicateMeasure) && (
+                    <div className="ned-flyout-section">
+                      <span className="ned-flyout-label">Takt-Aktionen</span>
+                      <div className="ned-chip-row">
+                        {onCopyMeasure && (
+                          <button type="button" className="ned-chip" onClick={() => closeAfter(onCopyMeasure)}>
+                            Kopieren
+                          </button>
+                        )}
+                        {onPasteMeasure && (
+                          <button
+                            type="button"
+                            className="ned-chip"
+                            disabled={!hasCopiedMeasure}
+                            onClick={() => closeAfter(onPasteMeasure)}
+                          >
+                            Einfügen
+                          </button>
+                        )}
+                        {onDuplicateMeasure && (
+                          <button type="button" className="ned-chip" onClick={() => closeAfter(onDuplicateMeasure)}>
+                            Duplizieren
+                          </button>
+                        )}
+                      </div>
+                    </div>
+                  )}
                   <div className="ned-flyout-section">
                     <span className="ned-flyout-label">{t(lang, 'editor.clef')}</span>
                     <div className="ned-chip-row">

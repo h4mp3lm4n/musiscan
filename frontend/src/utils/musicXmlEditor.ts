@@ -60,6 +60,7 @@ export interface EditorInsertOptions {
   isChord?: boolean;
   isTriplet?: boolean;
   atNoteIndex?: number;
+  voiceLayer?: 1 | 2;
 }
 
 export interface SmartInsertOptions {
@@ -80,6 +81,8 @@ export interface SmartInsertOptions {
   targetBeatOffset?: number;
   /** Explicit placement mode hint; defaults to 'chord' when chordTargetNoteIndex is defined. */
   placementKind?: 'chord' | 'single';
+  /** Optional voice layer on the target staff (1 = primary, 2 = secondary polyphonic voice). */
+  voiceLayer?: 1 | 2;
 }
 
 export interface EditorModifyPatch {
@@ -1585,11 +1588,15 @@ function insertSingleNoteIntoMeasureDoc(
   const directNotes = Array.from(measureEl.children).filter((c) => c.tagName === 'note');
   const staffNotes = directNotes.filter((n) => getNoteStaff(n) === opts.staff);
   const defaultVoice =
-    staffNotes.length > 0
-      ? getNoteVoice(staffNotes[0], opts.staff)
-      : opts.staff === 2
-        ? '5'
-        : '1';
+    opts.voiceLayer === 2
+      ? opts.staff === 2
+        ? '6'
+        : '2'
+      : staffNotes.length > 0
+        ? getNoteVoice(staffNotes[0], opts.staff)
+        : opts.staff === 2
+          ? '5'
+          : '1';
 
   let voice = defaultVoice;
   let explicitTargetEl: Element | null = null;
@@ -1599,10 +1606,21 @@ function insertSingleNoteIntoMeasureDoc(
     opts.atNoteIndex < directNotes.length
   ) {
     const cand = directNotes[opts.atNoteIndex];
-    if (getNoteStaff(cand) === opts.staff) {
+    if (getNoteStaff(cand) === opts.staff && !opts.voiceLayer) {
       explicitTargetEl = cand;
       voice = getNoteVoice(cand, opts.staff);
     }
+  }
+  // If adding to a brand-new secondary voice layer (V2) on a staff, insert a <backup> anchor first
+  if (
+    opts.voiceLayer === 2 &&
+    !staffNotes.some((n) => getNoteVoice(n, opts.staff) === voice)
+  ) {
+    const anchor = findStaffAppendAnchor(measureEl, opts.staff);
+    const backupEl = doc.createElement('backup');
+    backupEl.appendChild(createTextEl(doc, 'duration', String(barTicks)));
+    if (anchor) measureEl.insertBefore(backupEl, anchor);
+    else measureEl.appendChild(backupEl);
   }
 
   const newTicks = computeTicks(divisions, opts.durationType, dots, !!opts.isTriplet);
@@ -3700,6 +3718,10 @@ export interface BlankScoreSpec {
   /** Optional multi-part / multi-staff ensemble specification (overrides single/grand flags when provided). */
   parts?: BlankPartSpec[];
   groupSymbol?: EnsembleGroupSymbol;
+  /** Emits 4-bar system breaks (`<print new-system="yes"/>`) for crisp Lead-Sheet / Real-Book layout. */
+  leadSheetLayout?: boolean;
+  /** Fills measures with rhythmic slash noteheads (for chord/slash accompaniment charts). */
+  slashNotation?: boolean;
 }
 
 export interface ScoreHeaderMetadata {
@@ -4169,6 +4191,9 @@ export function createBlankMusicXml(spec: BlankScoreSpec): string {
 
     for (let m = 1; m <= count; m++) {
       lines.push(`    <measure number="${m}">`);
+      if (spec.leadSheetLayout && m > 1 && (m - 1) % 4 === 0) {
+        lines.push('      <print new-system="yes"/>');
+      }
       if (m === 1) {
         lines.push('      <attributes>');
         lines.push(`        <divisions>${divisions}</divisions>`);
@@ -4213,9 +4238,24 @@ export function createBlankMusicXml(spec: BlankScoreSpec): string {
         if (sIdx > 0) {
           lines.push(`      <backup><duration>${barTicks}</duration></backup>`);
         }
-        lines.push(
-          `      <note><rest measure="yes"/><duration>${barTicks}</duration><voice>${voice}</voice><staff>${staffNum}</staff></note>`
-        );
+        if (spec.slashNotation && pIdx === 0 && sIdx === 0) {
+          const beatTicks = Math.max(
+            1,
+            Math.round((divisions * 4) / Math.max(1, spec.beatType))
+          );
+          const beatTypeName =
+            spec.beatType === 8 ? 'eighth' : spec.beatType === 2 ? 'half' : 'quarter';
+          const numBeats = Math.max(1, spec.beats);
+          for (let b = 0; b < numBeats; b++) {
+            lines.push(
+              `      <note><pitch><step>B</step><octave>4</octave></pitch><duration>${beatTicks}</duration><voice>${voice}</voice><type>${beatTypeName}</type><stem>none</stem><notehead>slash</notehead><staff>${staffNum}</staff></note>`
+            );
+          }
+        } else {
+          lines.push(
+            `      <note><rest measure="yes"/><duration>${barTicks}</duration><voice>${voice}</voice><staff>${staffNum}</staff></note>`
+          );
+        }
       });
 
       if (m === count) {
@@ -4614,4 +4654,801 @@ export function eraseNoteModifier(
     return batchModifyNotes(xml, [target], { dots: 0 });
   }
   return batchModifyNotes(xml, [target], { alter: null });
+}
+
+// ============================================================================
+// Lead Sheets: Chord Symbols (<harmony>), Form Marks (<rehearsal>), Lyrics
+// ============================================================================
+
+export interface ParsedChordSymbol {
+  rootStep: string;
+  rootAlter: number;
+  kind: string;
+  kindText: string;
+  bassStep?: string;
+  bassAlter?: number;
+  degrees: Array<{ value: number; alter: number; type: 'add' | 'alter' | 'subtract' }>;
+  displayText: string;
+}
+
+export interface MeasureHarmonyInfo {
+  measureNumber: number;
+  beatOffset: number;
+  displayText: string;
+  parsed: ParsedChordSymbol;
+}
+
+export function parseChordSymbolText(raw: string): ParsedChordSymbol | null {
+  const cleaned = raw
+    .trim()
+    .replace(/♯/g, '#')
+    .replace(/♭/g, 'b')
+    .replace(/Δ|△/g, 'maj')
+    .replace(/ø/g, 'm7b5')
+    .replace(/°/g, 'dim')
+    .replace(/\s+/g, '');
+  if (!cleaned || cleaned.length > 24) return null;
+
+  const [mainPart, bassPart] = cleaned.split('/');
+  if (!mainPart) return null;
+  const rm = mainPart.match(/^([A-Ga-g])([#b]?)(.*)$/);
+  if (!rm) return null;
+
+  const rootStep = rm[1].toUpperCase();
+  const rootAlter = rm[2] === '#' ? 1 : rm[2] === 'b' ? -1 : 0;
+  const qRaw = rm[3].replace(/[()]/g, '');
+  const qLow = qRaw.toLowerCase();
+
+  let kind = 'major';
+  let kindText = qRaw;
+
+  const kindMap: Record<string, [string, string]> = {
+    '': ['major', ''],
+    maj: ['major', ''],
+    major: ['major', ''],
+    m: ['minor', 'm'],
+    min: ['minor', 'm'],
+    '-': ['minor', 'm'],
+    '7': ['dominant', '7'],
+    maj7: ['major-seventh', 'maj7'],
+    ma7: ['major-seventh', 'maj7'],
+    m7: ['minor-seventh', 'm7'],
+    min7: ['minor-seventh', 'm7'],
+    '-7': ['minor-seventh', 'm7'],
+    dim: ['diminished', 'dim'],
+    dim7: ['diminished-seventh', 'dim7'],
+    m7b5: ['half-diminished', 'm7b5'],
+    min7b5: ['half-diminished', 'm7b5'],
+    '-7b5': ['half-diminished', 'm7b5'],
+    aug: ['augmented', 'aug'],
+    '+': ['augmented', 'aug'],
+    aug7: ['augmented-seventh', 'aug7'],
+    '+7': ['augmented-seventh', 'aug7'],
+    '7#5': ['augmented-seventh', 'aug7'],
+    sus4: ['suspended-fourth', 'sus4'],
+    sus: ['suspended-fourth', 'sus4'],
+    sus2: ['suspended-second', 'sus2'],
+    '7sus4': ['dominant', '7sus4'],
+    '6': ['major-sixth', '6'],
+    m6: ['minor-sixth', 'm6'],
+    '9': ['dominant-ninth', '9'],
+    maj9: ['major-ninth', 'maj9'],
+    m9: ['minor-ninth', 'm9'],
+    add9: ['major', 'add9'],
+    '11': ['dominant-11th', '11'],
+    m11: ['minor-11th', 'm11'],
+    '13': ['dominant-13th', '13'],
+    maj13: ['major-13th', 'maj13'],
+    m13: ['minor-13th', 'm13'],
+    '5': ['power', '5'],
+  };
+
+  if (kindMap[qLow]) {
+    [kind, kindText] = kindMap[qLow];
+  } else if (/^(maj|m|min)?(7|9|11|13)?(b5|#5|b9|#9|#11|b13|alt)+$/i.test(qLow)) {
+    kind = qLow.startsWith('maj')
+      ? 'major-seventh'
+      : qLow.startsWith('m')
+        ? 'minor-seventh'
+        : 'dominant';
+    kindText = qRaw;
+  } else {
+    return null;
+  }
+
+  let bassStep: string | undefined;
+  let bassAlter: number | undefined;
+  if (bassPart !== undefined) {
+    const bm = bassPart.match(/^([A-Ga-g])([#b]?)$/);
+    if (!bm) return null;
+    bassStep = bm[1].toUpperCase();
+    bassAlter = bm[2] === '#' ? 1 : bm[2] === 'b' ? -1 : 0;
+  }
+
+  const degrees: ParsedChordSymbol['degrees'] = [];
+  if (qLow === 'add9') degrees.push({ value: 9, alter: 0, type: 'add' });
+  if (qLow.includes('b9')) degrees.push({ value: 9, alter: -1, type: 'alter' });
+  if (qLow.includes('#9')) degrees.push({ value: 9, alter: 1, type: 'alter' });
+  if (qLow.includes('#11')) degrees.push({ value: 11, alter: 1, type: 'alter' });
+  if (qLow.includes('b13')) degrees.push({ value: 13, alter: -1, type: 'alter' });
+  if (qLow.includes('b5') && kind !== 'half-diminished') {
+    degrees.push({ value: 5, alter: -1, type: 'alter' });
+  }
+  if (qLow.includes('#5') && kind !== 'augmented-seventh') {
+    degrees.push({ value: 5, alter: 1, type: 'alter' });
+  }
+
+  const rootAcc = rootAlter === 1 ? '#' : rootAlter === -1 ? 'b' : '';
+  const bassTxt = bassStep
+    ? `/${bassStep}${bassAlter === 1 ? '#' : bassAlter === -1 ? 'b' : ''}`
+    : '';
+  const displayText = `${rootStep}${rootAcc}${kindText}${bassTxt}`;
+
+  return {
+    rootStep,
+    rootAlter,
+    kind,
+    kindText,
+    bassStep,
+    bassAlter,
+    degrees,
+    displayText,
+  };
+}
+
+export function formatParsedChordSymbol(parsed: ParsedChordSymbol): string {
+  return parsed.displayText;
+}
+
+function parseHarmonyEl(el: Element): ParsedChordSymbol | null {
+  const rootStep = el.getElementsByTagName('root-step')[0]?.textContent?.trim().toUpperCase();
+  if (!rootStep) return null;
+  const rootAlter = parseInt(el.getElementsByTagName('root-alter')[0]?.textContent || '0', 10) || 0;
+  const kindEl = el.getElementsByTagName('kind')[0];
+  const kind = kindEl?.textContent?.trim() || 'major';
+  const kindAttr = kindEl?.getAttribute('text');
+  const fallbackKindText: Record<string, string> = {
+    major: '',
+    minor: 'm',
+    dominant: '7',
+    'major-seventh': 'maj7',
+    'minor-seventh': 'm7',
+    diminished: 'dim',
+    'diminished-seventh': 'dim7',
+    'half-diminished': 'm7b5',
+    augmented: 'aug',
+    'augmented-seventh': 'aug7',
+    'suspended-fourth': 'sus4',
+    'suspended-second': 'sus2',
+    'major-sixth': '6',
+    'minor-sixth': 'm6',
+    'dominant-ninth': '9',
+    'major-ninth': 'maj9',
+    'minor-ninth': 'm9',
+    'dominant-11th': '11',
+    'minor-11th': 'm11',
+    'dominant-13th': '13',
+    power: '5',
+  };
+  const kindText = kindAttr !== null && kindAttr !== undefined ? kindAttr : (fallbackKindText[kind] ?? '');
+  const bassStep = el.getElementsByTagName('bass-step')[0]?.textContent?.trim().toUpperCase() || undefined;
+  const bassAlter = bassStep
+    ? parseInt(el.getElementsByTagName('bass-alter')[0]?.textContent || '0', 10) || 0
+    : undefined;
+  const rootAcc = rootAlter === 1 ? '#' : rootAlter === -1 ? 'b' : '';
+  const bassTxt = bassStep
+    ? `/${bassStep}${bassAlter === 1 ? '#' : bassAlter === -1 ? 'b' : ''}`
+    : '';
+  return {
+    rootStep,
+    rootAlter,
+    kind,
+    kindText,
+    bassStep,
+    bassAlter,
+    degrees: [],
+    displayText: `${rootStep}${rootAcc}${kindText}${bassTxt}`,
+  };
+}
+
+function createHarmonyElement(doc: Document, parsed: ParsedChordSymbol, staff = 1): Element {
+  const h = doc.createElement('harmony');
+  h.setAttribute('placement', 'above');
+  const root = doc.createElement('root');
+  root.appendChild(createTextEl(doc, 'root-step', parsed.rootStep));
+  if (parsed.rootAlter !== 0) {
+    root.appendChild(createTextEl(doc, 'root-alter', String(parsed.rootAlter)));
+  }
+  h.appendChild(root);
+  const kindEl = createTextEl(doc, 'kind', parsed.kind);
+  if (parsed.kindText) kindEl.setAttribute('text', parsed.kindText);
+  h.appendChild(kindEl);
+  if (parsed.bassStep) {
+    const bass = doc.createElement('bass');
+    bass.appendChild(createTextEl(doc, 'bass-step', parsed.bassStep));
+    if (parsed.bassAlter) {
+      bass.appendChild(createTextEl(doc, 'bass-alter', String(parsed.bassAlter)));
+    }
+    h.appendChild(bass);
+  }
+  for (const d of parsed.degrees) {
+    const deg = doc.createElement('degree');
+    deg.appendChild(createTextEl(doc, 'degree-value', String(d.value)));
+    deg.appendChild(createTextEl(doc, 'degree-alter', String(d.alter)));
+    deg.appendChild(createTextEl(doc, 'degree-type', d.type));
+    h.appendChild(deg);
+  }
+  if (staff > 1) {
+    h.appendChild(createTextEl(doc, 'staff', String(staff)));
+  }
+  return h;
+}
+
+export function getMeasureHarmonies(xml: string, measureNumber: number): MeasureHarmonyInfo[] {
+  const doc = parseXmlDoc(xml);
+  if (!doc) return [];
+  const measureEl = findMeasureEl(doc, measureNumber);
+  if (!measureEl) return [];
+  const { divisions } = getMeasureTimeInfoDoc(doc, measureNumber);
+  const result: MeasureHarmonyInfo[] = [];
+  let cursorTicks = 0;
+  for (const ch of Array.from(measureEl.children)) {
+    if (ch.tagName === 'harmony') {
+      const parsed = parseHarmonyEl(ch);
+      if (parsed) {
+        const offEl = ch.getElementsByTagName('offset')[0];
+        const offTicks = offEl ? parseInt(offEl.textContent || '0', 10) || 0 : 0;
+        result.push({
+          measureNumber,
+          beatOffset: (cursorTicks + offTicks) / Math.max(1, divisions),
+          displayText: parsed.displayText,
+          parsed,
+        });
+      }
+    } else if (ch.tagName === 'note') {
+      const isChord = Array.from(ch.children).some((c) => c.tagName === 'chord');
+      const isGrace = ch.getElementsByTagName('grace').length > 0;
+      if (!isChord && !isGrace) {
+        cursorTicks += parseInt(ch.getElementsByTagName('duration')[0]?.textContent || '0', 10) || 0;
+      }
+    } else if (ch.tagName === 'backup') {
+      cursorTicks = Math.max(
+        0,
+        cursorTicks - (parseInt(ch.getElementsByTagName('duration')[0]?.textContent || '0', 10) || 0)
+      );
+    } else if (ch.tagName === 'forward') {
+      cursorTicks += parseInt(ch.getElementsByTagName('duration')[0]?.textContent || '0', 10) || 0;
+    }
+  }
+  return result;
+}
+
+/** Returns unique chord display labels across the entire score in first-appearance order. */
+export function getAllScoreHarmonies(xml: string): string[] {
+  const doc = parseXmlDoc(xml);
+  if (!doc) return [];
+  const seen = new Set<string>();
+  const ordered: string[] = [];
+  const harmonyEls = Array.from(doc.getElementsByTagName('harmony'));
+  for (const h of harmonyEls) {
+    const p = parseHarmonyEl(h);
+    if (p && !seen.has(p.displayText)) {
+      seen.add(p.displayText);
+      ordered.push(p.displayText);
+    }
+  }
+  return ordered;
+}
+
+export function upsertHarmonyInMeasure(
+  xml: string,
+  measureNumber: number,
+  beatOffset: number,
+  chordText: string,
+  staff = 1
+): string {
+  const parsed = parseChordSymbolText(chordText);
+  if (!parsed) return xml;
+  const doc = parseXmlDoc(xml);
+  if (!doc) return xml;
+  const measureEl = findMeasureEl(doc, measureNumber);
+  if (!measureEl) return xml;
+  const { divisions } = getMeasureTimeInfoDoc(doc, measureNumber);
+  const targetTicks = Math.max(0, Math.round(beatOffset * divisions));
+
+  // Remove any existing <harmony> within 0.1 beats of target
+  let scanTicks = 0;
+  for (const ch of Array.from(measureEl.children)) {
+    if (ch.tagName === 'harmony') {
+      const offTicks = parseInt(ch.getElementsByTagName('offset')[0]?.textContent || '0', 10) || 0;
+      const hBeat = (scanTicks + offTicks) / Math.max(1, divisions);
+      if (Math.abs(hBeat - beatOffset) < 0.15) {
+        measureEl.removeChild(ch);
+      }
+    } else if (ch.tagName === 'note') {
+      const isChord = Array.from(ch.children).some((c) => c.tagName === 'chord');
+      const isGrace = ch.getElementsByTagName('grace').length > 0;
+      if (!isChord && !isGrace) {
+        scanTicks += parseInt(ch.getElementsByTagName('duration')[0]?.textContent || '0', 10) || 0;
+      }
+    } else if (ch.tagName === 'backup') {
+      scanTicks = Math.max(
+        0,
+        scanTicks - (parseInt(ch.getElementsByTagName('duration')[0]?.textContent || '0', 10) || 0)
+      );
+    } else if (ch.tagName === 'forward') {
+      scanTicks += parseInt(ch.getElementsByTagName('duration')[0]?.textContent || '0', 10) || 0;
+    }
+  }
+
+  const hEl = createHarmonyElement(doc, parsed, staff);
+  let curTicks = 0;
+  let anchor: ChildNode | null = null;
+  for (const ch of Array.from(measureEl.children)) {
+    if (ch.tagName === 'backup' || ch.tagName === 'barline') {
+      anchor = ch;
+      break;
+    }
+    if (ch.tagName === 'note') {
+      const isChord = Array.from(ch.children).some((c) => c.tagName === 'chord');
+      const isGrace = ch.getElementsByTagName('grace').length > 0;
+      if (!isChord && !isGrace && curTicks >= targetTicks) {
+        anchor = ch;
+        break;
+      }
+      if (!isChord && !isGrace) {
+        curTicks += parseInt(ch.getElementsByTagName('duration')[0]?.textContent || '0', 10) || 0;
+      }
+    }
+  }
+  if (curTicks < targetTicks) {
+    hEl.appendChild(createTextEl(doc, 'offset', String(targetTicks - curTicks)));
+  }
+  if (anchor) measureEl.insertBefore(hEl, anchor);
+  else measureEl.appendChild(hEl);
+  return serializeXmlDoc(doc);
+}
+
+export function deleteHarmonyInMeasure(
+  xml: string,
+  measureNumber: number,
+  beatOffset: number
+): string {
+  const doc = parseXmlDoc(xml);
+  if (!doc) return xml;
+  const measureEl = findMeasureEl(doc, measureNumber);
+  if (!measureEl) return xml;
+  const { divisions } = getMeasureTimeInfoDoc(doc, measureNumber);
+  let scanTicks = 0;
+  let changed = false;
+  for (const ch of Array.from(measureEl.children)) {
+    if (ch.tagName === 'harmony') {
+      const offTicks = parseInt(ch.getElementsByTagName('offset')[0]?.textContent || '0', 10) || 0;
+      const hBeat = (scanTicks + offTicks) / Math.max(1, divisions);
+      if (Math.abs(hBeat - beatOffset) < 0.25) {
+        measureEl.removeChild(ch);
+        changed = true;
+      }
+    } else if (ch.tagName === 'note') {
+      const isChord = Array.from(ch.children).some((c) => c.tagName === 'chord');
+      const isGrace = ch.getElementsByTagName('grace').length > 0;
+      if (!isChord && !isGrace) {
+        scanTicks += parseInt(ch.getElementsByTagName('duration')[0]?.textContent || '0', 10) || 0;
+      }
+    } else if (ch.tagName === 'backup') {
+      scanTicks = Math.max(
+        0,
+        scanTicks - (parseInt(ch.getElementsByTagName('duration')[0]?.textContent || '0', 10) || 0)
+      );
+    } else if (ch.tagName === 'forward') {
+      scanTicks += parseInt(ch.getElementsByTagName('duration')[0]?.textContent || '0', 10) || 0;
+    }
+  }
+  return changed ? serializeXmlDoc(doc) : xml;
+}
+
+// ---- Form / Rehearsal Marks (<rehearsal>) ----
+
+export function getMeasureRehearsalMark(xml: string, measureNumber: number): string | null {
+  const doc = parseXmlDoc(xml);
+  if (!doc) return null;
+  const measureEl = findMeasureEl(doc, measureNumber);
+  if (!measureEl) return null;
+  const el = measureEl.getElementsByTagName('rehearsal')[0];
+  return el?.textContent?.trim() || null;
+}
+
+export function setMeasureRehearsalMark(
+  xml: string,
+  measureNumber: number,
+  label: string | null
+): string {
+  const doc = parseXmlDoc(xml);
+  if (!doc) return xml;
+  const measureEl = findMeasureEl(doc, measureNumber);
+  if (!measureEl) return xml;
+
+  // Remove existing rehearsal directions
+  for (const dir of Array.from(measureEl.children).filter((c) => c.tagName === 'direction')) {
+    if (dir.getElementsByTagName('rehearsal').length > 0) {
+      measureEl.removeChild(dir);
+    }
+  }
+
+  const clean = label?.trim() || '';
+  if (clean) {
+    const dir = doc.createElement('direction');
+    dir.setAttribute('placement', 'above');
+    const dt = doc.createElement('direction-type');
+    const reh = createTextEl(doc, 'rehearsal', clean);
+    reh.setAttribute('enclosure', 'rectangle');
+    dt.appendChild(reh);
+    dir.appendChild(dt);
+    const firstNote = Array.from(measureEl.children).find((c) => c.tagName === 'note') || null;
+    measureEl.insertBefore(dir, firstNote);
+  }
+  return serializeXmlDoc(doc);
+}
+
+// ---- Lyrics (<lyric number="1..4">) ----
+
+export interface NoteLyricInfo {
+  verse: number;
+  text: string;
+  syllabic: 'single' | 'begin' | 'middle' | 'end';
+  extend: boolean;
+}
+
+export function getNoteLyric(
+  xml: string,
+  measureNumber: number,
+  noteIndex: number,
+  verse = 1
+): NoteLyricInfo | null {
+  const doc = parseXmlDoc(xml);
+  if (!doc) return null;
+  const measureEl = findMeasureEl(doc, measureNumber);
+  if (!measureEl) return null;
+  const notes = Array.from(measureEl.children).filter((c) => c.tagName === 'note');
+  const noteEl = notes[noteIndex];
+  if (!noteEl) return null;
+  const lyr = Array.from(noteEl.children).find(
+    (c) => c.tagName === 'lyric' && (parseInt(c.getAttribute('number') || '1', 10) || 1) === verse
+  );
+  if (!lyr) return null;
+  const txt = lyr.getElementsByTagName('text')[0]?.textContent || '';
+  const syl = (lyr.getElementsByTagName('syllabic')[0]?.textContent?.trim() || 'single') as
+    | 'single'
+    | 'begin'
+    | 'middle'
+    | 'end';
+  const extend = lyr.getElementsByTagName('extend').length > 0;
+  return { verse, text: txt, syllabic: syl, extend };
+}
+
+export function setNoteLyric(
+  xml: string,
+  measureNumber: number,
+  noteIndex: number,
+  verse: number,
+  text: string,
+  syllabic: 'single' | 'begin' | 'middle' | 'end' = 'single',
+  extend = false
+): string {
+  const doc = parseXmlDoc(xml);
+  if (!doc) return xml;
+  const measureEl = findMeasureEl(doc, measureNumber);
+  if (!measureEl) return xml;
+  const notes = Array.from(measureEl.children).filter((c) => c.tagName === 'note');
+  const noteEl = notes[noteIndex];
+  if (!noteEl || isRestNoteEl(noteEl)) return xml;
+
+  const existing = Array.from(noteEl.children).find(
+    (c) => c.tagName === 'lyric' && (parseInt(c.getAttribute('number') || '1', 10) || 1) === verse
+  );
+  if (existing) noteEl.removeChild(existing);
+
+  const clean = text.trim();
+  if (clean || extend) {
+    const lyr = doc.createElement('lyric');
+    lyr.setAttribute('number', String(Math.max(1, Math.min(4, verse))));
+    if (clean) {
+      lyr.appendChild(createTextEl(doc, 'syllabic', syllabic));
+      lyr.appendChild(createTextEl(doc, 'text', clean));
+    }
+    if (extend) {
+      lyr.appendChild(doc.createElement('extend'));
+    }
+    noteEl.appendChild(lyr);
+  }
+  return serializeXmlDoc(doc);
+}
+
+/** Finds the previous (`-1`) or next (`+1`) singable pitched note root (skips rests, chord notes, tied stops). */
+export function findAdjacentSingableNote(
+  xml: string,
+  target: NoteTarget,
+  direction: 1 | -1
+): NoteTarget | null {
+  const doc = parseXmlDoc(xml);
+  if (!doc) return null;
+  const part = doc.getElementsByTagName('part')[0];
+  if (!part) return null;
+  const measures = Array.from(part.children).filter((c) => c.tagName === 'measure');
+  const list: NoteTarget[] = [];
+  measures.forEach((m, mIdx) => {
+    const mNum = getMeasureNumberAttr(m, mIdx);
+    const notes = Array.from(m.children).filter((c) => c.tagName === 'note');
+    notes.forEach((n, nIdx) => {
+      if (isRestNoteEl(n)) return;
+      if (Array.from(n.children).some((c) => c.tagName === 'chord')) return;
+      if (getNoteStaff(n) !== 1) return;
+      const ties = Array.from(n.getElementsByTagName('tie'));
+      const isTieStopOnly =
+        ties.some((t) => t.getAttribute('type') === 'stop') &&
+        !ties.some((t) => t.getAttribute('type') === 'start');
+      if (isTieStopOnly) return;
+      list.push({ measureNumber: mNum, noteIndex: nIdx });
+    });
+  });
+  const curIdx = list.findIndex(
+    (t) => t.measureNumber === target.measureNumber && t.noteIndex === target.noteIndex
+  );
+  if (curIdx < 0) {
+    return list[0] ?? null;
+  }
+  const nextIdx = curIdx + direction;
+  return nextIdx >= 0 && nextIdx < list.length ? list[nextIdx] : null;
+}
+
+// ============================================================================
+// Measure Copy / Paste / Duplicate
+// ============================================================================
+
+export function copyMeasureXml(xml: string, measureNumber: number): string | null {
+  const doc = parseXmlDoc(xml);
+  if (!doc) return null;
+  const measureEl = findMeasureEl(doc, measureNumber);
+  if (!measureEl) return null;
+  return new XMLSerializer().serializeToString(measureEl);
+}
+
+function stripOpeningMeasureHeaders(measureEl: Element): void {
+  for (const ch of Array.from(measureEl.children)) {
+    if (ch.tagName === 'print') {
+      measureEl.removeChild(ch);
+    } else if (ch.tagName === 'attributes') {
+      for (const sub of Array.from(ch.children)) {
+        if (['divisions', 'key', 'time', 'staves', 'clef'].includes(sub.tagName)) {
+          ch.removeChild(sub);
+        }
+      }
+      if (ch.children.length === 0) measureEl.removeChild(ch);
+    }
+  }
+}
+
+export function pasteMeasureAt(
+  xml: string,
+  targetMeasureNumber: number,
+  copiedMeasureXml: string
+): string {
+  const doc = parseXmlDoc(xml);
+  const clipDoc = parseXmlDoc(copiedMeasureXml);
+  if (!doc || !clipDoc) return xml;
+  const target = findMeasureEl(doc, targetMeasureNumber);
+  const srcMeasure = clipDoc.documentElement;
+  if (!target || !srcMeasure) return xml;
+
+  const imported = doc.importNode(srcMeasure, true) as Element;
+  if (targetMeasureNumber > 1) {
+    stripOpeningMeasureHeaders(imported);
+  }
+  // Keep target's opening attributes if target is measure 1
+  const keepAttrs =
+    targetMeasureNumber === 1
+      ? Array.from(target.children).filter((c) => c.tagName === 'attributes')
+      : [];
+  while (target.firstChild) target.removeChild(target.firstChild);
+  keepAttrs.forEach((a) => target.appendChild(a));
+  Array.from(imported.children).forEach((ch) => {
+    if (targetMeasureNumber === 1 && ch.tagName === 'attributes') return;
+    target.appendChild(ch);
+  });
+  return serializeXmlDoc(doc);
+}
+
+export function duplicateMeasureAfter(xml: string, measureNumber: number): string {
+  const doc = parseXmlDoc(xml);
+  if (!doc) return xml;
+  const part = doc.getElementsByTagName('part')[0];
+  const src = findMeasureEl(doc, measureNumber);
+  if (!part || !src) return xml;
+  const clone = src.cloneNode(true) as Element;
+  stripOpeningMeasureHeaders(clone);
+  if (src.nextSibling) part.insertBefore(clone, src.nextSibling);
+  else part.appendChild(clone);
+  Array.from(part.children)
+    .filter((c) => c.tagName === 'measure')
+    .forEach((m, i) => m.setAttribute('number', String(i + 1)));
+  return serializeXmlDoc(doc);
+}
+
+// ============================================================================
+// Stem Flip, Beam Split/Join, Grace Notes, Ornaments, 8va/8vb & Sustain Pedal
+// ============================================================================
+
+export function flipStemForTargets(xml: string, targets: NoteTarget[]): string {
+  if (!targets.length) return xml;
+  const doc = parseXmlDoc(xml);
+  if (!doc) return xml;
+  let changed = false;
+  for (const tgt of targets) {
+    const m = findMeasureEl(doc, tgt.measureNumber);
+    if (!m) continue;
+    const notes = Array.from(m.children).filter((c) => c.tagName === 'note');
+    const n = notes[tgt.noteIndex];
+    if (!n || isRestNoteEl(n)) continue;
+    const stemEl = Array.from(n.children).find((c) => c.tagName === 'stem');
+    const nextDir = stemEl?.textContent?.trim() === 'up' ? 'down' : 'up';
+    if (stemEl) stemEl.textContent = nextDir;
+    else {
+      const staffEl = Array.from(n.children).find((c) => c.tagName === 'staff') || null;
+      n.insertBefore(createTextEl(doc, 'stem', nextDir), staffEl);
+    }
+    changed = true;
+  }
+  return changed ? serializeXmlDoc(doc) : xml;
+}
+
+export function toggleBeamBreakForTarget(xml: string, target: NoteTarget): string {
+  const doc = parseXmlDoc(xml);
+  if (!doc) return xml;
+  const m = findMeasureEl(doc, target.measureNumber);
+  if (!m) return xml;
+  const notes = Array.from(m.children).filter((c) => c.tagName === 'note');
+  const cur = notes[target.noteIndex];
+  if (!cur || isRestNoteEl(cur)) return xml;
+  const beamEl = Array.from(cur.children).find(
+    (c) => c.tagName === 'beam' && (c.getAttribute('number') || '1') === '1'
+  );
+  if (beamEl && (beamEl.textContent === 'continue' || beamEl.textContent === 'end')) {
+    beamEl.textContent = 'begin';
+    // Close previous beamed note cleanly
+    for (let i = target.noteIndex - 1; i >= 0; i--) {
+      const prev = notes[i];
+      if (isRestNoteEl(prev) || getNoteStaff(prev) !== getNoteStaff(cur)) continue;
+      const pb = Array.from(prev.children).find(
+        (c) => c.tagName === 'beam' && (c.getAttribute('number') || '1') === '1'
+      );
+      if (pb) pb.textContent = pb.textContent === 'begin' ? 'end' : 'end';
+      break;
+    }
+  } else if (beamEl) {
+    beamEl.textContent = 'continue';
+  } else {
+    const newBeam = createTextEl(doc, 'beam', 'begin');
+    newBeam.setAttribute('number', '1');
+    cur.appendChild(newBeam);
+  }
+  return serializeXmlDoc(doc);
+}
+
+export function toggleGraceNoteForTargets(xml: string, targets: NoteTarget[]): string {
+  if (!targets.length) return xml;
+  const doc = parseXmlDoc(xml);
+  if (!doc) return xml;
+  let changed = false;
+  for (const tgt of targets) {
+    const m = findMeasureEl(doc, tgt.measureNumber);
+    if (!m) continue;
+    const notes = Array.from(m.children).filter((c) => c.tagName === 'note');
+    const n = notes[tgt.noteIndex];
+    if (!n || isRestNoteEl(n)) continue;
+    const graceEl = Array.from(n.children).find((c) => c.tagName === 'grace');
+    if (graceEl) {
+      n.removeChild(graceEl);
+      if (!n.getElementsByTagName('duration')[0]) {
+        const div = getDivisionsForMeasure(doc, tgt.measureNumber);
+        n.appendChild(createTextEl(doc, 'duration', String(Math.max(1, Math.round(div / 2)))));
+      }
+    } else {
+      const g = doc.createElement('grace');
+      g.setAttribute('slash', 'yes');
+      n.insertBefore(g, n.firstChild);
+      const dEl = Array.from(n.children).find((c) => c.tagName === 'duration');
+      if (dEl) n.removeChild(dEl);
+      const typeEl = Array.from(n.children).find((c) => c.tagName === 'type');
+      if (typeEl) typeEl.textContent = 'eighth';
+    }
+    changed = true;
+  }
+  return changed ? serializeXmlDoc(doc) : xml;
+}
+
+export function toggleOrnamentForTargets(
+  xml: string,
+  targets: NoteTarget[],
+  ornament: 'trill-mark' | 'mordent' | 'turn' | 'arpeggiate'
+): string {
+  if (!targets.length) return xml;
+  const doc = parseXmlDoc(xml);
+  if (!doc) return xml;
+  let changed = false;
+  for (const tgt of targets) {
+    const m = findMeasureEl(doc, tgt.measureNumber);
+    if (!m) continue;
+    const notes = Array.from(m.children).filter((c) => c.tagName === 'note');
+    const n = notes[tgt.noteIndex];
+    if (!n || isRestNoteEl(n)) continue;
+    let notations = Array.from(n.children).find((c) => c.tagName === 'notations');
+    if (!notations) {
+      notations = doc.createElement('notations');
+      n.appendChild(notations);
+    }
+    if (ornament === 'arpeggiate') {
+      const ex = Array.from(notations.children).find((c) => c.tagName === 'arpeggiate');
+      if (ex) notations.removeChild(ex);
+      else notations.appendChild(doc.createElement('arpeggiate'));
+    } else {
+      let orn = Array.from(notations.children).find((c) => c.tagName === 'ornaments');
+      if (!orn) {
+        orn = doc.createElement('ornaments');
+        notations.appendChild(orn);
+      }
+      const ex = Array.from(orn.children).find((c) => c.tagName === ornament);
+      if (ex) orn.removeChild(ex);
+      else orn.appendChild(doc.createElement(ornament));
+    }
+    changed = true;
+  }
+  return changed ? serializeXmlDoc(doc) : xml;
+}
+
+export function insertOctaveShiftInMeasure(
+  xml: string,
+  measureNumber: number,
+  mode: '8va' | '8vb' | 'stop',
+  staff = 1
+): string {
+  const doc = parseXmlDoc(xml);
+  if (!doc) return xml;
+  const m = findMeasureEl(doc, measureNumber);
+  if (!m) return xml;
+  const dir = doc.createElement('direction');
+  dir.setAttribute('placement', mode === '8vb' ? 'below' : 'above');
+  const dt = doc.createElement('direction-type');
+  const os = doc.createElement('octave-shift');
+  os.setAttribute('type', mode === 'stop' ? 'stop' : mode === '8va' ? 'down' : 'up');
+  os.setAttribute('size', '8');
+  dt.appendChild(os);
+  dir.appendChild(dt);
+  if (staff > 1) dir.appendChild(createTextEl(doc, 'staff', String(staff)));
+  const anchor = Array.from(m.children).find((c) => c.tagName === 'note') || null;
+  m.insertBefore(dir, anchor);
+  return serializeXmlDoc(doc);
+}
+
+export function insertPedalMarkInMeasure(
+  xml: string,
+  measureNumber: number,
+  type: 'start' | 'change' | 'stop',
+  staff = 2
+): string {
+  const doc = parseXmlDoc(xml);
+  if (!doc) return xml;
+  const m = findMeasureEl(doc, measureNumber);
+  if (!m) return xml;
+  const dir = doc.createElement('direction');
+  dir.setAttribute('placement', 'below');
+  const dt = doc.createElement('direction-type');
+  const ped = doc.createElement('pedal');
+  ped.setAttribute('type', type);
+  ped.setAttribute('line', 'yes');
+  dt.appendChild(ped);
+  dir.appendChild(dt);
+  dir.appendChild(createTextEl(doc, 'staff', String(staff)));
+  const anchor = Array.from(m.children).find((c) => c.tagName === 'barline') || null;
+  m.insertBefore(dir, anchor);
+  return serializeXmlDoc(doc);
 }

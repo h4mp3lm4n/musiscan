@@ -1,6 +1,6 @@
 [package]
 name = "musiscan"
-version = "0.9.21"
+version = "0.9.22"
 description = "MusiScan native cross-platform OMR & sheet music practice app (Windows, Android, iOS)"
 authors = ["MusiScan"]
 edition = "2021"
@@ -24,11 +24,11 @@ ureq = { version = "2.12", default-features = false, features = ["tls"] }
 zip = { version = "2", default-features = false, features = ["deflate"] }
 
 [target.'cfg(not(any(target_os = "android", target_os = "ios")))'.dependencies]
-ort = { version = "=2.0.0-rc.10", default-features = false, features = ["std", "ndarray", "download-binaries"] }
+ort = { version = "=2.0.0-rc.10", default-features = false, features = ["std", "ndarray", "download-binaries", "xnnpack"] }
 
 [target.'cfg(target_os = "android")'.dependencies]
 ort = { version = "=2.0.0-rc.10", default-features = false, features = ["std", "ndarray", "load-dynamic"] }
 
 [target.'cfg(target_os = "ios")'.dependencies]
-ort = { version = "=2.0.0-rc.10", default-features = false, features = ["std", "ndarray"] }
+ort = { version = "=2.0.0-rc.10", default-features = false, features = ["std", "ndarray", "coreml"] }
 ort-sys = { version = "=2.0.0-rc.10", default-features = false, features = ["disable-linking"] }

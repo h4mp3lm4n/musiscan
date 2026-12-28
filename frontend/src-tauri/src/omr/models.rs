@@ -17,6 +17,8 @@ pub const HW_V6_DECODER_STEM: &str = "decoder_handwriting_v6";
 pub const HW_V7_SEGNET_STEM: &str = "segnet_handwriting_v2";
 pub const HW_V7_ENCODER_STEM: &str = "encoder_handwriting_v7";
 pub const HW_V7_DECODER_STEM: &str = "decoder_handwriting_v7";
+pub const CHORD_OCR_SUBDIR: &str = "chord_ocr";
+pub const CHORD_OCR_STEM: &str = "chord_ocr_v1";
 const HW_ENCODER_ALT: &str = "encoder_handwriting.onnx";
 const HW_DECODER_ALT: &str = "decoder_handwriting.onnx";
 
@@ -103,6 +105,26 @@ pub fn has_segnet_hw_v2_weight(cache_dir: &Path) -> bool {
         .join(HW_V7_SUBDIR)
         .join(format!("{HW_V7_SEGNET_STEM}.onnx"));
     is_valid_onnx(&hw_seg)
+}
+
+#[derive(Debug, Clone)]
+pub struct ChordOcrPaths {
+    pub model: PathBuf,
+    pub vocab: PathBuf,
+}
+
+/// Optional paths for `chord_ocr_v1.onnx` (+ vocab json) under `homr_models/chord_ocr/`.
+pub fn expected_chord_ocr_paths(cache_dir: &Path) -> ChordOcrPaths {
+    let dir = cache_dir.join("homr_models").join(CHORD_OCR_SUBDIR);
+    ChordOcrPaths {
+        model: dir.join(format!("{CHORD_OCR_STEM}.onnx")),
+        vocab: dir.join("chord_ocr_vocab.json"),
+    }
+}
+
+pub fn has_chord_ocr_model(cache_dir: &Path) -> bool {
+    let p = expected_chord_ocr_paths(cache_dir);
+    is_valid_onnx(&p.model)
 }
 
 fn download_and_extract_onnx<F>(

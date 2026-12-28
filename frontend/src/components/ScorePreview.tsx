@@ -59,21 +59,39 @@ import { DEFAULT_ANNOTATION_LAYERS, MAX_ANNOTATION_LAYERS, scoreLibraryStore } f
 import { t } from '../utils/i18n';
 import { detectVisualMeasureBoxesFromImage } from '../utils/scanMeasureBoxes';
 import {
+  copyMeasureXml,
+  deleteHarmonyInMeasure,
   deleteMeasureFromScore,
   deleteScoreHairpin,
+  duplicateMeasureAfter,
+  findAdjacentSingableNote,
+  flipStemForTargets,
+  getAllScoreHarmonies,
+  getMeasureHarmonies,
+  getNoteLyric,
   groupNotesIntoSubdivision,
   insertBlankMeasureAfter,
   insertMeasureDirection,
   insertMultiMeasureHairpin,
   insertNoteSmart,
+  insertOctaveShiftInMeasure,
+  insertPedalMarkInMeasure,
   listScoreHairpins,
+  parseChordSymbolText,
+  pasteMeasureAt,
   repairBrokenMusicXml,
   repairBrokenMusicXmlDoc,
   resizeScoreHairpin,
   setMeasureBarlineRepeat,
   setMeasureClef,
   setMeasureKeySignature,
+  setMeasureRehearsalMark,
   setMeasureTimeSignature,
+  setNoteLyric,
+  toggleBeamBreakForTarget,
+  toggleGraceNoteForTargets,
+  toggleOrnamentForTargets,
+  upsertHarmonyInMeasure,
   batchApplyArticulation,
   toggleNoteSlur,
   toggleNoteTie,
@@ -87,6 +105,7 @@ import {
   type NotationInputMode,
   type NoteTarget,
 } from '../utils/musicXmlEditor';
+import { renderChordDiagramSvg } from '../utils/guitarChords';
 import type { UiLanguage } from '../utils/uiTheme';
 import { KeyboardRoll, type PlaybackKeyHighlight } from './KeyboardRoll';
 import { ColorDotPickerButton } from './ChromaticWheel';
@@ -368,6 +387,9 @@ interface ScorePreviewProps {
   invertSheet?: boolean;
   onToggleInvertSheet?: () => void;
   initialOpenEditor?: boolean;
+  initialTranspose?: number;
+  initialBpm?: number;
+  initialCapo?: number;
 }
 
 function formatTime(sec: number): string {
@@ -536,10 +558,48 @@ export function parseMusicXmlForPlayback(
         let cursorDiv = 0;
         let maxCursorDivInMeasure = 0;
         let prevChordBeat = measureStartBeat;
+        const measureHarmonies: Array<{ beat: number; midis: number[] }> = [];
 
         for (const child of Array.from(m.children)) {
           const tag = child.tagName.toLowerCase();
-          if (tag === 'note') {
+          if (tag === 'harmony' && pIdx === 0) {
+            const rStep = child.getElementsByTagName('root-step')[0]?.textContent?.trim().toUpperCase() || '';
+            const rAlt = parseInt(child.getElementsByTagName('root-alter')[0]?.textContent || '0', 10) || 0;
+            const kind = child.getElementsByTagName('kind')[0]?.textContent?.trim() || 'major';
+            const bStep = child.getElementsByTagName('bass-step')[0]?.textContent?.trim().toUpperCase() || '';
+            const bAlt = parseInt(child.getElementsByTagName('bass-alter')[0]?.textContent || '0', 10) || 0;
+            const rSemi = STEP_TO_SEMITONE[rStep];
+            if (rSemi !== undefined) {
+              const rootMidi = 48 + ((rSemi + rAlt + 12) % 12); // C3..B3
+              let intervals = [0, 4, 7];
+              if (kind === 'minor') intervals = [0, 3, 7];
+              else if (kind === 'dominant') intervals = [0, 4, 7, 10];
+              else if (kind === 'major-seventh') intervals = [0, 4, 7, 11];
+              else if (kind === 'minor-seventh') intervals = [0, 3, 7, 10];
+              else if (kind === 'diminished') intervals = [0, 3, 6];
+              else if (kind === 'diminished-seventh') intervals = [0, 3, 6, 9];
+              else if (kind === 'half-diminished') intervals = [0, 3, 6, 10];
+              else if (kind === 'augmented') intervals = [0, 4, 8];
+              else if (kind === 'suspended-fourth') intervals = [0, 5, 7];
+              else if (kind === 'suspended-second') intervals = [0, 2, 7];
+              else if (kind === 'major-sixth') intervals = [0, 4, 7, 9];
+              else if (kind === 'minor-sixth') intervals = [0, 3, 7, 9];
+              else if (kind === 'dominant-ninth') intervals = [0, 4, 7, 10, 14];
+              else if (kind === 'major-ninth') intervals = [0, 4, 7, 11, 14];
+              else if (kind === 'minor-ninth') intervals = [0, 3, 7, 10, 14];
+              else if (kind === 'power') intervals = [0, 7];
+              const midis = intervals.map((iv) => rootMidi + iv).filter((mVal) => mVal >= 21 && mVal <= 108);
+              if (bStep && STEP_TO_SEMITONE[bStep] !== undefined) {
+                const bMidi = 36 + ((STEP_TO_SEMITONE[bStep] + bAlt + 12) % 12);
+                midis.unshift(bMidi);
+              }
+              const offDiv = parseInt(child.getElementsByTagName('offset')[0]?.textContent || '0', 10) || 0;
+              measureHarmonies.push({
+                beat: measureStartBeat + (cursorDiv + offDiv) / Math.max(1, divisions),
+                midis,
+              });
+            }
+          } else if (tag === 'note') {
             const isGrace = child.getElementsByTagName('grace').length > 0;
             const isChord = child.getElementsByTagName('chord').length > 0;
             const isRest = child.getElementsByTagName('rest').length > 0;
@@ -589,7 +649,35 @@ export function parseMusicXmlForPlayback(
             if (cursorDiv > maxCursorDivInMeasure) maxCursorDivInMeasure = cursorDiv;
           }
         }
-        measureStartBeat += maxCursorDivInMeasure > 0 ? maxCursorDivInMeasure / Math.max(1, divisions) : 4;
+        const mDurBeats = maxCursorDivInMeasure > 0 ? maxCursorDivInMeasure / Math.max(1, divisions) : 4;
+        if (measureHarmonies.length > 0) {
+          const accKey = 999;
+          if (!tracks.some((tr) => tr.staffKey === accKey)) {
+            tracks.push({
+              staffKey: accKey,
+              instrumentIdx: parts.length,
+              staffIdx: 0,
+              label: 'Akkord-Begleitung',
+            });
+          }
+          measureHarmonies.sort((a, b) => a.beat - b.beat);
+          measureHarmonies.forEach((hm, hIdx) => {
+            const nextBeat =
+              hIdx + 1 < measureHarmonies.length
+                ? measureHarmonies[hIdx + 1].beat
+                : measureStartBeat + mDurBeats;
+            const dur = Math.max(0.5, nextBeat - hm.beat);
+            if (hm.beat + dur > maxBeats) maxBeats = hm.beat + dur;
+            hm.midis.forEach((midi) => {
+              rawEvents.push({
+                beat: hm.beat,
+                measureNumber: mNum,
+                note: { midi, durationBeats: dur, velocity: 52, staffKey: accKey },
+              });
+            });
+          });
+        }
+        measureStartBeat += mDurBeats;
       }
     }
 
@@ -655,6 +743,9 @@ export const ScorePreview: React.FC<ScorePreviewProps> = ({
   invertSheet = false,
   onToggleInvertSheet,
   initialOpenEditor = false,
+  initialTranspose,
+  initialBpm,
+  initialCapo,
 }) => {
   const stageRef = useRef<HTMLDivElement | null>(null);
   const containerRef = useRef<HTMLDivElement | null>(null);
@@ -786,6 +877,26 @@ export const ScorePreview: React.FC<ScorePreviewProps> = ({
   } | null>(null);
   const [editorMode, setEditorMode] = useState<NotationInputMode>('manual');
   const [editorChordMode, setEditorChordMode] = useState<ChordPlacementMode>('auto');
+  const [editorVoiceLayer, setEditorVoiceLayer] = useState<1 | 2>(1);
+  const [copiedMeasureXml, setCopiedMeasureXml] = useState<string | null>(null);
+  const [chordStripOpen, setChordStripOpen] = useState(false);
+  const [chordBeatOffset, setChordBeatOffset] = useState(0);
+  const [chordRoot, setChordRoot] = useState('C');
+  const [chordAcc, setChordAcc] = useState<'' | '#' | 'b'>('');
+  const [chordQual, setChordQual] = useState('');
+  const [chordBass, setChordBass] = useState('');
+  const [chordDraft, setChordDraft] = useState('C');
+  const [lyricStripOpen, setLyricStripOpen] = useState(false);
+  const [lyricVerse, setLyricVerse] = useState(1);
+  const [lyricDraft, setLyricDraft] = useState('');
+  const [showGuitarDiagrams, setShowGuitarDiagrams] = useState(false);
+  const [guitarCapo, setGuitarCapo] = useState(initialCapo ?? 0);
+  const [midiStepInput, setMidiStepInput] = useState(false);
+  const [midiLiveRecord, setMidiLiveRecord] = useState(false);
+  const midiChordBufRef = useRef<number[]>([]);
+  const midiChordTimerRef = useRef<number | null>(null);
+  const midiRecStartMsRef = useRef<number>(0);
+  const midiRecNotesRef = useRef<Array<{ midi: number; startMs: number; endMs?: number }>>([]);
   const [editorDur, setEditorDur] = useState<EditorDuration>('quarter');
   const [editorDots, setEditorDots] = useState<EditorDots>(0);
   const [editorIsRest, setEditorIsRest] = useState(false);
@@ -879,7 +990,12 @@ export const ScorePreview: React.FC<ScorePreviewProps> = ({
   const [liveScoreScale, setLiveScoreScale] = useState(1);
 
   // Transposition & Rehearsal studio states
-  const [transposeSemitones, setTransposeSemitones] = useState(0);
+  const [transposeSemitones, setTransposeSemitones] = useState(initialTranspose ?? 0);
+  useEffect(() => {
+    if (typeof initialTranspose === 'number') setTransposeSemitones(initialTranspose);
+    if (typeof initialCapo === 'number') setGuitarCapo(initialCapo);
+    if (typeof initialBpm === 'number' && initialBpm >= 40 && initialBpm <= 240) setBpm(initialBpm);
+  }, [projectId, initialTranspose, initialBpm, initialCapo]);
   const [emphasizedStaffKey, setEmphasizedStaffKey] = useState<number | null>(null);
   const [metronomeMode, setMetronomeMode] = useState<'off' | 'visual' | 'click' | 'combo'>('combo');
   const [metronomeAccentOn, setMetronomeAccentOn] = useState(true);
@@ -3185,14 +3301,67 @@ export const ScorePreview: React.FC<ScorePreviewProps> = ({
         }
       } else if (matchesMidiBinding(ev, midiBindings.playPause)) {
         void handlePlayPause();
+      } else if (editorActive && ev.type === 'noteon' && (midiStepInput || midiLiveRecord)) {
+        if (midiLiveRecord) {
+          midiRecNotesRef.current.push({ midi: ev.data1, startMs: performance.now() - midiRecStartMsRef.current });
+        } else {
+          midiChordBufRef.current.push(ev.data1);
+          if (midiChordTimerRef.current !== null) window.clearTimeout(midiChordTimerRef.current);
+          midiChordTimerRef.current = window.setTimeout(() => {
+            const notes = Array.from(new Set(midiChordBufRef.current)).sort((a, b) => a - b);
+            midiChordBufRef.current = [];
+            midiChordTimerRef.current = null;
+            const cur = editedXml ?? rawXmlRef.current;
+            if (!cur || notes.length === 0) return;
+            const pMap: Array<{ step: string; alter: EditorAccidental }> = [
+              { step: 'C', alter: 0 }, { step: 'C', alter: 1 }, { step: 'D', alter: 0 }, { step: 'D', alter: 1 },
+              { step: 'E', alter: 0 }, { step: 'F', alter: 0 }, { step: 'F', alter: 1 }, { step: 'G', alter: 0 },
+              { step: 'G', alter: 1 }, { step: 'A', alter: 0 }, { step: 'A', alter: 1 }, { step: 'B', alter: 0 },
+            ];
+            let next = cur;
+            notes.forEach((mVal, i) => {
+              const p = pMap[((mVal % 12) + 12) % 12];
+              next = insertNoteSmart(next, editorTargetMeasureRef.current, {
+                staff: editorTargetStaff,
+                step: p.step,
+                octave: Math.floor(mVal / 12) - 1,
+                alter: p.alter === 0 ? null : p.alter,
+                durationType: editorDur,
+                dots: editorDots,
+                isRest: false,
+                isTriplet: editorTripletMode,
+                placementKind: i === 0 ? 'single' : 'chord',
+                voiceLayer: editorVoiceLayer,
+              });
+            });
+            if (next !== cur) applyXmlEdit(next, { measureNumber: editorTargetMeasureRef.current });
+          }, 45);
+        }
+      } else if (editorActive && ev.type === 'noteoff' && midiLiveRecord) {
+        const nowRel = performance.now() - midiRecStartMsRef.current;
+        for (let i = midiRecNotesRef.current.length - 1; i >= 0; i--) {
+          if (midiRecNotesRef.current[i].midi === ev.data1 && midiRecNotesRef.current[i].endMs === undefined) {
+            midiRecNotesRef.current[i].endMs = nowRel;
+            break;
+          }
+        }
       }
     });
   }, [
     displayMode,
+    editedXml,
+    editorActive,
+    editorDots,
+    editorDur,
+    editorTargetStaff,
+    editorTripletMode,
+    editorVoiceLayer,
     goNextScanPage,
     goPrevScanPage,
     handlePlayPause,
     midiBindings,
+    midiLiveRecord,
+    midiStepInput,
     originalPages.length,
     selectedMidiInId,
   ]);
@@ -4009,6 +4178,7 @@ export const ScorePreview: React.FC<ScorePreviewProps> = ({
         isRest: false,
         isTriplet: editorTripletMode,
         placementKind: 'single',
+        voiceLayer: editorVoiceLayer,
       });
       if (nextXml !== cur) {
         applyXmlEdit(nextXml, { measureNumber: editorTargetMeasureRef.current });
@@ -4876,6 +5046,72 @@ export const ScorePreview: React.FC<ScorePreviewProps> = ({
                   </div>
                 </header>
               )}
+              {(() => {
+                const xmlNow = editedXml ?? rawXmlRef.current;
+                const scoreHarmonies = xmlNow ? getAllScoreHarmonies(xmlNow) : [];
+                if (scoreHarmonies.length === 0) return null;
+                return (
+                  <div
+                    className="row gap-2 wrap"
+                    style={{
+                      padding: '6px 14px',
+                      justifyContent: 'center',
+                      borderBottom: '1px solid rgba(148,163,184,0.2)',
+                    }}
+                  >
+                    <button
+                      type="button"
+                      className={`btn btn-xs ${showGuitarDiagrams ? 'btn-primary' : 'btn-secondary'}`}
+                      onClick={() => setShowGuitarDiagrams((v) => !v)}
+                    >
+                      Gitarren-Griffe ({scoreHarmonies.length})
+                    </button>
+                    {showGuitarDiagrams && (
+                      <label className="row gap-1 tiny">
+                        <span>Capo</span>
+                        <select
+                          className="compact-tool-select"
+                          value={guitarCapo}
+                          onChange={(e) => setGuitarCapo(parseInt(e.target.value, 10) || 0)}
+                        >
+                          {[0, 1, 2, 3, 4, 5, 6, 7, 8, 9].map((c) => (
+                            <option key={c} value={c}>
+                              {c === 0 ? 'Off' : `Bund ${c}`}
+                            </option>
+                          ))}
+                        </select>
+                      </label>
+                    )}
+                    {showGuitarDiagrams && (
+                      <div
+                        className="row gap-2"
+                        style={{
+                          width: '100%',
+                          overflowX: 'auto',
+                          justifyContent: 'center',
+                          color: '#0f172a',
+                          paddingTop: 4,
+                        }}
+                      >
+                        {scoreHarmonies.map((ch) => (
+                          <span
+                            key={`${ch}-${guitarCapo}`}
+                            style={{
+                              display: 'inline-flex',
+                              padding: 3,
+                              borderRadius: 6,
+                              background: 'rgba(241,245,249,0.9)',
+                            }}
+                            dangerouslySetInnerHTML={{
+                              __html: renderChordDiagramSvg(ch, guitarCapo),
+                            }}
+                          />
+                        ))}
+                      </div>
+                    )}
+                  </div>
+                );
+              })()}
               <div className="score-notation-stage">
               <div
                 ref={containerRef}
@@ -6247,7 +6483,440 @@ export const ScorePreview: React.FC<ScorePreviewProps> = ({
             const cur = editedXml ?? rawXmlRef.current;
             if (cur) applyXmlEdit(deleteMeasureFromScore(cur, editorTargetMeasure));
           }}
+          voiceLayer={editorVoiceLayer}
+          onVoiceLayerChange={setEditorVoiceLayer}
+          onOpenChordStrip={() => {
+            const cur = editedXml ?? rawXmlRef.current;
+            if (cur) {
+              const hs = getMeasureHarmonies(cur, editorTargetMeasure);
+              const existing = hs.find((h) => Math.abs(h.beatOffset - chordBeatOffset) < 0.25);
+              if (existing) setChordDraft(existing.displayText);
+            }
+            setLyricStripOpen(false);
+            setChordStripOpen(true);
+          }}
+          onOpenLyricStrip={() => {
+            const cur = editedXml ?? rawXmlRef.current;
+            const t0 = selectedNoteTargets[0];
+            if (cur && t0) {
+              const ex = getNoteLyric(cur, t0.measureNumber, t0.noteIndex, lyricVerse);
+              setLyricDraft(ex?.text || '');
+            } else if (cur) {
+              const first = findAdjacentSingableNote(cur, { measureNumber: editorTargetMeasure, noteIndex: -1 }, 1);
+              if (first) setSelectedNoteTargets([first]);
+            }
+            setChordStripOpen(false);
+            setLyricStripOpen(true);
+          }}
+          onSetRehearsalMark={(label) => {
+            const cur = editedXml ?? rawXmlRef.current;
+            if (cur) applyXmlEdit(setMeasureRehearsalMark(cur, editorTargetMeasure, label));
+          }}
+          onCopyMeasure={() => {
+            const cur = editedXml ?? rawXmlRef.current;
+            if (cur) setCopiedMeasureXml(copyMeasureXml(cur, editorTargetMeasure));
+          }}
+          hasCopiedMeasure={Boolean(copiedMeasureXml)}
+          onPasteMeasure={() => {
+            const cur = editedXml ?? rawXmlRef.current;
+            if (cur && copiedMeasureXml) {
+              applyXmlEdit(pasteMeasureAt(cur, editorTargetMeasure, copiedMeasureXml));
+            }
+          }}
+          onDuplicateMeasure={() => {
+            const cur = editedXml ?? rawXmlRef.current;
+            if (cur) applyXmlEdit(duplicateMeasureAfter(cur, editorTargetMeasure));
+          }}
+          onFlipStem={() => {
+            const cur = editedXml ?? rawXmlRef.current;
+            if (cur && selectedNoteTargets.length > 0) {
+              applyXmlEdit(flipStemForTargets(cur, selectedNoteTargets));
+            }
+          }}
+          onToggleBeamBreak={() => {
+            const cur = editedXml ?? rawXmlRef.current;
+            const t0 = selectedNoteTargets[0];
+            if (cur && t0) applyXmlEdit(toggleBeamBreakForTarget(cur, t0));
+          }}
+          onToggleGraceNote={() => {
+            const cur = editedXml ?? rawXmlRef.current;
+            if (cur && selectedNoteTargets.length > 0) {
+              applyXmlEdit(toggleGraceNoteForTargets(cur, selectedNoteTargets));
+            }
+          }}
+          onToggleOrnament={(orn) => {
+            const cur = editedXml ?? rawXmlRef.current;
+            if (cur && selectedNoteTargets.length > 0) {
+              applyXmlEdit(toggleOrnamentForTargets(cur, selectedNoteTargets, orn));
+            }
+          }}
+          onInsertOctaveShift={(mode) => {
+            const cur = editedXml ?? rawXmlRef.current;
+            if (cur) applyXmlEdit(insertOctaveShiftInMeasure(cur, editorTargetMeasure, mode, editorTargetStaff));
+          }}
+          onInsertPedal={(type) => {
+            const cur = editedXml ?? rawXmlRef.current;
+            if (cur) applyXmlEdit(insertPedalMarkInMeasure(cur, editorTargetMeasure, type, Math.max(1, Math.min(staffTracks.length || 2, 2))));
+          }}
         />
+      )}
+
+      {/* Floating Chord Symbol Strip (2-tap + OS handwriting text input + beat stepper) */}
+      {editorActive && chordStripOpen && createPortal(
+        <div
+          className="floating-marker-overlay"
+          style={{ left: 16, bottom: 86, width: 'min(94vw, 480px)', zIndex: 1200, padding: 10 }}
+          role="dialog"
+          aria-label="Akkordsymbol eingeben"
+        >
+          <div className="row between" style={{ marginBottom: 6 }}>
+            <strong className="small">
+              Akkord · T.{editorTargetMeasure} · Schlag {chordBeatOffset + 1}
+            </strong>
+            <div className="row gap-1">
+              <button
+                type="button"
+                className="ned-chip"
+                onClick={() => {
+                  if (chordBeatOffset > 0) setChordBeatOffset((b) => Math.max(0, b - 1));
+                  else if (editorTargetMeasure > 1) {
+                    setEditorTargetMeasure((m) => Math.max(1, m - 1));
+                    setChordBeatOffset(Math.max(0, beatsPerMeasureRef.current - 1));
+                  }
+                }}
+              >
+                <ChevronLeft size={13} />
+              </button>
+              <button
+                type="button"
+                className="ned-chip"
+                onClick={() => {
+                  if (chordBeatOffset + 1 < beatsPerMeasureRef.current) {
+                    setChordBeatOffset((b) => b + 1);
+                  } else {
+                    setEditorTargetMeasure((m) => Math.min(Math.max(1, totalMeasures), m + 1));
+                    setChordBeatOffset(0);
+                  }
+                }}
+              >
+                <ChevronRight size={13} />
+              </button>
+              {selectedMidiInId && (
+                <>
+                  <button
+                    type="button"
+                    className={`ned-chip ${midiStepInput ? 'is-active' : ''}`}
+                    onClick={() => {
+                      setMidiLiveRecord(false);
+                      setMidiStepInput((v) => !v);
+                    }}
+                    title="MIDI-Step-Input"
+                  >
+                    MIDI Step
+                  </button>
+                  <button
+                    type="button"
+                    className={`ned-chip ${midiLiveRecord ? 'is-danger' : ''}`}
+                    onClick={() => {
+                      if (!midiLiveRecord) {
+                        setMidiStepInput(false);
+                        midiRecNotesRef.current = [];
+                        midiRecStartMsRef.current = performance.now();
+                        setMidiLiveRecord(true);
+                      } else {
+                        setMidiLiveRecord(false);
+                        const cur = editedXml ?? rawXmlRef.current;
+                        const rec = midiRecNotesRef.current;
+                        if (cur && rec.length > 0) {
+                          const pMap: Array<{ step: string; alter: EditorAccidental }> = [
+                            { step: 'C', alter: 0 }, { step: 'C', alter: 1 }, { step: 'D', alter: 0 }, { step: 'D', alter: 1 },
+                            { step: 'E', alter: 0 }, { step: 'F', alter: 0 }, { step: 'F', alter: 1 }, { step: 'G', alter: 0 },
+                            { step: 'G', alter: 1 }, { step: 'A', alter: 0 }, { step: 'A', alter: 1 }, { step: 'B', alter: 0 },
+                          ];
+                          const msPerBeat = 60000 / Math.max(40, bpm);
+                          let next = cur;
+                          rec.forEach((rn) => {
+                            const durBeats = Math.max(0.25, ((rn.endMs ?? rn.startMs + msPerBeat) - rn.startMs) / msPerBeat);
+                            const durType: EditorDuration = durBeats >= 3 ? 'whole' : durBeats >= 1.5 ? 'half' : durBeats >= 0.75 ? 'quarter' : durBeats >= 0.375 ? 'eighth' : '16th';
+                            const p = pMap[((rn.midi % 12) + 12) % 12];
+                            next = insertNoteSmart(next, editorTargetMeasureRef.current, {
+                              staff: editorTargetStaff,
+                              step: p.step,
+                              octave: Math.floor(rn.midi / 12) - 1,
+                              alter: p.alter === 0 ? null : p.alter,
+                              durationType: durType,
+                              isRest: false,
+                              placementKind: 'single',
+                              voiceLayer: editorVoiceLayer,
+                            });
+                          });
+                          if (next !== cur) applyXmlEdit(next, { measureNumber: editorTargetMeasureRef.current });
+                        }
+                      }
+                    }}
+                    title="MIDI-Live-Aufnahme"
+                  >
+                    {midiLiveRecord ? '● Stop' : '● Rec'}
+                  </button>
+                </>
+              )}
+              <button type="button" className="btn-icon" onClick={() => setChordStripOpen(false)}>
+                <X size={14} />
+              </button>
+            </div>
+          </div>
+          <div className="ned-chip-row" style={{ marginBottom: 4 }}>
+            {['C', 'D', 'E', 'F', 'G', 'A', 'B'].map((r) => (
+              <button
+                key={r}
+                type="button"
+                className={`ned-chip ${chordRoot === r ? 'is-active' : ''}`}
+                onClick={() => {
+                  setChordRoot(r);
+                  setChordDraft(`${r}${chordAcc}${chordQual}${chordBass ? `/${chordBass}` : ''}`);
+                }}
+              >
+                {r}
+              </button>
+            ))}
+            {(['', '#', 'b'] as const).map((ac) => (
+              <button
+                key={ac || 'nat'}
+                type="button"
+                className={`ned-chip ${chordAcc === ac ? 'is-active' : ''}`}
+                onClick={() => {
+                  setChordAcc(ac);
+                  setChordDraft(`${chordRoot}${ac}${chordQual}${chordBass ? `/${chordBass}` : ''}`);
+                }}
+              >
+                {ac === '' ? '♮' : ac === '#' ? '♯' : '♭'}
+              </button>
+            ))}
+          </div>
+          <div className="ned-chip-row" style={{ marginBottom: 6 }}>
+            {['', 'm', '7', 'maj7', 'm7', 'dim', 'm7b5', 'aug', 'sus4', 'add9', '9', '13'].map((q) => (
+              <button
+                key={q || 'maj'}
+                type="button"
+                className={`ned-chip ${chordQual === q ? 'is-active' : ''}`}
+                onClick={() => {
+                  setChordQual(q);
+                  setChordDraft(`${chordRoot}${chordAcc}${q}${chordBass ? `/${chordBass}` : ''}`);
+                }}
+              >
+                {q || 'maj'}
+              </button>
+            ))}
+          </div>
+          <div className="row gap-1">
+            <input
+              type="text"
+              value={chordDraft}
+              onChange={(e) => setChordDraft(e.target.value)}
+              onKeyDown={(e) => {
+                if (e.key === 'Enter') {
+                  const cur = editedXml ?? rawXmlRef.current;
+                  if (cur && parseChordSymbolText(chordDraft)) {
+                    applyXmlEdit(upsertHarmonyInMeasure(cur, editorTargetMeasure, chordBeatOffset, chordDraft));
+                  }
+                }
+              }}
+              placeholder="z. B. F#m7b5/C (Stift/Tastatur)"
+              className="compact-tool-select"
+              style={{ flex: 1, fontSize: 13 }}
+            />
+            <input
+              type="text"
+              value={chordBass}
+              onChange={(e) => {
+                const b = e.target.value.trim();
+                setChordBass(b);
+                setChordDraft(`${chordRoot}${chordAcc}${chordQual}${b ? `/${b}` : ''}`);
+              }}
+              placeholder="/Bass"
+              className="compact-tool-select"
+              style={{ width: 58, fontSize: 12 }}
+            />
+            <button
+              type="button"
+              className="ned-chip is-active"
+              disabled={!parseChordSymbolText(chordDraft)}
+              onClick={() => {
+                const cur = editedXml ?? rawXmlRef.current;
+                if (cur && parseChordSymbolText(chordDraft)) {
+                  applyXmlEdit(upsertHarmonyInMeasure(cur, editorTargetMeasure, chordBeatOffset, chordDraft));
+                }
+              }}
+            >
+              <Check size={13} /> Setzen
+            </button>
+            <button
+              type="button"
+              className="ned-chip is-danger"
+              onClick={() => {
+                const cur = editedXml ?? rawXmlRef.current;
+                if (cur) applyXmlEdit(deleteHarmonyInMeasure(cur, editorTargetMeasure, chordBeatOffset));
+              }}
+              title="Akkord löschen"
+            >
+              <Trash2 size={13} />
+            </button>
+          </div>
+        </div>,
+        document.body
+      )}
+
+      {/* Floating Lyric Entry Strip (Space / - / _ auto-advance across singable notes) */}
+      {editorActive && lyricStripOpen && createPortal(
+        <div
+          className="floating-marker-overlay"
+          style={{ left: 16, bottom: 86, width: 'min(94vw, 440px)', zIndex: 1200, padding: 10 }}
+          role="dialog"
+          aria-label="Liedtext eingeben"
+        >
+          <div className="row between" style={{ marginBottom: 6 }}>
+            <strong className="small">
+              Liedtext · Strophe {lyricVerse}
+              {selectedNoteTargets[0] ? ` · T.${selectedNoteTargets[0].measureNumber}` : ''}
+            </strong>
+            <div className="row gap-1">
+              {[1, 2, 3, 4].map((v) => (
+                <button
+                  key={v}
+                  type="button"
+                  className={`ned-chip ${lyricVerse === v ? 'is-active' : ''}`}
+                  onClick={() => {
+                    setLyricVerse(v);
+                    const cur = editedXml ?? rawXmlRef.current;
+                    const t0 = selectedNoteTargets[0];
+                    if (cur && t0) {
+                      setLyricDraft(getNoteLyric(cur, t0.measureNumber, t0.noteIndex, v)?.text || '');
+                    }
+                  }}
+                >
+                  {v}
+                </button>
+              ))}
+              <button type="button" className="btn-icon" onClick={() => setLyricStripOpen(false)}>
+                <X size={14} />
+              </button>
+            </div>
+          </div>
+          <div className="row gap-1">
+            <button
+              type="button"
+              className="ned-chip"
+              onClick={() => {
+                const cur = editedXml ?? rawXmlRef.current;
+                const t0 = selectedNoteTargets[0];
+                if (!cur || !t0) return;
+                const prev = findAdjacentSingableNote(cur, t0, -1);
+                if (prev) {
+                  setSelectedNoteTargets([prev]);
+                  setEditorTargetMeasure(prev.measureNumber);
+                  setLyricDraft(getNoteLyric(cur, prev.measureNumber, prev.noteIndex, lyricVerse)?.text || '');
+                }
+              }}
+            >
+              <ChevronLeft size={13} />
+            </button>
+            <input
+              type="text"
+              value={lyricDraft}
+              onChange={(e) => {
+                const val = e.target.value;
+                const lastCh = val.slice(-1);
+                const cur = editedXml ?? rawXmlRef.current;
+                const t0 = selectedNoteTargets[0];
+                if ((lastCh === ' ' || lastCh === '-' || lastCh === '_') && cur && t0) {
+                  const word = val.slice(0, -1).trim();
+                  const prevNote = findAdjacentSingableNote(cur, t0, -1);
+                  const prevLyr = prevNote
+                    ? getNoteLyric(cur, prevNote.measureNumber, prevNote.noteIndex, lyricVerse)
+                    : null;
+                  const continuesWord = prevLyr?.syllabic === 'begin' || prevLyr?.syllabic === 'middle';
+                  const syl =
+                    lastCh === '-'
+                      ? continuesWord
+                        ? 'middle'
+                        : 'begin'
+                      : continuesWord
+                        ? 'end'
+                        : 'single';
+                  const nextXml = setNoteLyric(
+                    cur,
+                    t0.measureNumber,
+                    t0.noteIndex,
+                    lyricVerse,
+                    word,
+                    syl,
+                    lastCh === '_'
+                  );
+                  applyXmlEdit(nextXml);
+                  const nextTgt = findAdjacentSingableNote(nextXml, t0, 1);
+                  if (nextTgt) {
+                    setSelectedNoteTargets([nextTgt]);
+                    setEditorTargetMeasure(nextTgt.measureNumber);
+                    setLyricDraft(
+                      getNoteLyric(nextXml, nextTgt.measureNumber, nextTgt.noteIndex, lyricVerse)?.text || ''
+                    );
+                  } else {
+                    setLyricDraft('');
+                  }
+                  return;
+                }
+                setLyricDraft(val);
+              }}
+              placeholder="Silbe + Space / - / _"
+              className="compact-tool-select"
+              style={{ flex: 1, fontSize: 13 }}
+            />
+            <button
+              type="button"
+              className="ned-chip is-active"
+              onClick={() => {
+                const cur = editedXml ?? rawXmlRef.current;
+                const t0 = selectedNoteTargets[0];
+                if (!cur || !t0) return;
+                applyXmlEdit(setNoteLyric(cur, t0.measureNumber, t0.noteIndex, lyricVerse, lyricDraft));
+              }}
+            >
+              <Check size={13} />
+            </button>
+            <button
+              type="button"
+              className="ned-chip"
+              onClick={() => {
+                const cur = editedXml ?? rawXmlRef.current;
+                const t0 = selectedNoteTargets[0];
+                if (!cur || !t0) return;
+                const next = findAdjacentSingableNote(cur, t0, 1);
+                if (next) {
+                  setSelectedNoteTargets([next]);
+                  setEditorTargetMeasure(next.measureNumber);
+                  setLyricDraft(getNoteLyric(cur, next.measureNumber, next.noteIndex, lyricVerse)?.text || '');
+                }
+              }}
+            >
+              <ChevronRight size={13} />
+            </button>
+            <button
+              type="button"
+              className="ned-chip is-danger"
+              onClick={() => {
+                const cur = editedXml ?? rawXmlRef.current;
+                const t0 = selectedNoteTargets[0];
+                if (!cur || !t0) return;
+                applyXmlEdit(setNoteLyric(cur, t0.measureNumber, t0.noteIndex, lyricVerse, ''));
+                setLyricDraft('');
+              }}
+              title="Liedtext löschen"
+            >
+              <Trash2 size={13} />
+            </button>
+          </div>
+        </div>,
+        document.body
       )}
 
       {/* Freely Draggable Compact Floating Marker & Notes Overlay (non-blocking while annotating) */}

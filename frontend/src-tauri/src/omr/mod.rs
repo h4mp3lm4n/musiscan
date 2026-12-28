@@ -1,4 +1,6 @@
+pub mod chord_ocr;
 pub mod drums;
+pub mod ep;
 pub mod models;
 pub mod musicxml;
 pub mod preprocess;
@@ -523,9 +525,30 @@ where
             is_grandstaff: s.is_grandstaff,
         })
         .collect();
-    // Release Segnet masks immediately to keep mobile RAM low before loading Transformer
+    // Release Segnet masks immediately to keep mobile RAM low before loading Transformer.
+    // Keep `scaled_gray` only if optional `chord_ocr_v1.onnx` is present on disk.
+    let chord_ocr_paths = model_paths
+        .segnet
+        .parent()
+        .and_then(|p| p.parent())
+        .map(models::expected_chord_ocr_paths)
+        .filter(|cp| cp.model.exists())
+        .or_else(|| {
+            model_paths
+                .segnet
+                .parent()
+                .and_then(|p| p.parent())
+                .and_then(|p| p.parent())
+                .map(models::expected_chord_ocr_paths)
+                .filter(|cp| cp.model.exists())
+        });
     drop(masks);
-    drop(scaled_gray);
+    let chord_gray = if chord_ocr_paths.is_some() {
+        Some(scaled_gray)
+    } else {
+        drop(scaled_gray);
+        None
+    };
 
     let total_systems = systems.len();
     on_progress(OmrProgressPayload {
@@ -815,6 +838,20 @@ where
         &group_header_xs,
         &group_barlines,
     );
+    // Optional Real-Book chord-symbol OCR pass (only runs if `chord_ocr_v1.onnx` is cached)
+    if let (Some(chord_paths), Some(gray_for_chords)) = (chord_ocr_paths, chord_gray.as_ref()) {
+        if let Ok(with_chords) = chord_ocr::detect_and_inject_chords(
+            gray_for_chords,
+            &xml,
+            &measure_boxes,
+            &chord_paths.model,
+            Some(&chord_paths.vocab),
+            threads,
+        ) {
+            xml = with_chords;
+        }
+    }
+    drop(chord_gray);
     Ok((xml, tele.shadow_normalized, measure_boxes))
 }
 

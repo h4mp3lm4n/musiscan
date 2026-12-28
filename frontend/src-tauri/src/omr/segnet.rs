@@ -1,7 +1,7 @@
 use base64::{engine::general_purpose::STANDARD as B64, Engine as _};
 use image::{codecs::jpeg::JpegEncoder, imageops::FilterType, GrayImage, Luma, Rgb, RgbImage};
 use ndarray::Array4;
-use ort::session::{builder::GraphOptimizationLevel, Session};
+use ort::session::Session;
 use ort::value::Tensor;
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, OnceLock};
@@ -180,16 +180,7 @@ where
         None => true,
     };
     if need_load {
-        let sess = Session::builder()
-            .map_err(|e| format!("Segnet Session-Builder Fehler: {e}"))?
-            .with_optimization_level(GraphOptimizationLevel::Level3)
-            .map_err(|e| format!("Segnet Optimierung Fehler: {e}"))?
-            .with_intra_threads(threads)
-            .map_err(|e| format!("Segnet Thread Fehler: {e}"))?
-            .with_inter_threads(1)
-            .map_err(|e| format!("Segnet Inter-Thread Fehler: {e}"))?
-            .commit_from_file(segnet_model_path)
-            .map_err(|e| format!("Segnet Modell konnte nicht geladen werden: {e}"))?;
+        let sess = super::ep::build_accelerated_session(segnet_model_path, threads, "Segnet")?;
         *guard = Some((segnet_model_path.to_path_buf(), sess));
     }
     let session = &mut guard.as_mut().expect("segnet cached").1;

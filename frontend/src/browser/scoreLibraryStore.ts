@@ -8,6 +8,7 @@ import type {
   ScoreJumpLink,
   ScoreMeasureBox,
   SetlistInfo,
+  SetlistItemOverride,
 } from '../types';
 
 const SETLISTS_KEY = 'musiscan_setlists_v1';
@@ -123,6 +124,29 @@ export const scoreLibraryStore = {
 
   deleteSetlist(setlistId: string): SetlistInfo[] {
     const list = this.listSetlists().filter((s) => s.id !== setlistId);
+    return this.saveSetlists(list);
+  },
+
+  setSetlistItemOverride(
+    setlistId: string,
+    projectId: string,
+    patch: SetlistItemOverride
+  ): SetlistInfo[] {
+    const now = new Date().toISOString().slice(0, 19);
+    const list = this.listSetlists().map((s) => {
+      if (s.id !== setlistId) return s;
+      const overrides = { ...(s.item_overrides || {}) };
+      const merged: SetlistItemOverride = { ...(overrides[projectId] || {}), ...patch };
+      if (!merged.transposeSemitones) delete merged.transposeSemitones;
+      if (!merged.bpm) delete merged.bpm;
+      if (!merged.capo) delete merged.capo;
+      if (Object.keys(merged).length === 0) {
+        delete overrides[projectId];
+      } else {
+        overrides[projectId] = merged;
+      }
+      return { ...s, item_overrides: overrides, updated_at: now };
+    });
     return this.saveSetlists(list);
   },
 

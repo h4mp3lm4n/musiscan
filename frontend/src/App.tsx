@@ -101,7 +101,11 @@ import {
   processPageImageBlob,
 } from './utils/imageEnhance';
 import { warpPerspectiveBlob } from './utils/perspectiveWarp';
-import { downloadOrSharePdfBlob, exportScoreToPdfBlob } from './utils/scorePdfExport';
+import {
+  downloadOrSharePdfBlob,
+  exportScoreToPdfBlob,
+  exportSetlistCombinedPdf,
+} from './utils/scorePdfExport';
 import { t } from './utils/i18n';
 import {
   formatMidiBinding,
@@ -179,9 +183,28 @@ interface BlankScoreTemplate {
   subtitle: string;
   groupSymbol: EnsembleGroupSymbol;
   parts: BlankPartSpec[];
+  leadSheetLayout?: boolean;
+  slashNotation?: boolean;
 }
 
 const BLANK_SCORE_TEMPLATES: BlankScoreTemplate[] = [
+  {
+    id: 'lead-sheet',
+    label: 'Lead Sheet (Melodie + Akkorde + Text)',
+    subtitle: '1 System G2 · 4 Takte/Zeile',
+    groupSymbol: 'none',
+    leadSheetLayout: true,
+    parts: [{ name: 'Melodie', midiProgram: 1, staves: ['G2'] }],
+  },
+  {
+    id: 'slash-chart',
+    label: 'Chord-/Slash-Chart (Jazz / Band)',
+    subtitle: 'Rhythmische Slashes · 4 Takte/Zeile',
+    groupSymbol: 'none',
+    leadSheetLayout: true,
+    slashNotation: true,
+    parts: [{ name: 'Rhythmus / Akkorde', midiProgram: 25, staves: ['G2'] }],
+  },
   {
     id: 'piano',
     label: 'Klavier (Akkolade)',
@@ -1691,6 +1714,59 @@ export const App: React.FC = () => {
     );
   };
 
+  const handleExportSetlistPdf = async (sl: SetlistInfo) => {
+    const slProjs = sl.project_ids
+      .map((id) => projects.find((p) => p.id === id))
+      .filter((p): p is ProjectInfo => !!p);
+    if (slProjs.length === 0) return;
+    setErrorBanner(null);
+    setBusyMessage(`Sammel-PDF „${sl.name}“ wird erstellt…`);
+    try {
+      const entries = await Promise.all(
+        slProjs.map(async (p) => {
+          const ov = sl.item_overrides?.[p.id];
+          const xmlText = backendConnected
+            ? p.has_merged_musicxml
+              ? await api.fetchText(api.mergedMusicXmlUrl(p.id)).catch(() => undefined)
+              : undefined
+            : (await localStore.getMergedMusicXmlText(p.id)) || undefined;
+          let imageDataUrls: string[] | undefined;
+          if (!xmlText && p.pages.length > 0) {
+            const urls: string[] = [];
+            for (const pg of p.pages) {
+              const u = backendConnected
+                ? api.pageImageUrl(p.id, pg.id)
+                : await localStore.getPageImageUrl(p.id, pg.id);
+              if (u) urls.push(u);
+            }
+            imageDataUrls = urls;
+          }
+          return {
+            title: p.name,
+            composer: p.artist || undefined,
+            xmlText,
+            imageDataUrls,
+            transposeSemitones: ov?.transposeSemitones,
+            capo: ov?.capo,
+            bpm: ov?.bpm,
+          };
+        })
+      );
+      const blob = await exportSetlistCombinedPdf(sl.name, entries, (i, total, label) => {
+        setBusyMessage(`Sammel-PDF (${i}/${total}): ${label}…`);
+      });
+      await downloadOrSharePdfBlob(
+        blob,
+        `${sl.name.replace(/[^\w\däöüÄÖÜß-]+/g, '_')}_Setlist.pdf`,
+        sl.name
+      );
+    } catch (err) {
+      setErrorBanner(err instanceof Error ? err.message : 'Sammel-PDF konnte nicht erstellt werden.');
+    } finally {
+      setBusyMessage(null);
+    }
+  };
+
   const handleExportSetlistBundle = async (sl: SetlistInfo) => {
     const slProjs = sl.project_ids
       .map((id) => projects.find((p) => p.id === id))
@@ -1818,6 +1894,8 @@ export const App: React.FC = () => {
       measuresCount: Math.max(4, newScoreMeasures),
       parts: tpl.parts,
       groupSymbol: tpl.groupSymbol,
+      leadSheetLayout: tpl.leadSheetLayout,
+      slashNotation: tpl.slashNotation,
     });
 
     setErrorBanner(null);
@@ -3185,6 +3263,15 @@ export const App: React.FC = () => {
             onToggleInvertSheet={() => setUiPrefs((p) => ({ ...p, invertSheet: !p.invertSheet }))}
             initialOpenEditor={justCreatedBlankId === activeProject.id}
             onSaveMusicXml={!backendConnected ? handleSaveCorrectedMusicXml : undefined}
+            initialTranspose={
+              activeSetlist ? activeSetlist.item_overrides?.[activeProject.id]?.transposeSemitones : undefined
+            }
+            initialBpm={
+              activeSetlist ? activeSetlist.item_overrides?.[activeProject.id]?.bpm : undefined
+            }
+            initialCapo={
+              activeSetlist ? activeSetlist.item_overrides?.[activeProject.id]?.capo : undefined
+            }
             onEditOriginalPage={
               !backendConnected
                 ? (pageId) => {
@@ -3792,6 +3879,14 @@ export const App: React.FC = () => {
                             <button
                               className="btn btn-secondary btn-xs"
                               disabled={slProjs.length === 0}
+                              onClick={() => void handleExportSetlistPdf(sl)}
+                              title="Alle Stücke der Setlist als gemeinsames A4-PDF exportieren"
+                            >
+                              <Printer size={13} /> Sammel-PDF
+                            </button>
+                            <button
+                              className="btn btn-secondary btn-xs"
+                              disabled={slProjs.length === 0}
                               onClick={() => void handleExportSetlistBundle(sl)}
                               title="Komplette Konzertmappe als .musiscan.json teilen/sichern"
                             >
@@ -3879,6 +3974,69 @@ export const App: React.FC = () => {
                                     {sp.artist || 'Unbekannt'}
                                     {sp.musical_key ? ` · ${sp.musical_key}` : ''}
                                   </span>
+                                </div>
+                                <div className="row gap-1" style={{ flexWrap: 'nowrap' }}>
+                                  {(() => {
+                                    const ov = sl.item_overrides?.[sp.id] || {};
+                                    return (
+                                      <>
+                                        <input
+                                          type="number"
+                                          min={-12}
+                                          max={12}
+                                          value={ov.transposeSemitones ?? 0}
+                                          onClick={(e) => e.stopPropagation()}
+                                          onChange={(e) =>
+                                            setSetlists(
+                                              scoreLibraryStore.setSetlistItemOverride(sl.id, sp.id, {
+                                                transposeSemitones: parseInt(e.target.value, 10) || 0,
+                                              })
+                                            )
+                                          }
+                                          title="Transposition (Halbtöne)"
+                                          className="compact-tool-select"
+                                          style={{ width: 42, fontSize: 10.5, padding: '2px 4px' }}
+                                        />
+                                        <input
+                                          type="number"
+                                          min={0}
+                                          max={9}
+                                          value={ov.capo ?? 0}
+                                          onClick={(e) => e.stopPropagation()}
+                                          onChange={(e) =>
+                                            setSetlists(
+                                              scoreLibraryStore.setSetlistItemOverride(sl.id, sp.id, {
+                                                capo: Math.max(0, Math.min(9, parseInt(e.target.value, 10) || 0)),
+                                              })
+                                            )
+                                          }
+                                          title="Capo-Bund (0–9)"
+                                          className="compact-tool-select"
+                                          style={{ width: 38, fontSize: 10.5, padding: '2px 4px' }}
+                                        />
+                                        <input
+                                          type="number"
+                                          min={0}
+                                          max={240}
+                                          placeholder="BPM"
+                                          value={ov.bpm ?? ''}
+                                          onClick={(e) => e.stopPropagation()}
+                                          onChange={(e) =>
+                                            setSetlists(
+                                              scoreLibraryStore.setSetlistItemOverride(sl.id, sp.id, {
+                                                bpm: e.target.value
+                                                  ? Math.max(40, Math.min(240, parseInt(e.target.value, 10) || 0))
+                                                  : undefined,
+                                              })
+                                            )
+                                          }
+                                          title="Tempo-Override (BPM)"
+                                          className="compact-tool-select"
+                                          style={{ width: 48, fontSize: 10.5, padding: '2px 4px' }}
+                                        />
+                                      </>
+                                    );
+                                  })()}
                                 </div>
                                 <div className="row gap-1">
                                   <button
@@ -5343,7 +5501,7 @@ export const App: React.FC = () => {
                       <Info size={15} className="text-sky" />
                       <strong>{t(uiPrefs.lang, 'sys.aboutLicenses')}</strong>
                     </span>
-                    <span className="badge">v0.9.21</span>
+                    <span className="badge">v0.9.22</span>
                   </summary>
                   <div className="licenses-body">
                     <p className="tiny muted">
@@ -5370,8 +5528,10 @@ export const App: React.FC = () => {
                         <li>Tauri (MIT / Apache-2.0)</li>
                         <li>React &amp; Vite (MIT)</li>
                         <li>OpenSheetMusicDisplay (BSD-3-Clause)</li>
+                        <li>VexFlow (MIT)</li>
                         <li>@tonejs/midi &amp; Tone.js (MIT)</li>
                         <li>ONNX Runtime / onnxruntime-web (MIT)</li>
+                        <li>XNNPACK (BSD-3-Clause)</li>
                         <li>pdfjs-dist (Apache-2.0)</li>
                         <li>smplr &amp; lucide-react (MIT / ISC)</li>
                       </ul>
