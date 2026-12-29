@@ -3570,6 +3570,7 @@ export interface ScoreHairpinInfo {
   startMeasure: number;
   endMeasure: number;
   staff: number;
+  placement?: 'above' | 'below';
 }
 
 interface InternalHairpinMatch {
@@ -3650,6 +3651,7 @@ function scanScoreHairpinsDoc(doc: Document): InternalHairpinMatch[] {
                 startMeasure: open.startMeasure,
                 endMeasure: Math.max(open.startMeasure, mNum),
                 staff: open.staff,
+                placement: open.startDir.getAttribute('placement') === 'above' ? 'above' : 'below',
               },
               wedgeNumber: open.wedgeNumber,
               hasExplicitStaff: open.hasExplicitStaff,
@@ -3673,6 +3675,7 @@ function scanScoreHairpinsDoc(doc: Document): InternalHairpinMatch[] {
         startMeasure: open.startMeasure,
         endMeasure: open.startMeasure,
         staff: open.staff,
+        placement: open.startDir.getAttribute('placement') === 'above' ? 'above' : 'below',
       },
       wedgeNumber: open.wedgeNumber,
       hasExplicitStaff: open.hasExplicitStaff,
@@ -3794,6 +3797,7 @@ export interface ScoreDynamicInfo {
   id: string;
   measureNumber: number;
   staff: number;
+  placement: 'above' | 'below';
   value: string;
   directionIndex: number;
 }
@@ -3817,10 +3821,12 @@ export function listScoreDynamics(xml: string): ScoreDynamicInfo[] {
       const valChild = Array.from(dynEl.children).find((c) => KNOWN_DYNAMIC_TAGS.includes(c.tagName));
       if (!valChild) return;
       const staff = Math.max(1, parseInt(dir.getElementsByTagName('staff')[0]?.textContent || '1', 10) || 1);
+      const placement: 'above' | 'below' = dir.getAttribute('placement') === 'above' ? 'above' : 'below';
       out.push({
         id: `dyn-${mNum}-${dIdx}-${valChild.tagName}`,
         measureNumber: mNum,
         staff,
+        placement,
         value: valChild.tagName,
         directionIndex: dIdx,
       });
@@ -3863,14 +3869,15 @@ export function deleteScoreDynamic(
   return serializeXmlDoc(doc);
 }
 
-/** Moves a dynamic marking from `fromMeasure` to `toMeasure` (optionally updating staff). */
+/** Moves a dynamic marking from `fromMeasure` to `toMeasure` (optionally updating staff & above/below placement). */
 export function moveScoreDynamic(
   xml: string,
   fromMeasure: number,
   value: string,
   toMeasure: number,
   staff?: number,
-  directionIndex?: number
+  directionIndex?: number,
+  placement?: 'above' | 'below'
 ): string {
   const doc = parseXmlDoc(xml);
   if (!doc) return xml;
@@ -3888,6 +3895,8 @@ export function moveScoreDynamic(
   if (!target) return xml;
   const effStaff =
     staff ?? (Math.max(1, parseInt(target.getElementsByTagName('staff')[0]?.textContent || '1', 10) || 1));
+  const effPlacement: 'above' | 'below' =
+    placement ?? (target.getAttribute('placement') === 'above' ? 'above' : 'below');
 
   // Remove old dynamic cleanly
   const cleaned = deleteScoreDynamic(xml, fromMeasure, value, directionIndex);
@@ -3896,7 +3905,7 @@ export function moveScoreDynamic(
   const dstM2 = findMeasureEl(doc2, toMeasure);
   if (!dstM2) return cleaned;
   const dir = doc2.createElement('direction');
-  dir.setAttribute('placement', 'below');
+  dir.setAttribute('placement', effPlacement);
   const dt = doc2.createElement('direction-type');
   const dyn = doc2.createElement('dynamics');
   dyn.appendChild(doc2.createElement(value));
@@ -3909,14 +3918,21 @@ export function moveScoreDynamic(
 }
 
 /**
- * Updates a hairpin's start measure, end measure, and/or direction (`crescendo` <-> `diminuendo`).
+ * Updates a hairpin's start measure, end measure, staff, placement (`above`/`below`),
+ * and/or direction (`crescendo` <-> `diminuendo`).
  * Automatically appends blank measures if dragged past the end of the score.
  */
 export function updateScoreHairpin(
   xml: string,
   startMeasure: number,
   type: 'crescendo' | 'diminuendo',
-  patch: { newStartMeasure?: number; newEndMeasure?: number; newType?: 'crescendo' | 'diminuendo' }
+  patch: {
+    newStartMeasure?: number;
+    newEndMeasure?: number;
+    newType?: 'crescendo' | 'diminuendo';
+    newStaff?: number;
+    newPlacement?: 'above' | 'below';
+  }
 ): string {
   const doc = parseXmlDoc(xml);
   if (!doc) return xml;
@@ -3933,7 +3949,9 @@ export function updateScoreHairpin(
   const nextEnd = flipped ? rawStart : rawEnd;
   const nextType: 'crescendo' | 'diminuendo' =
     patch.newType ?? (flipped ? (type === 'crescendo' ? 'diminuendo' : 'crescendo') : type);
-  const staff = target.info.staff;
+  const staff = patch.newStaff ?? target.info.staff;
+  const placement: 'above' | 'below' =
+    patch.newPlacement ?? (target.startDir.getAttribute('placement') === 'above' ? 'above' : 'below');
 
   const withoutOld = deleteScoreHairpin(xml, startMeasure, type);
   const doc2 = parseXmlDoc(withoutOld);
@@ -3952,7 +3970,7 @@ export function updateScoreHairpin(
   if (!startEl || !endEl) return withoutOld;
 
   const startDir = doc2.createElement('direction');
-  startDir.setAttribute('placement', target.startDir.getAttribute('placement') || 'below');
+  startDir.setAttribute('placement', placement);
   const sdt = doc2.createElement('direction-type');
   const sw = doc2.createElement('wedge');
   sw.setAttribute('type', nextType);
@@ -3963,7 +3981,7 @@ export function updateScoreHairpin(
   startEl.insertBefore(startDir, firstNote);
 
   const stopDir = doc2.createElement('direction');
-  stopDir.setAttribute('placement', target.startDir.getAttribute('placement') || 'below');
+  stopDir.setAttribute('placement', placement);
   const edt = doc2.createElement('direction-type');
   const ew = doc2.createElement('wedge');
   ew.setAttribute('type', 'stop');
@@ -4988,6 +5006,82 @@ export function pasteNoteClipIntoMeasure(
   }
 
   return nextXml;
+}
+
+/**
+ * Pastes a `NoteClipItem[]` into `(measureNumber, staff)` and returns BOTH the updated XML
+ * and the exact `NoteTarget[]` of all newly inserted notes so the UI can keep them selected
+ * immediately for transposition, duration changes, or shifting.
+ */
+export function pasteNoteClipWithTargets(
+  xml: string,
+  measureNumber: number,
+  staff: number,
+  clip: NoteClipItem[]
+): { xml: string; targets: NoteTarget[] } {
+  if (!clip.length) return { xml, targets: [] };
+  let nextXml = xml;
+  const targets: NoteTarget[] = [];
+
+  for (const item of clip) {
+    if (item.isRest) {
+      const before = getMeasureNoteSlots(nextXml, measureNumber);
+      nextXml = insertNoteSmart(nextXml, measureNumber, {
+        staff,
+        step: 'B',
+        octave: staff === 2 ? 3 : 4,
+        alter: null,
+        durationType: item.durationType,
+        dots: item.dots,
+        isRest: true,
+        isTriplet: item.isTriplet,
+        placementKind: 'single',
+      });
+      const after = getMeasureNoteSlots(nextXml, measureNumber);
+      const added = after.find(
+        (s) => s.staff === staff && s.isRest && s.noteIndex >= before.length
+      );
+      if (added) targets.push({ measureNumber, noteIndex: added.noteIndex });
+      continue;
+    }
+
+    const beforeSlots = getMeasureNoteSlots(nextXml, measureNumber);
+    let chordAnchorIdx: number | undefined;
+    item.notes.forEach((n, idx) => {
+      const useChord = idx > 0 && chordAnchorIdx !== undefined;
+      nextXml = insertNoteSmart(nextXml, measureNumber, {
+        staff,
+        step: n.step,
+        octave: n.octave,
+        alter: n.alter,
+        durationType: item.durationType,
+        dots: item.dots,
+        isRest: false,
+        isTriplet: item.isTriplet,
+        placementKind: useChord ? 'chord' : 'single',
+        chordTargetNoteIndex: useChord ? chordAnchorIdx : undefined,
+      });
+      const afterSlots = getMeasureNoteSlots(nextXml, measureNumber);
+      const inserted = afterSlots.find(
+        (s) =>
+          !s.isRest &&
+          s.staff === staff &&
+          s.step === n.step &&
+          s.octave === n.octave &&
+          (s.noteIndex >= beforeSlots.length ||
+            beforeSlots[s.noteIndex]?.isRest ||
+            beforeSlots[s.noteIndex]?.step !== n.step ||
+            beforeSlots[s.noteIndex]?.octave !== n.octave) &&
+          !targets.some((t) => t.measureNumber === measureNumber && t.noteIndex === s.noteIndex)
+      );
+      if (inserted) {
+        targets.push({ measureNumber, noteIndex: inserted.noteIndex });
+        if (idx === 0) chordAnchorIdx = inserted.noteIndex;
+      }
+    });
+  }
+
+  return { xml: nextXml, targets };
 }
 
 /**

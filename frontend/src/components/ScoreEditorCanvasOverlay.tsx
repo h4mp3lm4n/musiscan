@@ -5,6 +5,7 @@ import {
   ArrowLeftRight,
   ArrowUp,
   Check,
+  ClipboardPaste,
   Copy,
   Eraser,
   GripHorizontal,
@@ -27,7 +28,6 @@ import {
   batchDeleteNotes,
   batchModifyNotes,
   deleteHarmonyInMeasure,
-  duplicateNotes,
   eraseNoteModifier,
   extractNoteClip,
   getMeasureHarmonies,
@@ -38,6 +38,7 @@ import {
   insertMultiMeasureHairpin,
   insertNoteSmart,
   pasteNoteClipIntoMeasure,
+  pasteNoteClipWithTargets,
   setMeasureRehearsalMark,
   type ChordPlacementMode,
   type EditorAccidental,
@@ -126,10 +127,23 @@ export interface ScoreEditorCanvasOverlayProps {
   onUpdateHairpin?: (
     startMeasure: number,
     type: 'crescendo' | 'diminuendo',
-    patch: { newStartMeasure?: number; newEndMeasure?: number; newType?: 'crescendo' | 'diminuendo' }
+    patch: {
+      newStartMeasure?: number;
+      newEndMeasure?: number;
+      newType?: 'crescendo' | 'diminuendo';
+      newStaff?: number;
+      newPlacement?: 'above' | 'below';
+    }
   ) => void;
   onDeleteHairpin?: (startMeasure: number, type: 'crescendo' | 'diminuendo') => void;
-  onMoveDynamic?: (fromMeasure: number, value: string, toMeasure: number, directionIndex?: number) => void;
+  onMoveDynamic?: (
+    fromMeasure: number,
+    value: string,
+    toMeasure: number,
+    directionIndex?: number,
+    staff?: number,
+    placement?: 'above' | 'below'
+  ) => void;
   onDeleteDynamic?: (measureNumber: number, value: string, directionIndex?: number) => void;
 }
 
@@ -359,18 +373,35 @@ export const ScoreEditorCanvasOverlay: React.FC<ScoreEditorCanvasOverlayProps> =
     kind: 'dyn-move' | 'hp-start' | 'hp-end' | 'hp-move';
     id: string;
     startClientX: number;
+    startClientY: number;
     origStart: number;
     origEnd: number;
+    origStaff: number;
+    origPlacement: 'above' | 'below';
     type?: 'crescendo' | 'diminuendo';
     dyn?: ScoreDynamicInfo;
     currentStart: number;
     currentEnd: number;
+    currentStaff: number;
+    currentPlacement: 'above' | 'below';
     moved: boolean;
   } | null>(null);
   const [exprDragPreview, setExprDragPreview] = useState<{
     id: string;
     startMeasure: number;
     endMeasure: number;
+    staff: number;
+    placement: 'above' | 'below';
+  } | null>(null);
+
+  const [noteClipboard, setNoteClipboard] = useState<NoteClipItem[] | null>(null);
+  const stampPendingRef = useRef<{
+    pointerId: number;
+    startClientX: number;
+    startClientY: number;
+    localX: number;
+    localY: number;
+    moved: boolean;
   } | null>(null);
 
   const [geom, setGeom] = useState<ScoreGeometryMap | null>(null);
@@ -913,6 +944,8 @@ export const ScoreEditorCanvasOverlay: React.FC<ScoreEditorCanvasOverlayProps> =
     setDragActive(false);
     setGhost(null);
 
+    stampPendingRef.current = null;
+    penDragRef.current = null;
     selectDragRef.current = null;
     setLassoPoints(null);
     setPitchDragGhost(null);
@@ -1313,6 +1346,38 @@ export const ScoreEditorCanvasOverlay: React.FC<ScoreEditorCanvasOverlayProps> =
     }
     if (handleDoubleTapUp()) return;
     if (trackPointerEnd(e, true)) return;
+    if (stampPendingRef.current) {
+      const sp = stampPendingRef.current;
+      stampPendingRef.current = null;
+      if (!sp.moved && stampClip && stampClip.length > 0 && geom) {
+        const hitStaff = geom.measures.find(
+          (m) =>
+            sp.localX >= m.x - 10 &&
+            sp.localX <= m.x + m.width + 10 &&
+            sp.localY >= m.staffTopY - m.lineSpacing * 3.5 &&
+            sp.localY <= m.staffBottomY + m.lineSpacing * 3.5
+        );
+        if (hitStaff) {
+          const nextXml = pasteNoteClipIntoMeasure(
+            xml,
+            hitStaff.measureNumber,
+            hitStaff.staff,
+            stampClip
+          );
+          if (nextXml !== xml) {
+            const firstPitched = stampClip.find((c) => !c.isRest && c.notes.length > 0);
+            if (firstPitched) {
+              const n0 = firstPitched.notes[0];
+              onPreviewMidi(pitchToMidi(n0.step, n0.octave, n0.alter));
+            }
+            onActiveMeasureChange?.(hitStaff.measureNumber);
+            onApplyXml(nextXml, { measureNumber: hitStaff.measureNumber });
+            showToast(`${t(lang, 'editor.stampTool')} → T.${hitStaff.measureNumber}`, true);
+          }
+        }
+      }
+      return;
+    }
     if (activePointerIdRef.current !== null && e.pointerId !== activePointerIdRef.current) return;
     const wasDown = manualDownRef.current;
     manualDownRef.current = false;
@@ -1401,33 +1466,16 @@ export const ScoreEditorCanvasOverlay: React.FC<ScoreEditorCanvasOverlayProps> =
     const pt = toLocalCoords(e.clientX, e.clientY);
     if (tryStartDoubleTap(e, pt, false)) return;
 
-    // Clone-Stamp mode: tap any measure/staff to stamp the captured motif copy!
+    // Clone-Stamp mode: defer placement until stationary single-pointer UP (never triggers on pan/double-swipe!)
     if (stampClip && stampClip.length > 0) {
-      const hitStaff = geom.measures.find(
-        (m) =>
-          pt.x >= m.x - 10 &&
-          pt.x <= m.x + m.width + 10 &&
-          pt.y >= m.staffTopY - m.lineSpacing * 3.5 &&
-          pt.y <= m.staffBottomY + m.lineSpacing * 3.5
-      );
-      if (hitStaff) {
-        const nextXml = pasteNoteClipIntoMeasure(
-          xml,
-          hitStaff.measureNumber,
-          hitStaff.staff,
-          stampClip
-        );
-        if (nextXml !== xml) {
-          const firstPitched = stampClip.find((c) => !c.isRest && c.notes.length > 0);
-          if (firstPitched) {
-            const n0 = firstPitched.notes[0];
-            onPreviewMidi(pitchToMidi(n0.step, n0.octave, n0.alter));
-          }
-          onActiveMeasureChange?.(hitStaff.measureNumber);
-          onApplyXml(nextXml, { measureNumber: hitStaff.measureNumber });
-          showToast(`${t(lang, 'editor.stampTool')} → T.${hitStaff.measureNumber}`, true);
-        }
-      }
+      stampPendingRef.current = {
+        pointerId: e.pointerId,
+        startClientX: e.clientX,
+        startClientY: e.clientY,
+        localX: pt.x,
+        localY: pt.y,
+        moved: false,
+      };
       return;
     }
 
@@ -1474,6 +1522,13 @@ export const ScoreEditorCanvasOverlay: React.FC<ScoreEditorCanvasOverlayProps> =
   const handleSelectMove = (e: React.PointerEvent<HTMLDivElement>) => {
     if (handleDoubleTapMove(e)) return;
     if (trackPointerMove(e)) return;
+    if (stampPendingRef.current) {
+      const sp = stampPendingRef.current;
+      if (Math.hypot(e.clientX - sp.startClientX, e.clientY - sp.startClientY) > 10) {
+        sp.moved = true;
+      }
+      return;
+    }
     const st = selectDragRef.current;
     if (!st || !geom) return;
     const pt = toLocalCoords(e.clientX, e.clientY);
@@ -1525,6 +1580,38 @@ export const ScoreEditorCanvasOverlay: React.FC<ScoreEditorCanvasOverlayProps> =
     }
     if (handleDoubleTapUp()) return;
     if (trackPointerEnd(e, true)) return;
+    if (stampPendingRef.current) {
+      const sp = stampPendingRef.current;
+      stampPendingRef.current = null;
+      if (!sp.moved && stampClip && stampClip.length > 0 && geom) {
+        const hitStaff = geom.measures.find(
+          (m) =>
+            sp.localX >= m.x - 10 &&
+            sp.localX <= m.x + m.width + 10 &&
+            sp.localY >= m.staffTopY - m.lineSpacing * 3.5 &&
+            sp.localY <= m.staffBottomY + m.lineSpacing * 3.5
+        );
+        if (hitStaff) {
+          const nextXml = pasteNoteClipIntoMeasure(
+            xml,
+            hitStaff.measureNumber,
+            hitStaff.staff,
+            stampClip
+          );
+          if (nextXml !== xml) {
+            const firstPitched = stampClip.find((c) => !c.isRest && c.notes.length > 0);
+            if (firstPitched) {
+              const n0 = firstPitched.notes[0];
+              onPreviewMidi(pitchToMidi(n0.step, n0.octave, n0.alter));
+            }
+            onActiveMeasureChange?.(hitStaff.measureNumber);
+            onApplyXml(nextXml, { measureNumber: hitStaff.measureNumber });
+            showToast(`${t(lang, 'editor.stampTool')} → T.${hitStaff.measureNumber}`, true);
+          }
+        }
+      }
+      return;
+    }
     if (activePointerIdRef.current !== null && e.pointerId !== activePointerIdRef.current) return;
     const st = selectDragRef.current;
     selectDragRef.current = null;
@@ -1576,6 +1663,7 @@ export const ScoreEditorCanvasOverlay: React.FC<ScoreEditorCanvasOverlayProps> =
 
   const handleSelectCancel = (e: React.PointerEvent<HTMLDivElement>) => {
     trackPointerEnd(e, false);
+    stampPendingRef.current = null;
     selectDragRef.current = null;
     activePointerIdRef.current = null;
     setLassoPoints(null);
@@ -2080,6 +2168,13 @@ export const ScoreEditorCanvasOverlay: React.FC<ScoreEditorCanvasOverlayProps> =
           pointerId: e.pointerId,
           pressure: e.pointerType === 'pen' ? e.pressure : undefined,
         };
+        if (initPlace) {
+          setPitchDragGhost({
+            ghost: { ...initPlace, snapX: nearHit.x, snapY: nearHit.y },
+            originHit: nearHit,
+            stepDelta: 0,
+          });
+        }
         return;
       }
     }
@@ -2144,6 +2239,7 @@ export const ScoreEditorCanvasOverlay: React.FC<ScoreEditorCanvasOverlayProps> =
         } else if (absDx >= 8 && absDx > absDy * 1.35) {
           // Convert seamlessly into a normal ink stroke (preserves scribble-delete & drawing)
           penDragRef.current = null;
+          setPitchDragGhost(null);
           inkDrawingRef.current = true;
           setRailDimmed(true);
           inkStrokesRef.current.push([
@@ -2163,11 +2259,19 @@ export const ScoreEditorCanvasOverlay: React.FC<ScoreEditorCanvasOverlayProps> =
         pd.step = placed.step;
         pd.octave = placed.octave;
         pd.snapY = placed.snapY;
+        const diatonicIdx = (s: string, o: number) => {
+          const idx = ['C', 'D', 'E', 'F', 'G', 'A', 'B'].indexOf(s.toUpperCase());
+          return o * 7 + (idx >= 0 ? idx : 0);
+        };
+        const stepDelta =
+          diatonicIdx(placed.step, placed.octave) -
+          diatonicIdx(pd.hit.step ?? 'C', pd.hit.octave ?? 4);
         setPitchDragGhost({
-          ghost: placed,
+          ghost: { ...placed, snapX: pd.hit.x },
           originHit: pd.hit,
-          stepDelta: 0,
+          stepDelta,
         });
+        triggerPreviewOnce(pitchToMidi(placed.step, placed.octave, pd.hit.alter ?? 0));
       }
       return;
     }
@@ -2672,9 +2776,34 @@ export const ScoreEditorCanvasOverlay: React.FC<ScoreEditorCanvasOverlayProps> =
     setDurPopoverOpen(false);
   };
 
-  const handleDuplicateSelection = () => {
+  const handleCopySelection = () => {
     if (selectedTargets.length === 0) return;
-    onApplyXml(duplicateNotes(xml, selectedTargets));
+    const clip = extractNoteClip(xml, selectedTargets);
+    if (clip.length === 0) return;
+    setNoteClipboard(clip);
+    setStampClip(null);
+    showToast(`Kopiert (${clip.length}) – Einfügen tippen`, false);
+  };
+
+  const handlePasteClipboard = (targetMeasure?: number, targetStaff?: number) => {
+    if (!noteClipboard || noteClipboard.length === 0) return;
+    const mNum =
+      targetMeasure ??
+      selectedHits[0]?.measureNumber ??
+      activeInkStaff?.measureNumber ??
+      geom?.measures[0]?.measureNumber ??
+      1;
+    const staff =
+      targetStaff ?? selectedHits[0]?.staff ?? activeInkStaff?.staff ?? 1;
+    const res = pasteNoteClipWithTargets(xml, mNum, staff, noteClipboard);
+    if (res.xml !== xml) {
+      onActiveMeasureChange?.(mNum);
+      onApplyXml(res.xml, { measureNumber: mNum });
+      if (res.targets.length > 0) {
+        onSelectedTargetsChange(res.targets);
+      }
+      showToast(`Eingefügt (${res.targets.length}) – markiert zum Versetzen`, true);
+    }
   };
 
   const handleDeleteSelection = () => {
@@ -2885,9 +3014,9 @@ export const ScoreEditorCanvasOverlay: React.FC<ScoreEditorCanvasOverlayProps> =
     );
   };
 
-  const activeGhost = mode === 'manual' ? ghost : mode === 'select' ? pitchDragGhost?.ghost ?? null : null;
+  const activeGhost = mode === 'manual' ? ghost : pitchDragGhost?.ghost ?? null;
   const activeGhostBadgeLabel = activeGhost
-    ? mode === 'select' && pitchDragGhost
+    ? pitchDragGhost
       ? `${formatPitchLabel(
           pitchDragGhost.ghost.step,
           pitchDragGhost.ghost.octave,
@@ -2952,6 +3081,29 @@ export const ScoreEditorCanvasOverlay: React.FC<ScoreEditorCanvasOverlayProps> =
             />
           )}
 
+          {pitchDragGhost && (
+            <g className="sec-drag-origin-highlight" pointerEvents="none">
+              <circle
+                cx={pitchDragGhost.originHit.x}
+                cy={pitchDragGhost.originHit.y}
+                r={Math.max(8, pitchDragGhost.ghost.lineSpacing * 0.92)}
+                fill="rgba(2, 132, 199, 0.16)"
+                stroke="#0284c7"
+                strokeWidth="2"
+              />
+              {Math.abs(pitchDragGhost.ghost.snapY - pitchDragGhost.originHit.y) > 2 && (
+                <line
+                  x1={pitchDragGhost.originHit.x}
+                  y1={pitchDragGhost.originHit.y}
+                  x2={pitchDragGhost.ghost.snapX}
+                  y2={pitchDragGhost.ghost.snapY}
+                  stroke="#0284c7"
+                  strokeWidth="1.6"
+                  strokeDasharray="3 3"
+                />
+              )}
+            </g>
+          )}
           {activeGhost && renderGhostSvg(activeGhost)}
         </svg>
 
@@ -3012,25 +3164,44 @@ export const ScoreEditorCanvasOverlay: React.FC<ScoreEditorCanvasOverlayProps> =
               null
             );
           };
-          const findMeasureAtClientX = (clientX: number): number | null => {
-            const pt = toLocalCoords(clientX, 0);
-            let best: { mNum: number; dist: number } | null = null;
+          const findStaffPlacementAtClientPos = (
+            clientX: number,
+            clientY: number
+          ): { measureNumber: number; staff: number; placement: 'above' | 'below' } | null => {
+            const pt = toLocalCoords(clientX, clientY);
+            let best: { ms: MeasureStaffGeometry; score: number } | null = null;
             for (const m of geom.measures) {
-              if (pt.x >= m.x && pt.x <= m.x + m.width) return m.measureNumber;
-              const cx = m.x + m.width / 2;
-              const d = Math.abs(pt.x - cx);
-              if (!best || d < best.dist) best = { mNum: m.measureNumber, dist: d };
+              const dx =
+                pt.x < m.x ? m.x - pt.x : pt.x > m.x + m.width ? pt.x - (m.x + m.width) : 0;
+              const midY = (m.staffTopY + m.staffBottomY) / 2;
+              const dy = Math.abs(pt.y - midY);
+              const score = dx * 1.4 + dy;
+              if (!best || score < best.score) best = { ms: m, score };
             }
-            return best ? best.mNum : null;
+            if (!best) return null;
+            const midY = (best.ms.staffTopY + best.ms.staffBottomY) / 2;
+            return {
+              measureNumber: best.ms.measureNumber,
+              staff: best.ms.staff,
+              placement: pt.y < midY ? 'above' : 'below',
+            };
           };
+          const placementTop = (mBox: MeasureStaffGeometry, placement: 'above' | 'below', offset = 0) =>
+            placement === 'above'
+              ? Math.max(2, mBox.staffTopY - Math.max(20 + offset, mBox.lineSpacing * 2.2 + offset))
+              : mBox.staffBottomY + Math.max(10 + offset, mBox.lineSpacing * 1.15 + offset);
           return (
             <>
               {dynamics.map((dyn) => {
-                const mBox = resolveMeasureBox(dyn.measureNumber, dyn.staff);
+                const preview = exprDragPreview?.id === dyn.id ? exprDragPreview : null;
+                const effM = preview?.startMeasure ?? dyn.measureNumber;
+                const effStaff = preview?.staff ?? dyn.staff;
+                const effPlacement: 'above' | 'below' = preview?.placement ?? dyn.placement ?? 'below';
+                const mBox = resolveMeasureBox(effM, effStaff);
                 if (!mBox) return null;
                 const isSel = selectedDynId === dyn.id;
                 const left = mBox.x + 8;
-                const top = mBox.staffBottomY + Math.max(10, mBox.lineSpacing * 1.15);
+                const top = placementTop(mBox, effPlacement, 0);
                 return (
                   <div
                     key={dyn.id}
@@ -3049,40 +3220,58 @@ export const ScoreEditorCanvasOverlay: React.FC<ScoreEditorCanvasOverlayProps> =
                       fontFamily: 'Georgia, serif',
                       fontStyle: 'italic',
                       fontWeight: 700,
-                      background: isSel ? 'rgba(14,165,233,0.22)' : 'rgba(255,255,255,0.72)',
-                      border: isSel ? '1.5px solid #0284c7' : '1px dashed rgba(100,116,139,0.45)',
+                      background: preview
+                        ? 'rgba(14,165,233,0.3)'
+                        : isSel
+                          ? 'rgba(14,165,233,0.22)'
+                          : 'rgba(255,255,255,0.78)',
+                      border: preview || isSel ? '1.5px solid #0284c7' : '1px dashed rgba(100,116,139,0.45)',
                       color: '#0f172a',
                       cursor: 'grab',
                       userSelect: 'none',
                       touchAction: 'none',
                     }}
-                    title="Tippen zum Auswählen · Halten & Ziehen zum Verschieben"
+                    title="Tippen zum Auswählen · Ziehen auf Takt / System / über-unter System"
                     onPointerDown={(ev) => {
                       ev.stopPropagation();
                       ev.currentTarget.setPointerCapture(ev.pointerId);
                       setSelectedDynId(dyn.id);
                       setSelectedHairpinKey(null);
+                      const dPlace = dyn.placement ?? 'below';
                       exprDragRef.current = {
                         kind: 'dyn-move',
                         id: dyn.id,
                         startClientX: ev.clientX,
+                        startClientY: ev.clientY,
                         origStart: dyn.measureNumber,
                         origEnd: dyn.measureNumber,
+                        origStaff: dyn.staff,
+                        origPlacement: dPlace,
                         dyn,
                         currentStart: dyn.measureNumber,
                         currentEnd: dyn.measureNumber,
+                        currentStaff: dyn.staff,
+                        currentPlacement: dPlace,
                         moved: false,
                       };
                     }}
                     onPointerMove={(ev) => {
                       const st = exprDragRef.current;
                       if (!st || st.id !== dyn.id) return;
-                      if (Math.abs(ev.clientX - st.startClientX) > 6) {
+                      if (Math.hypot(ev.clientX - st.startClientX, ev.clientY - st.startClientY) > 6) {
                         st.moved = true;
-                        const toM = findMeasureAtClientX(ev.clientX);
-                        if (toM !== null && toM !== st.currentStart) {
-                          st.currentStart = toM;
-                          setExprDragPreview({ id: dyn.id, startMeasure: toM, endMeasure: toM });
+                        const hit = findStaffPlacementAtClientPos(ev.clientX, ev.clientY);
+                        if (hit) {
+                          st.currentStart = hit.measureNumber;
+                          st.currentStaff = hit.staff;
+                          st.currentPlacement = hit.placement;
+                          setExprDragPreview({
+                            id: dyn.id,
+                            startMeasure: hit.measureNumber,
+                            endMeasure: hit.measureNumber,
+                            staff: hit.staff,
+                            placement: hit.placement,
+                          });
                         }
                       }
                     }}
@@ -3092,17 +3281,33 @@ export const ScoreEditorCanvasOverlay: React.FC<ScoreEditorCanvasOverlayProps> =
                       exprDragRef.current = null;
                       setExprDragPreview(null);
                       try { ev.currentTarget.releasePointerCapture(ev.pointerId); } catch { /* ignore */ }
-                      if (st.moved && st.currentStart !== st.origStart && onMoveDynamic && st.dyn) {
-                        onMoveDynamic(st.dyn.measureNumber, st.dyn.value, st.currentStart, st.dyn.directionIndex);
+                      if (
+                        st.moved &&
+                        (st.currentStart !== st.origStart ||
+                          st.currentStaff !== st.origStaff ||
+                          st.currentPlacement !== st.origPlacement) &&
+                        onMoveDynamic &&
+                        st.dyn
+                      ) {
+                        onMoveDynamic(
+                          st.dyn.measureNumber,
+                          st.dyn.value,
+                          st.currentStart,
+                          st.dyn.directionIndex,
+                          st.currentStaff,
+                          st.currentPlacement
+                        );
                         setSelectedDynId(null);
                       }
                     }}
                   >
                     <span>{dyn.value}</span>
-                    {isSel && exprDragPreview?.id === dyn.id && (
-                      <span style={{ fontSize: 9, color: '#0284c7' }}>→T.{exprDragPreview.startMeasure}</span>
+                    {preview && (
+                      <span style={{ fontSize: 9, color: '#0369a1', fontStyle: 'normal' }}>
+                        → T.{preview.startMeasure} · Sys {preview.staff} ({preview.placement === 'above' ? 'über' : 'unter'})
+                      </span>
                     )}
-                    {isSel && onDeleteDynamic && (
+                    {isSel && !preview && onDeleteDynamic && (
                       <button
                         type="button"
                         onPointerDown={(ev) => ev.stopPropagation()}
@@ -3137,15 +3342,17 @@ export const ScoreEditorCanvasOverlay: React.FC<ScoreEditorCanvasOverlayProps> =
                 const preview = exprDragPreview?.id === key ? exprDragPreview : null;
                 const sM = preview?.startMeasure ?? hp.startMeasure;
                 const eM = preview?.endMeasure ?? hp.endMeasure;
+                const effStaff = preview?.staff ?? hp.staff;
+                const effPlacement: 'above' | 'below' = preview?.placement ?? hp.placement ?? 'below';
                 const loM = Math.min(sM, eM);
                 const hiM = Math.max(sM, eM);
-                const b0 = resolveMeasureBox(loM, hp.staff);
-                const b1 = resolveMeasureBox(hiM, hp.staff);
+                const b0 = resolveMeasureBox(loM, effStaff);
+                const b1 = resolveMeasureBox(hiM, effStaff);
                 if (!b0 || !b1) return null;
                 const sameRow = Math.abs(b0.staffBottomY - b1.staffBottomY) < b0.lineSpacing * 3;
                 const left = b0.x + 14;
                 const right = sameRow ? b1.x + b1.width - 10 : b0.x + b0.width - 10;
-                const top = b0.staffBottomY + Math.max(24, b0.lineSpacing * 2.5);
+                const top = placementTop(b0, effPlacement, 14);
                 const isSel = selectedHairpinKey === key;
                 const width = Math.max(40, right - left);
 
@@ -3164,41 +3371,59 @@ export const ScoreEditorCanvasOverlay: React.FC<ScoreEditorCanvasOverlayProps> =
                       alignItems: 'center',
                       justifyContent: 'space-between',
                       borderRadius: 8,
-                      background: isSel ? 'rgba(14,165,233,0.16)' : 'rgba(14,165,233,0.06)',
-                      border: isSel ? '1.5px solid #0284c7' : '1px dashed rgba(2,132,199,0.35)',
+                      background: preview
+                        ? 'rgba(14,165,233,0.28)'
+                        : isSel
+                          ? 'rgba(14,165,233,0.16)'
+                          : 'rgba(14,165,233,0.06)',
+                      border: preview || isSel ? '1.5px solid #0284c7' : '1px dashed rgba(2,132,199,0.35)',
                       cursor: 'grab',
                       touchAction: 'none',
                       userSelect: 'none',
                     }}
-                    title="Crescendo / Diminuendo · Tippen für Griffe, Halten & Ziehen zum Verschieben"
+                    title="Crescendo / Diminuendo · Ziehen auf Takt / System / über-unter System"
                     onPointerDown={(ev) => {
                       ev.stopPropagation();
                       ev.currentTarget.setPointerCapture(ev.pointerId);
                       setSelectedHairpinKey(key);
                       setSelectedDynId(null);
+                      const hPlace = hp.placement ?? 'below';
                       exprDragRef.current = {
                         kind: 'hp-move',
                         id: key,
                         startClientX: ev.clientX,
+                        startClientY: ev.clientY,
                         origStart: hp.startMeasure,
                         origEnd: hp.endMeasure,
+                        origStaff: hp.staff,
+                        origPlacement: hPlace,
                         type: hp.type,
                         currentStart: hp.startMeasure,
                         currentEnd: hp.endMeasure,
+                        currentStaff: hp.staff,
+                        currentPlacement: hPlace,
                         moved: false,
                       };
                     }}
                     onPointerMove={(ev) => {
                       const st = exprDragRef.current;
                       if (!st || st.id !== key || st.kind !== 'hp-move') return;
-                      if (Math.abs(ev.clientX - st.startClientX) > 6) {
+                      if (Math.hypot(ev.clientX - st.startClientX, ev.clientY - st.startClientY) > 6) {
                         st.moved = true;
-                        const toM = findMeasureAtClientX(ev.clientX);
-                        if (toM !== null) {
+                        const hit = findStaffPlacementAtClientPos(ev.clientX, ev.clientY);
+                        if (hit) {
                           const span = st.origEnd - st.origStart;
-                          st.currentStart = Math.max(1, toM);
-                          st.currentEnd = Math.max(1, toM + span);
-                          setExprDragPreview({ id: key, startMeasure: st.currentStart, endMeasure: st.currentEnd });
+                          st.currentStart = Math.max(1, hit.measureNumber);
+                          st.currentEnd = Math.max(1, hit.measureNumber + span);
+                          st.currentStaff = hit.staff;
+                          st.currentPlacement = hit.placement;
+                          setExprDragPreview({
+                            id: key,
+                            startMeasure: st.currentStart,
+                            endMeasure: st.currentEnd,
+                            staff: hit.staff,
+                            placement: hit.placement,
+                          });
                         }
                       }
                     }}
@@ -3208,10 +3433,19 @@ export const ScoreEditorCanvasOverlay: React.FC<ScoreEditorCanvasOverlayProps> =
                       exprDragRef.current = null;
                       setExprDragPreview(null);
                       try { ev.currentTarget.releasePointerCapture(ev.pointerId); } catch { /* ignore */ }
-                      if (st.moved && (st.currentStart !== st.origStart || st.currentEnd !== st.origEnd) && onUpdateHairpin) {
+                      if (
+                        st.moved &&
+                        (st.currentStart !== st.origStart ||
+                          st.currentEnd !== st.origEnd ||
+                          st.currentStaff !== st.origStaff ||
+                          st.currentPlacement !== st.origPlacement) &&
+                        onUpdateHairpin
+                      ) {
                         onUpdateHairpin(hp.startMeasure, hp.type, {
                           newStartMeasure: st.currentStart,
                           newEndMeasure: st.currentEnd,
+                          newStaff: st.currentStaff,
+                          newPlacement: st.currentPlacement,
                         });
                       }
                     }}
@@ -3237,21 +3471,32 @@ export const ScoreEditorCanvasOverlay: React.FC<ScoreEditorCanvasOverlayProps> =
                             kind: 'hp-start',
                             id: key,
                             startClientX: ev.clientX,
+                            startClientY: ev.clientY,
                             origStart: hp.startMeasure,
                             origEnd: hp.endMeasure,
+                            origStaff: hp.staff,
+                            origPlacement: hp.placement ?? 'below',
                             type: hp.type,
                             currentStart: hp.startMeasure,
                             currentEnd: hp.endMeasure,
+                            currentStaff: hp.staff,
+                            currentPlacement: hp.placement ?? 'below',
                             moved: true,
                           };
                         }}
                         onPointerMove={(ev) => {
                           const st = exprDragRef.current;
                           if (!st || st.id !== key || st.kind !== 'hp-start') return;
-                          const mNum = findMeasureAtClientX(ev.clientX);
-                          if (mNum !== null) {
-                            st.currentStart = mNum;
-                            setExprDragPreview({ id: key, startMeasure: mNum, endMeasure: st.origEnd });
+                          const hit = findStaffPlacementAtClientPos(ev.clientX, ev.clientY);
+                          if (hit) {
+                            st.currentStart = hit.measureNumber;
+                            setExprDragPreview({
+                              id: key,
+                              startMeasure: hit.measureNumber,
+                              endMeasure: st.origEnd,
+                              staff: st.origStaff,
+                              placement: st.origPlacement,
+                            });
                           }
                         }}
                         onPointerUp={(ev) => {
@@ -3270,7 +3515,10 @@ export const ScoreEditorCanvasOverlay: React.FC<ScoreEditorCanvasOverlayProps> =
                       />
                     )}
                     <span style={{ fontSize: 10, fontWeight: 700, color: '#0369a1', margin: '0 auto', display: 'inline-flex', alignItems: 'center', gap: 4 }}>
-                      <span>{hp.type === 'crescendo' ? '<' : '>'} T.{loM}–{hiM}</span>
+                      <span>
+                        {hp.type === 'crescendo' ? '<' : '>'} T.{loM}–{hiM}
+                        {preview ? ` · Sys ${preview.staff} (${preview.placement === 'above' ? 'über' : 'unter'})` : ''}
+                      </span>
                       {isSel && onUpdateHairpin && (
                         <button
                           type="button"
@@ -3345,21 +3593,32 @@ export const ScoreEditorCanvasOverlay: React.FC<ScoreEditorCanvasOverlayProps> =
                             kind: 'hp-end',
                             id: key,
                             startClientX: ev.clientX,
+                            startClientY: ev.clientY,
                             origStart: hp.startMeasure,
                             origEnd: hp.endMeasure,
+                            origStaff: hp.staff,
+                            origPlacement: hp.placement ?? 'below',
                             type: hp.type,
                             currentStart: hp.startMeasure,
                             currentEnd: hp.endMeasure,
+                            currentStaff: hp.staff,
+                            currentPlacement: hp.placement ?? 'below',
                             moved: true,
                           };
                         }}
                         onPointerMove={(ev) => {
                           const st = exprDragRef.current;
                           if (!st || st.id !== key || st.kind !== 'hp-end') return;
-                          const mNum = findMeasureAtClientX(ev.clientX);
-                          if (mNum !== null) {
-                            st.currentEnd = mNum;
-                            setExprDragPreview({ id: key, startMeasure: st.origStart, endMeasure: mNum });
+                          const hit = findStaffPlacementAtClientPos(ev.clientX, ev.clientY);
+                          if (hit) {
+                            st.currentEnd = hit.measureNumber;
+                            setExprDragPreview({
+                              id: key,
+                              startMeasure: st.origStart,
+                              endMeasure: hit.measureNumber,
+                              staff: st.origStaff,
+                              placement: st.origPlacement,
+                            });
                           }
                         }}
                         onPointerUp={(ev) => {
@@ -3497,11 +3756,21 @@ export const ScoreEditorCanvasOverlay: React.FC<ScoreEditorCanvasOverlayProps> =
             <button
               type="button"
               className="sec-pill-btn"
-              onClick={handleDuplicateSelection}
-              title={t(lang, 'editor.selDuplicate')}
+              onClick={handleCopySelection}
+              title="Kopieren (zum Einfügen & Versetzen)"
             >
               <Copy size={13} />
             </button>
+            {noteClipboard && noteClipboard.length > 0 && (
+              <button
+                type="button"
+                className="sec-pill-btn is-accent"
+                onClick={() => handlePasteClipboard()}
+                title="Einfügen (danach markiert zum Versetzen)"
+              >
+                <ClipboardPaste size={13} />
+              </button>
+            )}
             <button
               type="button"
               className="sec-pill-btn"
@@ -3523,6 +3792,39 @@ export const ScoreEditorCanvasOverlay: React.FC<ScoreEditorCanvasOverlayProps> =
               className="sec-pill-btn"
               onClick={() => onSelectedTargetsChange([])}
               title={t(lang, 'editor.selClear')}
+            >
+              <X size={13} />
+            </button>
+          </div>,
+          document.body
+        )}
+
+      {/* Floating Paste Pill (when clipboard has notes and nothing is currently selected) */}
+      {mode === 'select' &&
+        selectedTargets.length === 0 &&
+        noteClipboard &&
+        noteClipboard.length > 0 &&
+        !stampClip &&
+        createPortal(
+          <div
+            className="sec-floating-pill"
+            style={{ left: '50%', bottom: 'calc(5.2rem + var(--safe-bottom))', transform: 'translateX(-50%)' }}
+            role="toolbar"
+            aria-label="Zwischenablage"
+          >
+            <button
+              type="button"
+              className="sec-pill-btn is-accent"
+              onClick={() => handlePasteClipboard()}
+              title="Kopierte Noten hier einfügen"
+            >
+              <ClipboardPaste size={13} /> Einfügen ({noteClipboard.length})
+            </button>
+            <button
+              type="button"
+              className="sec-pill-btn"
+              onClick={() => setNoteClipboard(null)}
+              title="Zwischenablage leeren"
             >
               <X size={13} />
             </button>

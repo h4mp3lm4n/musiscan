@@ -5237,9 +5237,9 @@ export const ScorePreview: React.FC<ScorePreviewProps> = ({
                     const cur = editedXml ?? rawXmlRef.current;
                     if (cur) applyXmlEdit(deleteScoreHairpin(cur, startMeasure, type));
                   }}
-                  onMoveDynamic={(fromM, val, toM, dirIdx) => {
+                  onMoveDynamic={(fromM, val, toM, dirIdx, staff, placement) => {
                     const cur = editedXml ?? rawXmlRef.current;
-                    if (cur) applyXmlEdit(moveScoreDynamic(cur, fromM, val, toM, undefined, dirIdx));
+                    if (cur) applyXmlEdit(moveScoreDynamic(cur, fromM, val, toM, staff, dirIdx, placement));
                   }}
                   onDeleteDynamic={(mNum, val, dirIdx) => {
                     const cur = editedXml ?? rawXmlRef.current;
