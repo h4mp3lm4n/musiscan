@@ -34,9 +34,15 @@ import type {
 } from '../utils/musicXmlEditor';
 import { t } from '../utils/i18n';
 import type { UiLanguage } from '../utils/uiTheme';
+import {
+  getZoneOuterOffset,
+  resolveDragSnap,
+  ToolbarSnapPreview,
+  useToolbarDock,
+  type SnapTarget,
+} from '../utils/toolbarDockRegistry';
 
 const DOCK_STORAGE_KEY = 'musiscan_editor_dock_v1';
-const FLOAT_POS_STORAGE_KEY = 'musiscan_editor_float_pos_v1';
 
 type FlyoutId = null | 'notes' | 'accidentals' | 'expression' | 'measure' | 'lead' | 'actions';
 
@@ -188,49 +194,6 @@ const DOCK_OPTIONS: Array<{ id: EditorDockPlacement; labelKey: 'dockLeft' | 'doc
   { id: 'floating', labelKey: 'dockFloating' },
 ];
 
-function loadDockPlacement(): EditorDockPlacement {
-  try {
-    const raw = window.localStorage.getItem(DOCK_STORAGE_KEY);
-    if (raw === 'left' || raw === 'right' || raw === 'top' || raw === 'bottom' || raw === 'floating') {
-      return raw;
-    }
-  } catch {
-    // ignore storage errors
-  }
-  return 'right';
-}
-
-function loadFloatPos(): { x: number; y: number } {
-  try {
-    const raw = window.localStorage.getItem(FLOAT_POS_STORAGE_KEY);
-    if (raw) {
-      const parsed = JSON.parse(raw) as { x?: number; y?: number };
-      if (typeof parsed.x === 'number' && typeof parsed.y === 'number') {
-        return clampFloatPos(parsed.x, parsed.y);
-      }
-    }
-  } catch {
-    // ignore storage errors
-  }
-  return clampFloatPos(
-    Math.max(12, window.innerWidth - 360),
-    Math.max(88, Math.round(window.innerHeight * 0.22))
-  );
-}
-
-function clampFloatPos(x: number, y: number, railW = 420, railH = 52): { x: number; y: number } {
-  const vw = typeof window !== 'undefined' ? window.innerWidth : 1024;
-  const vh = typeof window !== 'undefined' ? window.innerHeight : 768;
-  const effW = Math.min(railW, Math.max(48, vw - 16));
-  const effH = Math.min(railH, Math.max(44, vh - 72));
-  const maxX = Math.max(8, vw - effW - 8);
-  const maxY = Math.max(56, vh - effH - 12);
-  return {
-    x: Math.max(8, Math.min(maxX, Math.round(x))),
-    y: Math.max(56, Math.min(maxY, Math.round(y))),
-  };
-}
-
 function renderDockIcon(id: EditorDockPlacement, size = 15): React.ReactNode {
   switch (id) {
     case 'left':
@@ -322,8 +285,17 @@ export const NotationEditorBar: React.FC<NotationEditorBarProps> = ({
   onInsertOctaveShift,
   onInsertPedal,
 }) => {
-  const [dock, setDock] = useState<EditorDockPlacement>(loadDockPlacement);
-  const [floatPos, setFloatPos] = useState<{ x: number; y: number }>(loadFloatPos);
+  const {
+    dockState,
+    style: dockStyle,
+    observeElement,
+    setZone: setRegistryZone,
+    setFloatingPos,
+    commitSnap,
+    setSnapPreview,
+  } = useToolbarDock('editor-main', true);
+  const dock: EditorDockPlacement = dockState.zone;
+  const floatPos = { x: dockState.floatX, y: dockState.floatY };
   const [collapsed, setCollapsed] = useState(false);
   const [openFlyout, setOpenFlyout] = useState<FlyoutId>(null);
   const [flyoutStyle, setFlyoutStyle] = useState<React.CSSProperties>({});
@@ -337,25 +309,15 @@ export const NotationEditorBar: React.FC<NotationEditorBarProps> = ({
     startY: number;
     origX: number;
     origY: number;
+    pendingSnap: SnapTarget | null;
   } | null>(null);
 
   const isVertical = dock === 'left' || dock === 'right';
 
-  const clampWithActualRail = useCallback((pos: { x: number; y: number }): { x: number; y: number } => {
-    const rect = railRef.current?.getBoundingClientRect();
-    if (rect && rect.width > 10 && rect.height > 10) {
-      return clampFloatPos(pos.x, pos.y, rect.width, rect.height);
-    }
-    return clampFloatPos(pos.x, pos.y);
-  }, []);
-
   const setAndPersistDock = useCallback(
     (next: EditorDockPlacement) => {
-      setDock(next);
       setOpenFlyout(null);
-      if (next === 'floating') {
-        setFloatPos((prev) => clampWithActualRail(prev));
-      }
+      setRegistryZone(next);
       try {
         window.localStorage.setItem(DOCK_STORAGE_KEY, next);
       } catch {
@@ -363,36 +325,21 @@ export const NotationEditorBar: React.FC<NotationEditorBarProps> = ({
       }
       onDockPlacementChange?.(next);
     },
-    [clampWithActualRail, onDockPlacementChange]
+    [onDockPlacementChange, setRegistryZone]
   );
 
-  // Keep floating rail clamped using its ACTUAL rendered width/height on mount, dock switch, collapse, and resize
+  // Measure actual rail size for collision-free stacking & snap previews
   useLayoutEffect(() => {
-    if (dock !== 'floating') return;
-    const raf = window.requestAnimationFrame(() => {
-      setFloatPos((prev) => {
-        const next = clampWithActualRail(prev);
-        if (next.x === prev.x && next.y === prev.y) return prev;
-        try {
-          window.localStorage.setItem(FLOAT_POS_STORAGE_KEY, JSON.stringify(next));
-        } catch {
-          // ignore
-        }
-        return next;
-      });
-    });
-    return () => window.cancelAnimationFrame(raf);
-  }, [dock, collapsed, clampWithActualRail]);
+    const el = railRef.current;
+    if (!el) return;
+    observeElement(el);
+    if (typeof ResizeObserver === 'undefined') return;
+    const ro = new ResizeObserver(() => observeElement(el));
+    ro.observe(el);
+    return () => ro.disconnect();
+  }, [collapsed, dock, observeElement]);
 
-  useEffect(() => {
-    const onResize = () => {
-      setFloatPos((prev) => clampWithActualRail(prev));
-    };
-    window.addEventListener('resize', onResize);
-    return () => window.removeEventListener('resize', onResize);
-  }, [clampWithActualRail]);
-
-  // Position compact flyout popover strictly adjacent to its trigger button & clamped using ACTUAL measured height/width
+  // Position compact flyout popover strictly adjacent to its trigger button & clear of stacked sibling bars
   const updateFlyoutPosition = useCallback(() => {
     if (!openFlyout) return;
     const trigger = btnRefs.current[openFlyout];
@@ -413,10 +360,12 @@ export const NotationEditorBar: React.FC<NotationEditorBarProps> = ({
     let top = 58;
 
     if (dock === 'left') {
-      left = Math.max(pad, Math.min(vw - estW - pad, railRect.right + gap));
+      const clearance = Math.max(railRect.right, getZoneOuterOffset('left'));
+      left = Math.max(pad, Math.min(vw - estW - pad, clearance + gap));
       top = Math.max(pad, Math.min(vh - estH - pad, btnRect.top + btnRect.height / 2 - estH / 2));
     } else if (dock === 'right') {
-      left = Math.max(pad, Math.min(vw - estW - pad, railRect.left - estW - gap));
+      const clearance = Math.min(railRect.left, vw - getZoneOuterOffset('right'));
+      left = Math.max(pad, Math.min(vw - estW - pad, clearance - estW - gap));
       top = Math.max(pad, Math.min(vh - estH - pad, btnRect.top + btnRect.height / 2 - estH / 2));
     } else if (dock === 'top') {
       left = Math.max(pad, Math.min(vw - estW - pad, btnRect.left + btnRect.width / 2 - estW / 2));
@@ -462,7 +411,7 @@ export const NotationEditorBar: React.FC<NotationEditorBarProps> = ({
     // Second pass after portal DOM paints so measured flyout height clamps bottom overflow exactly
     const raf = window.requestAnimationFrame(() => updateFlyoutPosition());
     return () => window.cancelAnimationFrame(raf);
-  }, [updateFlyoutPosition, floatPos, collapsed, openFlyout]);
+  }, [updateFlyoutPosition, floatPos.x, floatPos.y, collapsed, openFlyout]);
 
   useEffect(() => {
     if (!openFlyout) return;
@@ -486,13 +435,11 @@ export const NotationEditorBar: React.FC<NotationEditorBarProps> = ({
     e.preventDefault();
     e.stopPropagation();
     const railRect = railRef.current?.getBoundingClientRect();
-    let startOrigX = floatPos.x;
-    let startOrigY = floatPos.y;
-    if (dock !== 'floating' && railRect) {
-      startOrigX = railRect.left;
-      startOrigY = railRect.top;
-      setFloatPos(clampFloatPos(startOrigX, startOrigY));
-      setAndPersistDock('floating');
+    const startOrigX = railRect ? railRect.left : floatPos.x;
+    const startOrigY = railRect ? railRect.top : floatPos.y;
+    setOpenFlyout(null);
+    if (dock !== 'floating') {
+      setFloatingPos(startOrigX, startOrigY);
     }
     e.currentTarget.setPointerCapture(e.pointerId);
     dragStateRef.current = {
@@ -501,17 +448,26 @@ export const NotationEditorBar: React.FC<NotationEditorBarProps> = ({
       startY: e.clientY,
       origX: startOrigX,
       origY: startOrigY,
+      pendingSnap: null,
     };
   };
 
   const handleDragMove = (e: React.PointerEvent<HTMLDivElement>) => {
     const st = dragStateRef.current;
     if (!st || st.pointerId !== e.pointerId) return;
-    const next = clampWithActualRail({
-      x: st.origX + (e.clientX - st.startX),
-      y: st.origY + (e.clientY - st.startY),
-    });
-    setFloatPos(next);
+    const rect = railRef.current?.getBoundingClientRect();
+    const nextX = st.origX + (e.clientX - st.startX);
+    const nextY = st.origY + (e.clientY - st.startY);
+    setFloatingPos(nextX, nextY);
+    const target = resolveDragSnap(
+      'editor-main',
+      e.clientX,
+      e.clientY,
+      rect?.width ?? 46,
+      rect?.height ?? 320
+    );
+    st.pendingSnap = target;
+    setSnapPreview(target.zone === 'floating' ? null : target);
   };
 
   const handleDragEnd = (e: React.PointerEvent<HTMLDivElement>) => {
@@ -523,12 +479,10 @@ export const NotationEditorBar: React.FC<NotationEditorBarProps> = ({
     } catch {
       // ignore
     }
-    const clamped = clampWithActualRail(floatPos);
-    setFloatPos(clamped);
-    try {
-      window.localStorage.setItem(FLOAT_POS_STORAGE_KEY, JSON.stringify(clamped));
-    } catch {
-      // ignore
+    setSnapPreview(null);
+    if (st.pendingSnap) {
+      commitSnap(st.pendingSnap);
+      onDockPlacementChange?.(st.pendingSnap.zone);
     }
   };
 
@@ -546,8 +500,7 @@ export const NotationEditorBar: React.FC<NotationEditorBarProps> = ({
               ? '𝄫'
               : '♯♭';
 
-  const anchorStyle: React.CSSProperties =
-    dock === 'floating' ? { left: `${floatPos.x}px`, top: `${floatPos.y}px` } : {};
+  const anchorStyle: React.CSSProperties = dockStyle;
 
   const closeAfter = (fn: () => void) => {
     fn();
@@ -556,6 +509,7 @@ export const NotationEditorBar: React.FC<NotationEditorBarProps> = ({
 
   return (
     <>
+      <ToolbarSnapPreview />
       <div
         className={`ned-rail-anchor dock-${dock}${chromeHidden ? ' chrome-hidden' : ''}${dimmed ? ' is-dimmed' : ''}`}
         style={anchorStyle}

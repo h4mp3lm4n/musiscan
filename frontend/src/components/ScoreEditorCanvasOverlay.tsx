@@ -9,6 +9,7 @@ import {
   Copy,
   Eraser,
   GripHorizontal,
+  GripVertical,
   Hand,
   Minimize2,
   MoveVertical,
@@ -71,6 +72,12 @@ import {
 } from '../utils/directInkRecognizer';
 import { t } from '../utils/i18n';
 import type { UiLanguage } from '../utils/uiTheme';
+import {
+  resolveDragSnap,
+  ToolbarSnapPreview,
+  useToolbarDock,
+  type SnapTarget,
+} from '../utils/toolbarDockRegistry';
 
 export type InkCommitMode = 'measure-change' | 'manual' | 'auto-slow';
 
@@ -303,22 +310,35 @@ export const ScoreEditorCanvasOverlay: React.FC<ScoreEditorCanvasOverlayProps> =
   const overlayRef = useRef<HTMLDivElement | null>(null);
   const inkCanvasRef = useRef<HTMLCanvasElement | null>(null);
 
-  // Draggable Handwriting HUD position (null = default bottom-center CSS placement)
-  const [inkHudPos, setInkHudPos] = useState<{ x: number; y: number } | null>(() => {
-    try {
-      const raw = window.localStorage.getItem('musiscan_ink_hud_pos_v1');
-      if (raw) {
-        const parsed = JSON.parse(raw) as { x?: number; y?: number };
-        if (typeof parsed.x === 'number' && typeof parsed.y === 'number') {
-          return { x: parsed.x, y: parsed.y };
-        }
-      }
-    } catch {
-      // ignore
-    }
-    return null;
-  });
-  const inkHudDragRef = useRef<{ startX: number; startY: number; origX: number; origY: number } | null>(null);
+  // Draggable & Snappable Handwriting HUD (shares registry with main editor rail for inline & stacked docking)
+  const {
+    dockState: inkDockState,
+    style: inkDockStyle,
+    isVertical: inkIsVertical,
+    observeElement: observeInkHud,
+    setFloatingPos: setInkFloatingPos,
+    commitSnap: commitInkSnap,
+    setSnapPreview: setInkSnapPreview,
+  } = useToolbarDock('editor-ink', mode === 'handwriting');
+  const inkHudRef = useRef<HTMLDivElement | null>(null);
+  const inkHudDragRef = useRef<{
+    pointerId: number;
+    startX: number;
+    startY: number;
+    origX: number;
+    origY: number;
+    pendingSnap: SnapTarget | null;
+  } | null>(null);
+
+  useEffect(() => {
+    const el = inkHudRef.current;
+    if (!el || mode !== 'handwriting') return;
+    observeInkHud(el);
+    if (typeof ResizeObserver === 'undefined') return;
+    const ro = new ResizeObserver(() => observeInkHud(el));
+    ro.observe(el);
+    return () => ro.disconnect();
+  }, [inkDockState.zone, mode, observeInkHud]);
 
   // Configurable vertical pen notehead drag (toggleable in Handwriting HUD)
   const [penNoteDragEnabled, setPenNoteDragEnabled] = useState<boolean>(() => {
@@ -434,6 +454,32 @@ export const ScoreEditorCanvasOverlay: React.FC<ScoreEditorCanvasOverlayProps> =
     h: 800,
   });
   const [scrolledPastClef, setScrolledPastClef] = useState(false);
+  const [clefHelperVisible, setClefHelperVisible] = useState(false);
+  const clefHelperTimerRef = useRef<number | null>(null);
+  const lastScrollPosRef = useRef<{ left: number; top: number }>({ left: 0, top: 0 });
+  const prevZoomScaleRef = useRef<{ zoom: number; scale: number } | null>(null);
+
+  const flashClefHelper = useCallback(
+    (holdMs = 1050) => {
+      const scroller = scrollContainerRef?.current;
+      const past = Boolean(scroller && scroller.scrollLeft > 14);
+      setScrolledPastClef((prev) => (prev === past ? prev : past));
+      if (clefHelperTimerRef.current !== null) {
+        window.clearTimeout(clefHelperTimerRef.current);
+        clefHelperTimerRef.current = null;
+      }
+      if (!past) {
+        setClefHelperVisible(false);
+        return;
+      }
+      setClefHelperVisible(true);
+      clefHelperTimerRef.current = window.setTimeout(() => {
+        setClefHelperVisible(false);
+        clefHelperTimerRef.current = null;
+      }, holdMs);
+    },
+    [scrollContainerRef]
+  );
 
   const setRailDimmed = useCallback((dim: boolean) => {
     document.querySelectorAll('.ned-rail-anchor').forEach((el) => {
@@ -648,9 +694,20 @@ export const ScoreEditorCanvasOverlay: React.FC<ScoreEditorCanvasOverlayProps> =
       if (inkTimerRef.current !== null) window.clearTimeout(inkTimerRef.current);
       if (livePreviewTimerRef.current !== null) window.clearTimeout(livePreviewTimerRef.current);
       if (toastTimerRef.current !== null) window.clearTimeout(toastTimerRef.current);
+      if (clefHelperTimerRef.current !== null) window.clearTimeout(clefHelperTimerRef.current);
       setRailDimmed(false);
     };
   }, [setRailDimmed]);
+
+  // Flash transient clef helper briefly on zoom / pinch-scale changes in linear mode
+  useEffect(() => {
+    const prev = prevZoomScaleRef.current;
+    prevZoomScaleRef.current = { zoom, scale: liveScale };
+    if (!prev || !linearMode) return;
+    if (Math.abs(prev.zoom - zoom) > 0.004 || Math.abs(prev.scale - liveScale) > 0.008) {
+      flashClefHelper(1150);
+    }
+  }, [flashClefHelper, linearMode, liveScale, zoom]);
 
   const toLocalCoords = useCallback(
     (clientX: number, clientY: number): { x: number; y: number } => {
@@ -820,17 +877,26 @@ export const ScoreEditorCanvasOverlay: React.FC<ScoreEditorCanvasOverlayProps> =
     ctx.stroke();
   }, []);
 
-  // Reposition viewport-pinned canvas passively on scroll (zero redraw when idle!)
+  // Reposition viewport-pinned canvas passively on scroll & flash transient clef helper
   useEffect(() => {
     const scroller = scrollContainerRef?.current;
     if (!scroller) return;
+    lastScrollPosRef.current = { left: scroller.scrollLeft, top: scroller.scrollTop };
     let rafId = 0;
     const onScroll = () => {
       if (rafId) return;
       rafId = window.requestAnimationFrame(() => {
         rafId = 0;
-        const past = scroller.scrollLeft > 14;
-        setScrolledPastClef((prev) => (prev === past ? prev : past));
+        const dx = Math.abs(scroller.scrollLeft - lastScrollPosRef.current.left);
+        const dy = Math.abs(scroller.scrollTop - lastScrollPosRef.current.top);
+        lastScrollPosRef.current = { left: scroller.scrollLeft, top: scroller.scrollTop };
+        if (dx > 1 || dy > 1) {
+          flashClefHelper(1050);
+        } else {
+          const past = scroller.scrollLeft > 14;
+          setScrolledPastClef((prev) => (prev === past ? prev : past));
+          if (!past) setClefHelperVisible(false);
+        }
         if (mode === 'handwriting') {
           const hadWork =
             inkStrokesRef.current.length > 0 ||
@@ -849,7 +915,7 @@ export const ScoreEditorCanvasOverlay: React.FC<ScoreEditorCanvasOverlayProps> =
       if (rafId) window.cancelAnimationFrame(rafId);
       scroller.removeEventListener('scroll', onScroll);
     };
-  }, [mode, redrawInk, scrollContainerRef, syncCanvasViewport]);
+  }, [flashClefHelper, mode, redrawInk, scrollContainerRef, syncCanvasViewport]);
 
   useEffect(() => {
     if (mode === 'handwriting') {
@@ -1683,27 +1749,65 @@ export const ScoreEditorCanvasOverlay: React.FC<ScoreEditorCanvasOverlayProps> =
       let appliedViaCallback = false;
       const stepXmls: string[] = [];
       const insertedCountByMeasure = new Map<number, number>();
-      const seqInsertCursorByKey = new Map<
+      const batchSeqByKey = new Map<
         string,
-        { origAtIdx: number | undefined; nextAtIdx: number }
+        { lastX: number; nextAtIdx: number | undefined; nextBeatOffset: number | undefined }
       >();
+      const initialNoteXsByKey = new Map<string, number[]>();
+      if (geom) {
+        for (const m of geom.measures) {
+          const k = `${m.measureNumber}:${m.staff}`;
+          const xs = initialNoteXsByKey.get(k) ?? [];
+          for (const n of m.notes) {
+            if (!n.isRest) xs.push(n.x);
+          }
+          initialNoteXsByKey.set(k, xs);
+        }
+      }
       const beamGroupTargets = new Map<number, { targets: NoteTarget[]; isTriplet: boolean }>();
       let lastCursorTarget: EditorCursorTarget | undefined;
       const labels: string[] = [];
       let previewMidi: number | null = null;
 
-      const resolveSequentialAtIdx = (
+      const actionDurationBeats = (
+        durType: EditorDuration,
+        dotted: boolean,
+        isTriplet?: boolean,
+        isGrace?: boolean
+      ): number => {
+        if (isGrace) return 0;
+        const base = DURATION_TO_BEATS[durType] ?? 1;
+        return base * (dotted ? 1.5 : 1) * (isTriplet ? 2 / 3 : 1);
+      };
+
+      const resolveBatchPlacement = (
         measureNumber: number,
         staff: number,
-        origAtIdx: number | undefined
-      ): number | undefined => {
+        actX: number,
+        origAtIdx: number | undefined,
+        origBeatOffset: number | undefined
+      ): { atIdx: number | undefined; beatOffset: number | undefined } => {
         const key = `${measureNumber}:${staff}`;
-        const prevSeq = seqInsertCursorByKey.get(key);
-        if (prevSeq && prevSeq.origAtIdx === origAtIdx) {
-          return prevSeq.nextAtIdx;
+        const prevSeq = batchSeqByKey.get(key);
+        if (prevSeq) {
+          const existingXs = initialNoteXsByKey.get(key) ?? [];
+          const hasExistingBetween = existingXs.some(
+            (ex) => ex > prevSeq.lastX + 4 && ex < actX - 4
+          );
+          if (!hasExistingBetween) {
+            return {
+              atIdx: prevSeq.nextAtIdx,
+              beatOffset: prevSeq.nextBeatOffset,
+            };
+          }
         }
-        if (origAtIdx === undefined) return undefined;
-        return origAtIdx + (insertedCountByMeasure.get(measureNumber) ?? 0);
+        return {
+          atIdx:
+            origAtIdx !== undefined
+              ? origAtIdx + (insertedCountByMeasure.get(measureNumber) ?? 0)
+              : undefined,
+          beatOffset: origBeatOffset,
+        };
       };
 
       for (const act of actions) {
@@ -1797,10 +1901,18 @@ export const ScoreEditorCanvasOverlay: React.FC<ScoreEditorCanvasOverlayProps> =
         } else if (act.kind === 'insert') {
           const effAlter = act.alter ?? (act.isRest ? null : accidental);
           const beforeSlots = getMeasureNoteSlots(nextXml, act.measureNumber);
-          const effAtIdx =
+          const resolvedPlace =
             act.placementKind === 'single'
-              ? resolveSequentialAtIdx(act.measureNumber, act.staff, act.atNoteIndex)
-              : undefined;
+              ? resolveBatchPlacement(
+                  act.measureNumber,
+                  act.staff,
+                  act.x,
+                  act.atNoteIndex,
+                  act.targetBeatOffset
+                )
+              : { atIdx: undefined, beatOffset: undefined };
+          const effAtIdx = resolvedPlace.atIdx;
+          const effBeatOffset = resolvedPlace.beatOffset;
           nextXml = insertNoteSmart(nextXml, act.measureNumber, {
             staff: act.staff,
             step: act.step,
@@ -1809,11 +1921,12 @@ export const ScoreEditorCanvasOverlay: React.FC<ScoreEditorCanvasOverlayProps> =
             durationType: act.durationType,
             dots: act.dotted ? 1 : 0,
             isRest: act.isRest,
+            isGrace: act.isGrace,
             isTriplet: act.isTriplet,
             placementKind: act.placementKind,
             chordTargetNoteIndex: act.chordTargetNoteIndex,
             atNoteIndex: effAtIdx,
-            targetBeatOffset: act.placementKind === 'single' ? act.targetBeatOffset : undefined,
+            targetBeatOffset: act.placementKind === 'single' ? effBeatOffset : undefined,
           });
           if (nextXml !== xmlBefore) {
             const afterSlots = getMeasureNoteSlots(nextXml, act.measureNumber);
@@ -1841,13 +1954,26 @@ export const ScoreEditorCanvasOverlay: React.FC<ScoreEditorCanvasOverlayProps> =
                     beforeSlots[s.noteIndex]?.step !== s.step ||
                     beforeSlots[s.noteIndex]?.octave !== s.octave)
               );
-            if (newSlot && act.placementKind === 'single') {
-              seqInsertCursorByKey.set(`${act.measureNumber}:${act.staff}`, {
-                origAtIdx: act.atNoteIndex,
-                nextAtIdx: newSlot.noteIndex + 1,
+            if (act.placementKind === 'single') {
+              const durBeats = actionDurationBeats(
+                act.durationType,
+                act.dotted,
+                act.isTriplet,
+                act.isGrace
+              );
+              const baseBeat =
+                typeof newSlot?.beatOffset === 'number'
+                  ? newSlot.beatOffset
+                  : typeof effBeatOffset === 'number'
+                    ? effBeatOffset
+                    : 0;
+              batchSeqByKey.set(`${act.measureNumber}:${act.staff}`, {
+                lastX: act.x,
+                nextAtIdx: newSlot ? newSlot.noteIndex + 1 : undefined,
+                nextBeatOffset: baseBeat + durBeats,
               });
             }
-            if (newSlot && !act.isRest && act.beamGroupId !== undefined) {
+            if (newSlot && !act.isRest && !act.isGrace && act.beamGroupId !== undefined) {
               const grp = beamGroupTargets.get(act.beamGroupId) ?? {
                 targets: [],
                 isTriplet: false,
@@ -1858,7 +1984,7 @@ export const ScoreEditorCanvasOverlay: React.FC<ScoreEditorCanvasOverlayProps> =
             }
             lastCursorTarget = {
               measureNumber: act.measureNumber,
-              beatOffset: newSlot?.beatOffset ?? act.targetBeatOffset,
+              beatOffset: newSlot?.beatOffset ?? effBeatOffset,
             };
             changed = true;
             stepXmls.push(nextXml);
@@ -1870,12 +1996,20 @@ export const ScoreEditorCanvasOverlay: React.FC<ScoreEditorCanvasOverlayProps> =
         } else if (act.kind === 'chord') {
           const chordXmlBefore = nextXml;
           const chordBeforeSlots = getMeasureNoteSlots(nextXml, act.measureNumber);
-          const effAtIdx =
+          const resolvedPlace =
             act.chordTargetNoteIndex === undefined
-              ? resolveSequentialAtIdx(act.measureNumber, act.staff, act.atNoteIndex)
-              : undefined;
+              ? resolveBatchPlacement(
+                  act.measureNumber,
+                  act.staff,
+                  act.x,
+                  act.atNoteIndex,
+                  act.targetBeatOffset
+                )
+              : { atIdx: undefined, beatOffset: undefined };
+          const effAtIdx = resolvedPlace.atIdx;
+          const effBeatOffset = resolvedPlace.beatOffset;
           let chordAnchorIdx: number | undefined = act.chordTargetNoteIndex;
-          let rootBeatOffset: number | undefined = act.targetBeatOffset;
+          let rootBeatOffset: number | undefined = effBeatOffset;
 
           act.notes.forEach((n, idx) => {
             const effAlter = n.alter ?? accidental;
@@ -1893,7 +2027,7 @@ export const ScoreEditorCanvasOverlay: React.FC<ScoreEditorCanvasOverlayProps> =
               placementKind: useChord ? 'chord' : 'single',
               chordTargetNoteIndex: useChord ? chordAnchorIdx : undefined,
               atNoteIndex: !useChord ? effAtIdx : undefined,
-              targetBeatOffset: !useChord ? act.targetBeatOffset : undefined,
+              targetBeatOffset: !useChord ? effBeatOffset : undefined,
             });
             if (idx === 0 && chordAnchorIdx === undefined && beforeSlots) {
               const afterSlots = getMeasureNoteSlots(nextXml, act.measureNumber);
@@ -1941,9 +2075,16 @@ export const ScoreEditorCanvasOverlay: React.FC<ScoreEditorCanvasOverlayProps> =
                 const lastInGroup = chordAfterSlots
                   .filter((s) => s.chordRootNoteIndex === rootSlot.chordRootNoteIndex)
                   .reduce((mx, s) => Math.max(mx, s.noteIndex), chordAnchorIdx);
-                seqInsertCursorByKey.set(`${act.measureNumber}:${act.staff}`, {
-                  origAtIdx: act.atNoteIndex,
+                const durBeats = actionDurationBeats(
+                  act.durationType,
+                  act.dotted,
+                  act.isTriplet,
+                  false
+                );
+                batchSeqByKey.set(`${act.measureNumber}:${act.staff}`, {
+                  lastX: act.x,
                   nextAtIdx: lastInGroup + 1,
+                  nextBeatOffset: (rootSlot.beatOffset ?? effBeatOffset ?? 0) + durBeats,
                 });
               }
               if (act.beamGroupId !== undefined) {
@@ -3666,8 +3807,8 @@ export const ScoreEditorCanvasOverlay: React.FC<ScoreEditorCanvasOverlayProps> =
                 width: `${stickyHeaderSvg.width}px`,
                 height: `${stickyHeaderSvg.height}px`,
                 background: 'linear-gradient(90deg, rgba(255,255,255,0.92) 78%, rgba(255,255,255,0) 100%)',
-                opacity: scrolledPastClef ? 0.5 : 0,
-                transition: 'opacity 160ms ease',
+                opacity: scrolledPastClef && clefHelperVisible ? 0.54 : 0,
+                transition: clefHelperVisible ? 'opacity 120ms ease-out' : 'opacity 380ms ease-in',
                 overflow: 'hidden',
                 pointerEvents: 'none',
               }}
@@ -3919,59 +4060,80 @@ export const ScoreEditorCanvasOverlay: React.FC<ScoreEditorCanvasOverlayProps> =
           document.body
         )}
 
-      {/* Floating Ink HUD (Handwriting Batch Mode — draggable + unified Undo + vertical note drag toggle) */}
+      {/* Floating Ink HUD (Handwriting Batch Mode — Drag & Snap + Inline/Parallel Stacking) */}
       {mode === 'handwriting' &&
         createPortal(
-          <div
-            className="sec-ink-hud"
-            role="toolbar"
-            aria-label={t(lang, 'editor.modeHandwriting')}
-            style={
-              inkHudPos
-                ? {
-                    left: `${inkHudPos.x}px`,
-                    top: `${inkHudPos.y}px`,
-                    bottom: 'auto',
-                    transform: 'none',
-                  }
-                : undefined
-            }
-          >
-            <button
-              type="button"
-              className="sec-pill-btn"
-              style={{ cursor: 'grab', touchAction: 'none', padding: '0 3px' }}
-              title="Leiste verschieben"
-              onPointerDown={(ev) => {
-                ev.stopPropagation();
-                ev.currentTarget.setPointerCapture(ev.pointerId);
-                const parent = ev.currentTarget.parentElement;
-                const rect = parent?.getBoundingClientRect();
-                inkHudDragRef.current = {
-                  startX: ev.clientX,
-                  startY: ev.clientY,
-                  origX: rect ? rect.left : 20,
-                  origY: rect ? rect.top : window.innerHeight - 120,
-                };
-              }}
-              onPointerMove={(ev) => {
-                const st = inkHudDragRef.current;
-                if (!st) return;
-                const nx = Math.max(8, Math.min(window.innerWidth - 180, st.origX + (ev.clientX - st.startX)));
-                const ny = Math.max(52, Math.min(window.innerHeight - 52, st.origY + (ev.clientY - st.startY)));
-                setInkHudPos({ x: nx, y: ny });
-              }}
-              onPointerUp={(ev) => {
-                if (!inkHudDragRef.current) return;
-                inkHudDragRef.current = null;
-                try { ev.currentTarget.releasePointerCapture(ev.pointerId); } catch { /* ignore */ }
-                if (inkHudPos) {
-                  try { window.localStorage.setItem('musiscan_ink_hud_pos_v1', JSON.stringify(inkHudPos)); } catch { /* ignore */ }
-                }
-              }}
+          <>
+            <ToolbarSnapPreview />
+            <div
+              ref={inkHudRef}
+              className={`sec-ink-hud${inkIsVertical ? ' is-vertical' : ''}`}
+              role="toolbar"
+              aria-label={t(lang, 'editor.modeHandwriting')}
+              style={inkDockStyle}
             >
-              <GripHorizontal size={13} />
-            </button>
+              <button
+                type="button"
+                className="sec-pill-btn"
+                style={{ cursor: 'grab', touchAction: 'none', padding: '0 3px' }}
+                title="Ziehen & an Rand / andere Leiste andocken"
+                onPointerDown={(ev) => {
+                  ev.stopPropagation();
+                  ev.currentTarget.setPointerCapture(ev.pointerId);
+                  const rect = inkHudRef.current?.getBoundingClientRect();
+                  const origX = rect ? rect.left : inkDockState.floatX;
+                  const origY = rect ? rect.top : inkDockState.floatY;
+                  if (inkDockState.zone !== 'floating') {
+                    setInkFloatingPos(origX, origY);
+                  }
+                  inkHudDragRef.current = {
+                    pointerId: ev.pointerId,
+                    startX: ev.clientX,
+                    startY: ev.clientY,
+                    origX,
+                    origY,
+                    pendingSnap: null,
+                  };
+                }}
+                onPointerMove={(ev) => {
+                  const st = inkHudDragRef.current;
+                  if (!st || st.pointerId !== ev.pointerId) return;
+                  const rect = inkHudRef.current?.getBoundingClientRect();
+                  setInkFloatingPos(
+                    st.origX + (ev.clientX - st.startX),
+                    st.origY + (ev.clientY - st.startY)
+                  );
+                  const target = resolveDragSnap(
+                    'editor-ink',
+                    ev.clientX,
+                    ev.clientY,
+                    rect?.width ?? 280,
+                    rect?.height ?? 42
+                  );
+                  st.pendingSnap = target;
+                  setInkSnapPreview(target.zone === 'floating' ? null : target);
+                }}
+                onPointerUp={(ev) => {
+                  const st = inkHudDragRef.current;
+                  if (!st || st.pointerId !== ev.pointerId) return;
+                  inkHudDragRef.current = null;
+                  try {
+                    ev.currentTarget.releasePointerCapture(ev.pointerId);
+                  } catch {
+                    /* ignore */
+                  }
+                  setInkSnapPreview(null);
+                  if (st.pendingSnap) {
+                    commitInkSnap(st.pendingSnap);
+                  }
+                }}
+                onPointerCancel={() => {
+                  inkHudDragRef.current = null;
+                  setInkSnapPreview(null);
+                }}
+              >
+                {inkIsVertical ? <GripVertical size={13} /> : <GripHorizontal size={13} />}
+              </button>
             <button
               type="button"
               className={`sec-pill-btn${isPenOnlyActive ? ' is-accent' : ''}`}
@@ -4083,7 +4245,8 @@ export const ScoreEditorCanvasOverlay: React.FC<ScoreEditorCanvasOverlayProps> =
                 </button>
               </>
             )}
-          </div>,
+            </div>
+          </>,
           document.body
         )}
 

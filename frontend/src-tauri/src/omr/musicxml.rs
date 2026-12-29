@@ -89,6 +89,46 @@ impl GroupClock {
         gap
     }
 
+    /// Synchronizes `self.time` with `group`'s voice position(s).
+    /// Returns `(forward_delta, backup_delta)` where a non-zero `backup_delta` rewinds the
+    /// cursor when a single-position secondary voice (e.g. `"upper2"` 16ths beneath `"upper"` 8ths)
+    /// lost its `chord` token and fell behind `self.time`.
+    /// Only rewinds to `0` when `full_positions` confirms that position carries a full bar so
+    /// genuine late-entering mid-bar voices keep their leading `<forward>`.
+    fn sync_for_group(
+        &mut self,
+        group: &SymbolChord,
+        full_positions: &HashSet<String>,
+    ) -> (Rational, Rational) {
+        let timed_positions: HashSet<&str> = group
+            .symbols
+            .iter()
+            .filter(|s| s.is_note_or_rest() && s.get_duration().fraction.is_positive())
+            .map(|s| s.position.as_str())
+            .collect();
+
+        if timed_positions.len() == 1 {
+            let pos = *timed_positions.iter().next().unwrap();
+            let known_free = self.voice_free.get(pos).copied();
+            let target_free = match known_free {
+                Some(f) => Some(f),
+                None if full_positions.contains(pos) => Some(Rational::ZERO),
+                None => None,
+            };
+            if let Some(free) = target_free {
+                if free < self.time {
+                    let back = self.time.sub(free);
+                    self.time = free;
+                    self.sounding.retain(|&end| end > self.time);
+                    return (Rational::ZERO, back);
+                }
+            }
+        }
+
+        let gap = self.wait_for_voices(group);
+        (gap, Rational::ZERO)
+    }
+
     fn advance(&mut self, group: &SymbolChord) -> Rational {
         let mut shortest: HashMap<String, Rational> = HashMap::new();
         let mut timed_durs: Vec<Rational> = Vec::new();
@@ -1254,13 +1294,32 @@ fn finalize_measure(
             .max()
             .unwrap_or(0);
         // Only split into multiple measures if BOTH the end timestamp AND actual note/rest
-        // durations in at least one staff genuinely exceed a single bar (> 1.33x expected_ticks).
-        // This prevents a single 4/4 bar with spurious `<forward>` gaps from being split in two!
-        let mut dur_by_voice: HashMap<(u8, u8), i64> = HashMap::new();
+        // durations in a single non-overlapping voice track genuinely exceed a single bar
+        // (> 1.33x expected_ticks). Partition per staff into greedy non-overlapping interval
+        // tracks so a 2/4 bar with RH 8ths (8 ticks) + RH 16ths (8 ticks) has max_real_dur = 8,
+        // NOT 16, and is NEVER falsely split in two!
+        let mut by_staff_tmp: BTreeMap<u8, Vec<&TimedChordEvent>> = BTreeMap::new();
         for e in &remaining {
-            *dur_by_voice.entry((e.staff, e.voice)).or_insert(0) += e.dur;
+            by_staff_tmp.entry(e.staff).or_default().push(e);
         }
-        let max_real_dur = dur_by_voice.values().copied().max().unwrap_or(0);
+        let mut max_real_dur: i64 = 0;
+        for mut st_evs in by_staff_tmp.into_values() {
+            st_evs.sort_by_key(|e| (e.start, std::cmp::Reverse(e.dur)));
+            let mut track_ends: Vec<i64> = Vec::new();
+            let mut track_durs: Vec<i64> = Vec::new();
+            for e in st_evs {
+                if let Some(ti) = track_ends.iter().position(|&end| end <= e.start) {
+                    track_ends[ti] = e.start + e.dur;
+                    track_durs[ti] += e.dur;
+                } else {
+                    track_ends.push(e.start + e.dur);
+                    track_durs.push(e.dur);
+                }
+            }
+            if let Some(&m) = track_durs.iter().max() {
+                max_real_dur = max_real_dur.max(m);
+            }
+        }
         if max_end <= expected_ticks + (expected_ticks / 3)
             || max_real_dur <= expected_ticks + (expected_ticks / 3)
         {
@@ -1336,7 +1395,39 @@ fn finalize_measure(
         let mut by_voice: BTreeMap<(u8, u8), Vec<TimedChordEvent>> = BTreeMap::new();
 
         for (staff, mut staff_events) in by_staff {
-            staff_events.sort_by_key(|e| (e.start, e.dur));
+            let max_pitch_key = |ev: &TimedChordEvent| -> i32 {
+                ev.notes
+                    .iter()
+                    .filter_map(|n| n.pitch)
+                    .map(|(step, alter, oct)| {
+                        let semi = match step {
+                            'C' => 0,
+                            'D' => 2,
+                            'E' => 4,
+                            'F' => 5,
+                            'G' => 7,
+                            'A' => 9,
+                            'B' => 11,
+                            _ => 0,
+                        };
+                        (oct as i32) * 12 + semi + (alter as i32)
+                    })
+                    .max()
+                    .unwrap_or(-1)
+            };
+            staff_events.sort_by_key(|e| {
+                let prefers_second = e
+                    .notes
+                    .first()
+                    .map(|n| n.position.ends_with('2'))
+                    .unwrap_or(false);
+                (
+                    e.start,
+                    prefers_second,
+                    std::cmp::Reverse(e.dur),
+                    std::cmp::Reverse(max_pitch_key(e)),
+                )
+            });
             let mut active: Vec<(i64, u8)> = Vec::new();
             for mut ev in staff_events {
                 active.retain(|&(end, _)| end > ev.start);
@@ -2717,6 +2808,61 @@ fn build_part_measures(
     let mut clock = GroupClock::new();
     let mut rest_measures: u32 = 0;
 
+    // Precompute per-group full-bar secondary position sets (so a missed `chord` token
+    // on a full 2nd RH voice like `upper2` 16ths beneath `upper` 8ths rewinds back to t = 0!)
+    let mut full_positions_by_group: Vec<HashSet<String>> = vec![HashSet::new(); groups.len()];
+    {
+        let mut m_start = 0usize;
+        for gi in 0..=groups.len() {
+            let is_end = gi == groups.len()
+                || groups[gi].is_barline()
+                || groups[gi]
+                    .symbols
+                    .first()
+                    .map(|s| s.rhythm == "newline")
+                    .unwrap_or(false);
+            if is_end {
+                if gi > m_start {
+                    let mut pos_durs: HashMap<String, Rational> = HashMap::new();
+                    for g in &groups[m_start..gi] {
+                        let mut shortest_by_pos: HashMap<&str, Rational> = HashMap::new();
+                        for s in &g.symbols {
+                            if s.is_note_or_rest() {
+                                let d = s.get_duration().fraction;
+                                if d.is_positive() {
+                                    shortest_by_pos
+                                        .entry(s.position.as_str())
+                                        .and_modify(|cur| {
+                                            if d < *cur {
+                                                *cur = d;
+                                            }
+                                        })
+                                        .or_insert(d);
+                                }
+                            }
+                        }
+                        for (pos, d) in shortest_by_pos {
+                            let entry = pos_durs.entry(pos.to_string()).or_insert(Rational::ZERO);
+                            *entry = entry.add(d);
+                        }
+                    }
+                    let max_pos_dur = pos_durs.values().copied().max().unwrap_or(Rational::ZERO);
+                    if max_pos_dur.is_positive() {
+                        let full_set: HashSet<String> = pos_durs
+                            .into_iter()
+                            .filter(|(_, d)| d.mul(Rational::new(4, 3)) >= max_pos_dur)
+                            .map(|(p, _)| p)
+                            .collect();
+                        for k in m_start..gi {
+                            full_positions_by_group[k] = full_set.clone();
+                        }
+                    }
+                }
+                m_start = gi + 1;
+            }
+        }
+    }
+
     // Volta (1. / 2. ending) tracking matching homr/music_xml_generator.py
     let mut volta_number: u32 = 1;
     let mut last_volta_measure: isize = -10;
@@ -2846,8 +2992,11 @@ fn build_part_measures(
                 last_attr_idx = Some(idx);
             } else {
                 let staff_positions = group.into_positions();
-                let gap = clock.wait_for_voices(group);
-                if gap.is_positive() {
+                let (gap, back) =
+                    clock.sync_for_group(group, &full_positions_by_group[group_idx]);
+                if back.is_positive() {
+                    cur.push(MeasureItem::Backup(back.mul_int(division).max(1)));
+                } else if gap.is_positive() {
                     cur.push(MeasureItem::Forward(gap.mul_int(division).max(1)));
                 }
                 let advance = clock.advance(group);

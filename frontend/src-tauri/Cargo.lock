@@ -2062,7 +2062,7 @@ dependencies = [
 
 [[package]]
 name = "musiscan"
-version = "0.9.26"
+version = "0.9.27"
 dependencies = [
  "base64 0.22.1",
  "image",

@@ -72,6 +72,7 @@ export interface SmartInsertOptions {
   dotted?: boolean;
   dots?: EditorDots;
   isRest: boolean;
+  isGrace?: boolean;
   isTriplet?: boolean;
   /** Inserts as a <chord/> note stacked onto the chord group containing this XML noteIndex. */
   chordTargetNoteIndex?: number;
@@ -572,6 +573,7 @@ function buildNoteElement(
     dots: EditorDots;
     isRest: boolean;
     isChord?: boolean;
+    isGrace?: boolean;
     isTriplet?: boolean;
     /** When provided, overrides the `<accidental>` tag derived from `opts.alter`. */
     explicitAccidentalTag?: string | null;
@@ -581,6 +583,11 @@ function buildNoteElement(
   }
 ): Element {
   const note = doc.createElement('note');
+  if (opts.isGrace && !opts.isRest) {
+    const graceEl = doc.createElement('grace');
+    graceEl.setAttribute('slash', 'yes');
+    note.appendChild(graceEl);
+  }
   if (opts.isChord && !opts.isRest) {
     note.appendChild(doc.createElement('chord'));
   }
@@ -596,12 +603,14 @@ function buildNoteElement(
     note.appendChild(pitch);
   }
 
-  const durTicks =
-    typeof opts.durationTicksOverride === 'number'
-      ? Math.max(1, Math.round(opts.durationTicksOverride))
-      : computeTicks(divisions, opts.durationType, opts.dots, !!opts.isTriplet);
-  note.appendChild(createTextEl(doc, 'duration', String(durTicks)));
-  if (!opts.isRest && opts.tieTypes && opts.tieTypes.length > 0) {
+  if (!opts.isGrace) {
+    const durTicks =
+      typeof opts.durationTicksOverride === 'number'
+        ? Math.max(1, Math.round(opts.durationTicksOverride))
+        : computeTicks(divisions, opts.durationType, opts.dots, !!opts.isTriplet);
+    note.appendChild(createTextEl(doc, 'duration', String(durTicks)));
+  }
+  if (!opts.isRest && !opts.isGrace && opts.tieTypes && opts.tieTypes.length > 0) {
     for (const tt of opts.tieTypes) {
       const tieEl = doc.createElement('tie');
       tieEl.setAttribute('type', tt);
@@ -609,9 +618,14 @@ function buildNoteElement(
     }
   }
   note.appendChild(createTextEl(doc, 'voice', opts.voice));
-  note.appendChild(createTextEl(doc, 'type', opts.durationType));
-  for (let d = 0; d < opts.dots; d++) {
-    note.appendChild(doc.createElement('dot'));
+  note.appendChild(createTextEl(doc, 'type', opts.isGrace ? (opts.durationType || 'eighth') : opts.durationType));
+  if (opts.isGrace) {
+    note.appendChild(createTextEl(doc, 'stem', 'up'));
+  }
+  if (!opts.isGrace) {
+    for (let d = 0; d < opts.dots; d++) {
+      note.appendChild(doc.createElement('dot'));
+    }
   }
   const accTag = opts.isRest
     ? null
@@ -1354,13 +1368,41 @@ function normalizeVoiceRhythmInMeasureDoc(
     }
   }
 
-  // Sync grand-staff <backup><duration> to barTicks
+  // Sync grand-staff <backup><duration> safely without clobbering valid partial polyphonic backups
   if (stavesCount > 1) {
+    let segTicks = 0;
+    let sawEditedVoice = false;
     for (const child of Array.from(measureEl.children)) {
-      if (child.tagName === 'backup') {
+      if (child.tagName === 'note') {
+        const isCh = Array.from(child.children).some((c) => c.tagName === 'chord');
+        const isGr = child.getElementsByTagName('grace').length > 0;
+        if (!isCh && !isGr) {
+          segTicks += Math.max(
+            0,
+            parseInt(child.getElementsByTagName('duration')[0]?.textContent || '0', 10) || 0
+          );
+        }
+        if (getNoteStaff(child) === staff && getNoteVoice(child, staff) === voice) {
+          sawEditedVoice = true;
+        }
+      } else if (child.tagName === 'forward') {
+        segTicks += Math.max(
+          0,
+          parseInt(child.getElementsByTagName('duration')[0]?.textContent || '0', 10) || 0
+        );
+      } else if (child.tagName === 'backup') {
         const dEl = child.getElementsByTagName('duration')[0];
-        if (dEl) dEl.textContent = String(barTicks);
-        else child.appendChild(createTextEl(doc, 'duration', String(barTicks)));
+        const curVal = parseInt(dEl?.textContent || '0', 10) || 0;
+        const maxBack = Math.max(1, segTicks > 0 ? segTicks : barTicks);
+        if (curVal <= 0 || curVal > maxBack || (sawEditedVoice && segTicks === barTicks)) {
+          const nextVal = sawEditedVoice && segTicks === barTicks ? barTicks : maxBack;
+          if (dEl) dEl.textContent = String(nextVal);
+          else child.appendChild(createTextEl(doc, 'duration', String(nextVal)));
+          segTicks = Math.max(0, segTicks - nextVal);
+        } else {
+          segTicks = Math.max(0, segTicks - curVal);
+        }
+        sawEditedVoice = false;
       }
     }
   }
@@ -1623,13 +1665,46 @@ function insertSingleNoteIntoMeasureDoc(
     else measureEl.appendChild(backupEl);
   }
 
+  // 0-tick Grace Note (acciaccatura) insertion — splices into ANY measure without consuming bar capacity!
+  if (opts.isGrace && !opts.isRest) {
+    const upperStep = opts.step.toUpperCase();
+    const beforeNoteIndex = explicitTargetEl ? directNotes.indexOf(explicitTargetEl) : directNotes.length;
+    const smartPitch = resolveSmartNotePitchAlter(
+      doc,
+      measureNumber,
+      upperStep,
+      opts.octave,
+      opts.staff,
+      opts.alter,
+      beforeNoteIndex
+    );
+    const graceEl = buildNoteElement(doc, divisions, {
+      staff: opts.staff,
+      voice,
+      step: upperStep,
+      octave: opts.octave,
+      alter: (smartPitch.soundingAlter === 0 ? null : smartPitch.soundingAlter) as EditorAccidental,
+      explicitAccidentalTag: smartPitch.accidentalTag,
+      durationType: opts.durationType || 'eighth',
+      dots: 0,
+      isRest: false,
+      isChord: false,
+      isGrace: true,
+    });
+    const anchor = explicitTargetEl || findStaffAppendAnchor(measureEl, opts.staff);
+    if (anchor) measureEl.insertBefore(graceEl, anchor);
+    else measureEl.appendChild(graceEl);
+    ensureTrailingBlankMeasuresDoc(doc, measureNumber, 2);
+    return true;
+  }
+
   const newTicks = computeTicks(divisions, opts.durationType, dots, !!opts.isTriplet);
 
-  // TRUE NON-SEQUENTIAL REST REPLACEMENT:
-  // If the user explicitly targets an existing rest (leading, interior, or trailing) — or writes
-  // at a beat offset that falls inside an existing rest span — replace THAT rest span in-place
-  // instead of checking total measure capacity and accidentally overflowing into measureNumber + 1!
-  if (!opts.isRest) {
+  // TRUE NON-SEQUENTIAL REST REPLACEMENT (supports both pitched notes AND explicit rests!):
+  // When the user explicitly targets an existing pitched note (`!opts.isRest && explicitTargetEl && !isRest`),
+  // skip rest redirection so the splice-in logic below inserts strictly before that pitched note.
+  const explicitTargetsPitched = !opts.isRest && explicitTargetEl !== null && !isRestNoteEl(explicitTargetEl);
+  if (!explicitTargetsPitched) {
     interface VoiceTimelineSlot {
       el: Element;
       indexInDirect: number;
@@ -1687,7 +1762,6 @@ function insertSingleNoteIntoMeasureDoc(
           typeof opts.targetBeatOffset === 'number' && Number.isFinite(opts.targetBeatOffset)
             ? Math.max(spanStart, Math.min(spanStart + spanTicks - 1, Math.round(opts.targetBeatOffset * divisions)))
             : spanStart;
-        // Slide slightly left when a note (e.g. half note) is placed partway into a matching half rest
         if (newTicks > spanStart + spanTicks - insStart && insStart > spanStart && newTicks <= spanTicks) {
           insStart = spanStart + spanTicks - newTicks;
         }
@@ -1697,15 +1771,17 @@ function insertSingleNoteIntoMeasureDoc(
         const afterGap = Math.max(0, availFromIns - effNoteTicks);
         const upperStep = opts.step.toUpperCase();
         const beforeNoteIndex = consumed[0].indexInDirect;
-        const smartPitch = resolveSmartNotePitchAlter(
-          doc,
-          measureNumber,
-          upperStep,
-          opts.octave,
-          opts.staff,
-          opts.alter,
-          beforeNoteIndex
-        );
+        const smartPitch = opts.isRest
+          ? { soundingAlter: 0, accidentalTag: null }
+          : resolveSmartNotePitchAlter(
+              doc,
+              measureNumber,
+              upperStep,
+              opts.octave,
+              opts.staff,
+              opts.alter,
+              beforeNoteIndex
+            );
         const anchorEl = consumed[0].el;
 
         if (beforeGap > 0) {
@@ -1733,7 +1809,7 @@ function insertSingleNoteIntoMeasureDoc(
             explicitAccidentalTag: smartPitch.accidentalTag,
             durationType: opts.durationType,
             dots,
-            isRest: false,
+            isRest: opts.isRest,
             isChord: false,
             isTriplet: opts.isTriplet,
           });
@@ -1742,8 +1818,10 @@ function insertSingleNoteIntoMeasureDoc(
           const segs = decomposeTicksToStandardDurations(divisions, effNoteTicks);
           segs.forEach((seg, idx) => {
             const ties: Array<'start' | 'stop'> = [];
-            if (idx > 0) ties.push('stop');
-            if (idx < segs.length - 1) ties.push('start');
+            if (!opts.isRest) {
+              if (idx > 0) ties.push('stop');
+              if (idx < segs.length - 1) ties.push('start');
+            }
             const segEl = buildNoteElement(doc, divisions, {
               staff: opts.staff,
               voice,
@@ -1754,7 +1832,7 @@ function insertSingleNoteIntoMeasureDoc(
               durationType: seg.type,
               dots: seg.dots,
               durationTicksOverride: seg.ticks,
-              isRest: false,
+              isRest: opts.isRest,
               isChord: false,
               tieTypes: ties,
             });
@@ -1788,6 +1866,65 @@ function insertSingleNoteIntoMeasureDoc(
   }
 
   const capacity = getMeasureRemainingTicksDoc(doc, measureNumber, opts.staff, voice);
+
+  // TRUE SPLICE-IN ("Hineinflicken") inside a full measure: if the user explicitly inserts a
+  // shorter note before an existing pitched note and the adjacent note is strictly longer,
+  // subdivide that neighbor column so the new note fits cleanly without overflowing the bar!
+  if (explicitTargetsPitched && capacity.remainingTicks < newTicks && explicitTargetEl) {
+    const targetIdxInDirect = directNotes.indexOf(explicitTargetEl);
+    const targetGroup = getChordGroupElements(directNotes, targetIdxInDirect);
+    const targetRootEl = targetGroup.elements[0] || explicitTargetEl;
+    const sameVoiceNotes = directNotes.filter(
+      (n) =>
+        getNoteStaff(n) === opts.staff &&
+        getNoteVoice(n, opts.staff) === voice &&
+        !isChordNoteEl(n) &&
+        n.getElementsByTagName('grace').length === 0
+    );
+    const targetPos = sameVoiceNotes.indexOf(targetRootEl);
+    const prevEl = targetPos > 0 ? sameVoiceNotes[targetPos - 1] : null;
+    const candidateEl =
+      prevEl && !isRestNoteEl(prevEl)
+        ? prevEl
+        : !isRestNoteEl(targetRootEl)
+          ? targetRootEl
+          : null;
+    if (candidateEl) {
+      const candGroup = getChordGroupElements(directNotes, directNotes.indexOf(candidateEl));
+      const candTicks =
+        parseInt(candGroup.elements[0].getElementsByTagName('duration')[0]?.textContent || '0', 10) || 0;
+      if (candTicks > newTicks) {
+        const upperStep = opts.step.toUpperCase();
+        setColumnTicks(doc, candGroup.elements, divisions, candTicks - newTicks);
+        const smartPitch = resolveSmartNotePitchAlter(
+          doc,
+          measureNumber,
+          upperStep,
+          opts.octave,
+          opts.staff,
+          opts.alter,
+          targetGroup.rootIndex >= 0 ? targetGroup.rootIndex : targetIdxInDirect
+        );
+        const newEl = buildNoteElement(doc, divisions, {
+          staff: opts.staff,
+          voice,
+          step: upperStep,
+          octave: opts.octave,
+          alter: (smartPitch.soundingAlter === 0 ? null : smartPitch.soundingAlter) as EditorAccidental,
+          explicitAccidentalTag: smartPitch.accidentalTag,
+          durationType: opts.durationType,
+          dots,
+          isRest: false,
+          isChord: false,
+          isTriplet: opts.isTriplet,
+        });
+        measureEl.insertBefore(newEl, targetRootEl);
+        normalizeVoiceRhythmInMeasureDoc(doc, measureEl, measureNumber, opts.staff, voice);
+        ensureTrailingBlankMeasuresDoc(doc, measureNumber, 2);
+        return true;
+      }
+    }
+  }
 
   // Measure full -> automatically overflow into measureNumber + 1 (auto-appending if last)
   if (capacity.usedTicks >= capacity.barTicks) {
@@ -4656,6 +4793,46 @@ export function repairBrokenMusicXmlDoc(doc: Document): boolean {
       const { divisions, barTicks, stavesCount } = getMeasureTimeInfoDoc(doc, measureNumber, part);
 
       const children = Array.from(measureEl.children);
+
+      // Pre-pass: self-heal polyphonic voice segments where spurious `<forward>` gaps push
+      // a segment whose actual note/rest durations already fill `barTicks` past the barline.
+      {
+        const segs: Array<{ notesDur: number; forwards: Array<{ el: Element; dur: number }>; trailingBackup: Element | null }> = [];
+        let curSeg = { notesDur: 0, forwards: [] as Array<{ el: Element; dur: number }>, trailingBackup: null as Element | null };
+        for (const ch of children) {
+          if (ch.tagName === 'note') {
+            const isCh = Array.from(ch.children).some((c) => c.tagName === 'chord');
+            const isGr = ch.getElementsByTagName('grace').length > 0;
+            if (!isCh && !isGr) {
+              curSeg.notesDur += Math.max(0, parseInt(ch.getElementsByTagName('duration')[0]?.textContent || '0', 10) || 0);
+            }
+          } else if (ch.tagName === 'forward') {
+            const d = Math.max(0, parseInt(ch.getElementsByTagName('duration')[0]?.textContent || '0', 10) || 0);
+            curSeg.forwards.push({ el: ch, dur: d });
+          } else if (ch.tagName === 'backup') {
+            curSeg.trailingBackup = ch;
+            segs.push(curSeg);
+            curSeg = { notesDur: 0, forwards: [], trailingBackup: null };
+          }
+        }
+        segs.push(curSeg);
+        for (const seg of segs) {
+          const fwdSum = seg.forwards.reduce((a, f) => a + f.dur, 0);
+          if (fwdSum > 0 && seg.notesDur >= barTicks && seg.notesDur + fwdSum > barTicks) {
+            for (const f of seg.forwards) {
+              if (f.el.parentNode === measureEl) measureEl.removeChild(f.el);
+            }
+            if (seg.trailingBackup) {
+              const dEl = seg.trailingBackup.getElementsByTagName('duration')[0];
+              if (dEl) dEl.textContent = String(barTicks);
+              else seg.trailingBackup.appendChild(createTextEl(doc, 'duration', String(barTicks)));
+            }
+            modified = true;
+          }
+        }
+      }
+
+      const activeChildren = Array.from(measureEl.children);
       const seenBySv = new Map<string, boolean>();
       const prevWasRestBySv = new Map<string, boolean>();
       const staffHasAnyNote = new Set<number>();
@@ -4663,7 +4840,7 @@ export function repairBrokenMusicXmlDoc(doc: Document): boolean {
       let prevNoteStaff: number | null = null;
       let prevNoteVoice: string | null = null;
 
-      for (const ch of children) {
+      for (const ch of activeChildren) {
         if (ch.tagName === 'forward') {
           const dEl = ch.getElementsByTagName('duration')[0];
           let val = dEl ? parseInt(dEl.textContent || '', 10) : NaN;
@@ -4680,21 +4857,20 @@ export function repairBrokenMusicXmlDoc(doc: Document): boolean {
           const dEl = ch.getElementsByTagName('duration')[0];
           const val = dEl ? parseInt(dEl.textContent || '', 10) : NaN;
           let effVal = val;
-          if (
+          const invalidBackup =
             !Number.isFinite(val) ||
             val <= 0 ||
-            (stavesCount > 1 && curStreamTicks > 0 && val !== curStreamTicks && val !== barTicks)
-          ) {
+            (curStreamTicks === 0 ? val > barTicks : val > Math.max(curStreamTicks, barTicks));
+          if (invalidBackup) {
             effVal = Math.max(1, curStreamTicks > 0 ? curStreamTicks : barTicks);
             if (dEl) dEl.textContent = String(effVal);
             else ch.appendChild(createTextEl(doc, 'duration', String(effVal)));
             modified = true;
           }
           curStreamTicks = Math.max(0, curStreamTicks - effVal);
-          if (curStreamTicks === 0) {
-            prevNoteStaff = null;
-            prevNoteVoice = null;
-          }
+          // Always reset prevNoteStaff/Voice after ANY <backup> (including valid partial backups!)
+          prevNoteStaff = null;
+          prevNoteVoice = null;
           continue;
         }
         if (ch.tagName !== 'note') continue;

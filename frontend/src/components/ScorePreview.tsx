@@ -118,6 +118,13 @@ import { ColorDotPickerButton } from './ChromaticWheel';
 import { NotationEditorBar } from './NotationEditorBar';
 import { ScoreEditorCanvasOverlay, type EditorCursorTarget } from './ScoreEditorCanvasOverlay';
 import {
+  resolveDragSnap,
+  setToolbarChromeHidden,
+  ToolbarSnapPreview,
+  useToolbarDock,
+  type SnapTarget,
+} from '../utils/toolbarDockRegistry';
+import {
   GM_PROGRAM_BY_INSTRUMENT,
   loadMidiBindings,
   loadMidiPortSelection,
@@ -552,6 +559,9 @@ export function parseMusicXmlForPlayback(
 
       let divisions = 1;
       let measureStartBeat = 0;
+      let currentBeats = 4;
+      let currentBeatType = 4;
+      let hasActiveTimeSig = false;
 
       for (let mIdx = 0; mIdx < measures.length; mIdx++) {
         const m = measures[mIdx];
@@ -561,6 +571,18 @@ export function parseMusicXmlForPlayback(
           const d = parseInt(divNode.textContent.trim(), 10);
           if (d > 0) divisions = d;
         }
+        const attrTimeNode = m.getElementsByTagName('time')[0];
+        if (attrTimeNode) {
+          const tb = parseInt(attrTimeNode.getElementsByTagName('beats')[0]?.textContent?.trim() || '', 10);
+          const tbt = parseInt(attrTimeNode.getElementsByTagName('beat-type')[0]?.textContent?.trim() || '', 10);
+          if (tb > 0 && tbt > 0) {
+            currentBeats = tb;
+            currentBeatType = tbt;
+            hasActiveTimeSig = true;
+          }
+        }
+        const expectedMeasureBeats = currentBeats * (4 / Math.max(1, currentBeatType));
+        const measureEventStartIdx = rawEvents.length;
         let cursorDiv = 0;
         let maxCursorDivInMeasure = 0;
         let prevChordBeat = measureStartBeat;
@@ -655,7 +677,27 @@ export function parseMusicXmlForPlayback(
             if (cursorDiv > maxCursorDivInMeasure) maxCursorDivInMeasure = cursorDiv;
           }
         }
-        const mDurBeats = maxCursorDivInMeasure > 0 ? maxCursorDivInMeasure / Math.max(1, divisions) : 4;
+        let mDurBeats = maxCursorDivInMeasure > 0 ? maxCursorDivInMeasure / Math.max(1, divisions) : expectedMeasureBeats;
+        // Guard against imperfect polyphonic scan measures (e.g. RH 8th + 16th bars) dragging subsequent measures off-beat
+        if (
+          hasActiveTimeSig &&
+          mIdx > 0 &&
+          expectedMeasureBeats > 0 &&
+          mDurBeats > expectedMeasureBeats &&
+          mDurBeats <= expectedMeasureBeats * 1.45
+        ) {
+          mDurBeats = expectedMeasureBeats;
+          const barEndBeat = measureStartBeat + mDurBeats;
+          for (let ei = measureEventStartIdx; ei < rawEvents.length; ei++) {
+            const ev = rawEvents[ei];
+            if (ev.beat >= barEndBeat) {
+              ev.beat = Math.max(measureStartBeat, barEndBeat - 0.125);
+            }
+            if (ev.note && ev.beat + ev.note.durationBeats > barEndBeat) {
+              ev.note.durationBeats = Math.max(0.125, barEndBeat - ev.beat);
+            }
+          }
+        }
         if (measureHarmonies.length > 0) {
           const accKey = 999;
           if (!tracks.some((tr) => tr.staffKey === accKey)) {
@@ -890,6 +932,23 @@ export const ScorePreview: React.FC<ScorePreviewProps> = ({
   const [editorVoiceLayer, setEditorVoiceLayer] = useState<1 | 2>(1);
   const [copiedMeasureXml, setCopiedMeasureXml] = useState<string | null>(null);
   const [chordStripOpen, setChordStripOpen] = useState(false);
+  const {
+    dockState: chordDockState,
+    style: chordDockStyle,
+    observeElement: observeChordStrip,
+    setFloatingPos: setChordFloatingPos,
+    commitSnap: commitChordSnap,
+    setSnapPreview: setChordSnapPreview,
+  } = useToolbarDock('editor-chord', editorActive && chordStripOpen);
+  const chordStripRef = useRef<HTMLDivElement | null>(null);
+  const chordStripDragRef = useRef<{
+    pointerId: number;
+    startX: number;
+    startY: number;
+    origX: number;
+    origY: number;
+    pendingSnap: SnapTarget | null;
+  } | null>(null);
   const [chordBeatOffset, setChordBeatOffset] = useState(0);
   const [chordRoot, setChordRoot] = useState('C');
   const [chordAcc, setChordAcc] = useState<'' | '#' | 'b'>('');
@@ -900,7 +959,48 @@ export const ScorePreview: React.FC<ScorePreviewProps> = ({
   const [chordBassAcc, setChordBassAcc] = useState<'' | '#' | 'b'>('');
   const [chordDraft, setChordDraft] = useState('C');
   const [lyricStripOpen, setLyricStripOpen] = useState(false);
+  const {
+    dockState: lyricDockState,
+    style: lyricDockStyle,
+    observeElement: observeLyricStrip,
+    setFloatingPos: setLyricFloatingPos,
+    commitSnap: commitLyricSnap,
+    setSnapPreview: setLyricSnapPreview,
+  } = useToolbarDock('editor-lyric', editorActive && lyricStripOpen);
+  const lyricStripRef = useRef<HTMLDivElement | null>(null);
+  const lyricStripDragRef = useRef<{
+    pointerId: number;
+    startX: number;
+    startY: number;
+    origX: number;
+    origY: number;
+    pendingSnap: SnapTarget | null;
+  } | null>(null);
   const [lyricVerse, setLyricVerse] = useState(1);
+
+  useEffect(() => {
+    setToolbarChromeHidden(chromeHidden);
+  }, [chromeHidden]);
+
+  useEffect(() => {
+    const el = chordStripRef.current;
+    if (!el || !editorActive || !chordStripOpen) return;
+    observeChordStrip(el);
+    if (typeof ResizeObserver === 'undefined') return;
+    const ro = new ResizeObserver(() => observeChordStrip(el));
+    ro.observe(el);
+    return () => ro.disconnect();
+  }, [chordStripOpen, editorActive, observeChordStrip]);
+
+  useEffect(() => {
+    const el = lyricStripRef.current;
+    if (!el || !editorActive || !lyricStripOpen) return;
+    observeLyricStrip(el);
+    if (typeof ResizeObserver === 'undefined') return;
+    const ro = new ResizeObserver(() => observeLyricStrip(el));
+    ro.observe(el);
+    return () => ro.disconnect();
+  }, [editorActive, lyricStripOpen, observeLyricStrip]);
   const [lyricDraft, setLyricDraft] = useState('');
   const [showGuitarDiagrams, setShowGuitarDiagrams] = useState(false);
   const [guitarCapo, setGuitarCapo] = useState(initialCapo ?? 0);
@@ -1769,7 +1869,7 @@ export const ScorePreview: React.FC<ScorePreviewProps> = ({
     };
   }, [stopPlayback, stopTuner]);
 
-  /** Extract playback steps from OSMD, properly supporting musical repeats! */
+  /** Extract playback steps from OSMD, properly supporting musical repeats & polyphonic 8th+16th voices! */
   const extractStepsFromOsmd = (osmd: OpenSheetMusicDisplay) => {
     const steps: PlaybackStep[] = [];
     const cursor = osmd.cursor;
@@ -1786,15 +1886,28 @@ export const ScorePreview: React.FC<ScorePreviewProps> = ({
 
     while (!cursor.Iterator.EndReached && guard < 12000) {
       guard++;
-      const rawBeat = cursor.Iterator.currentTimeStamp.RealValue * 4;
-      const measureNumber = (cursor.Iterator.CurrentMeasureIndex ?? 0) + 1;
+      const iter = cursor.Iterator as unknown as {
+        currentTimeStamp: { RealValue: number };
+        CurrentMeasureIndex?: number;
+        CurrentRelativeInMeasureTimestamp?: { RealValue: number };
+        JumpOccurred?: boolean;
+      };
+      const rawBeat = iter.currentTimeStamp.RealValue * 4;
+      const measureNumber = (iter.CurrentMeasureIndex ?? 0) + 1;
       if (measureNumber > maxMeasure) maxMeasure = measureNumber;
 
+      let sameSpotNoJump = false;
       if (prevRawBeat !== null) {
         const diff = rawBeat - prevRawBeat;
-        const skippedMeasures =
-          prevMeasureNumber !== null && measureNumber > prevMeasureNumber + 1;
-        if (diff > 0.0001 && !skippedMeasures) {
+        const jumped =
+          Boolean(iter.JumpOccurred) ||
+          diff < -0.0001 ||
+          (prevMeasureNumber !== null &&
+            (measureNumber < prevMeasureNumber || measureNumber > prevMeasureNumber + 1));
+        if (!jumped && Math.abs(diff) <= 0.0001) {
+          // Grace note / ornament / simultaneous stop inside the same measure — keep cumBeat steady!
+          sameSpotNoJump = true;
+        } else if (diff > 0.0001 && !jumped) {
           cumBeat += diff;
           lastAdvance = diff;
         } else {
@@ -1806,40 +1919,66 @@ export const ScorePreview: React.FC<ScorePreviewProps> = ({
       prevRawBeat = rawBeat;
       prevMeasureNumber = measureNumber;
 
-      const notesUnder = cursor.NotesUnderCursor();
+      const curRelTs = iter.CurrentRelativeInMeasureTimestamp?.RealValue;
+      const voiceEntries = cursor.VoicesUnderCursor();
       const stepNotes: StepNote[] = [];
 
-      for (const n of notesUnder) {
-        if (n.isRest()) continue;
-        if (n.NoteTie && n.NoteTie.StartNote !== n) continue;
-
-        const midi = n.halfTone + 12;
-        if (midi < 21 || midi > 108) continue;
-
-        let durBeats = n.Length.RealValue * 4;
-        if (n.NoteTie && n.NoteTie.Notes?.length > 1) {
-          durBeats = n.NoteTie.Notes.reduce((acc, tn) => acc + tn.Length.RealValue * 4, 0);
+      for (const ve of voiceEntries) {
+        const veAny = ve as unknown as {
+          IsGrace?: boolean;
+          Timestamp?: { RealValue: number };
+          Notes?: typeof ve.Notes;
+        };
+        // Only trigger notes whose VoiceEntry actually starts at this exact timestamp
+        // so sustaining 8th notes in Voice 1 are NEVER re-triggered on intermediate 16th steps of Voice 2!
+        if (
+          !veAny.IsGrace &&
+          typeof curRelTs === 'number' &&
+          typeof veAny.Timestamp?.RealValue === 'number' &&
+          Math.abs(veAny.Timestamp.RealValue - curRelTs) > 0.00015
+        ) {
+          continue;
         }
-        durBeats = Math.max(0.15, durBeats);
-        if (cumBeat + durBeats > maxBeats) {
-          maxBeats = cumBeat + durBeats;
+        for (const n of ve.Notes ?? []) {
+          if (n.isRest()) continue;
+          if (n.NoteTie && n.NoteTie.StartNote !== n) continue;
+
+          const midi = n.halfTone + 12;
+          if (midi < 21 || midi > 108) continue;
+
+          let durBeats = n.Length.RealValue * 4;
+          if (n.NoteTie && n.NoteTie.Notes?.length > 1) {
+            durBeats = n.NoteTie.Notes.reduce((acc, tn) => acc + tn.Length.RealValue * 4, 0);
+          }
+          durBeats = Math.max(0.15, durBeats);
+          if (cumBeat + durBeats > maxBeats) {
+            maxBeats = cumBeat + durBeats;
+          }
+          stepNotes.push({
+            midi,
+            durationBeats: durBeats,
+            velocity: 90,
+            staffKey: n.ParentStaff?.idInMusicSheet ?? 0,
+          });
         }
-        stepNotes.push({
-          midi,
-          durationBeats: durBeats,
-          velocity: 90,
-          staffKey: n.ParentStaff?.idInMusicSheet ?? 0,
-        });
       }
 
       if (cumBeat > maxBeats) maxBeats = cumBeat + 0.5;
 
-      steps.push({
-        index: steps.length,
-        beat: cumBeat,
-        measureNumber,
-        notes: stepNotes,
-      });
+      if (
+        sameSpotNoJump &&
+        steps.length > 0 &&
+        steps[steps.length - 1].measureNumber === measureNumber
+      ) {
+        steps[steps.length - 1].notes.push(...stepNotes);
+      } else {
+        steps.push({
+          index: steps.length,
+          beat: cumBeat,
+          measureNumber,
+          notes: stepNotes,
+        });
+      }
       cursor.next();
     }
 
@@ -1998,6 +2137,73 @@ export const ScorePreview: React.FC<ScorePreviewProps> = ({
           containerEl.style.minWidth = `${containerEl.offsetWidth}px`;
         }
 
+        const applyOsmdSpacingRules = (
+          targetOsmd: OpenSheetMusicDisplay,
+          isEditor: boolean,
+          isLinear: boolean,
+          narrow: boolean
+        ) => {
+          targetOsmd.EngravingRules.AutoGenerateMultipleRestMeasuresFromRestMeasures = wantMultiRest;
+          targetOsmd.EngravingRules.RenderMultipleRestMeasures = wantMultiRest;
+          targetOsmd.EngravingRules.RenderSingleHorizontalStaffline = isLinear;
+          if (isEditor) {
+            targetOsmd.EngravingRules.CompactMode = false;
+            targetOsmd.EngravingRules.PageTopMargin = narrow ? 1.2 : 1.6;
+            targetOsmd.EngravingRules.PageLeftMargin = narrow ? 0.8 : 2.0;
+            targetOsmd.EngravingRules.PageRightMargin = narrow ? 0.8 : 2.0;
+            targetOsmd.EngravingRules.StaffDistance = narrow ? 7.2 : 8.0;
+            targetOsmd.EngravingRules.BetweenStaffDistance = narrow ? 6.0 : 6.8;
+            targetOsmd.EngravingRules.MinimumDistanceBetweenSystems = narrow ? 4.8 : 5.5;
+            targetOsmd.EngravingRules.MinSkyBottomDistBetweenSystems = narrow ? 3.6 : 4.4;
+            targetOsmd.EngravingRules.VoiceSpacingMultiplierVexflow = isLinear
+              ? narrow
+                ? 1.42
+                : 1.58
+              : narrow
+                ? 1.22
+                : 1.36;
+            targetOsmd.EngravingRules.VoiceSpacingAddendVexflow = isLinear
+              ? narrow
+                ? 9.5
+                : 12.5
+              : narrow
+                ? 6.0
+                : 8.0;
+            targetOsmd.EngravingRules.SoftmaxFactorVexFlow = 12;
+            targetOsmd.EngravingRules.MeasureLeftMargin = 1.5;
+            targetOsmd.EngravingRules.MeasureRightMargin = 2.2;
+            targetOsmd.EngravingRules.StretchLastSystemLine = false;
+          } else if (narrow) {
+            targetOsmd.EngravingRules.CompactMode = true;
+            targetOsmd.EngravingRules.PageTopMargin = 1.1;
+            targetOsmd.EngravingRules.PageLeftMargin = 0.6;
+            targetOsmd.EngravingRules.PageRightMargin = 0.6;
+            targetOsmd.EngravingRules.StaffDistance = 6.2;
+            targetOsmd.EngravingRules.BetweenStaffDistance = 5.0;
+            targetOsmd.EngravingRules.MinSkyBottomDistBetweenSystems = 3.2;
+            targetOsmd.EngravingRules.VoiceSpacingMultiplierVexflow = 0.76;
+            targetOsmd.EngravingRules.VoiceSpacingAddendVexflow = 2.0;
+            targetOsmd.EngravingRules.SoftmaxFactorVexFlow = 100;
+            targetOsmd.EngravingRules.MeasureLeftMargin = 0.8;
+            targetOsmd.EngravingRules.MeasureRightMargin = 0.8;
+            targetOsmd.EngravingRules.StretchLastSystemLine = false;
+          } else {
+            targetOsmd.EngravingRules.CompactMode = false;
+            targetOsmd.EngravingRules.PageTopMargin = 1.5;
+            targetOsmd.EngravingRules.PageLeftMargin = 2.2;
+            targetOsmd.EngravingRules.PageRightMargin = 2.2;
+            targetOsmd.EngravingRules.StaffDistance = 7.0;
+            targetOsmd.EngravingRules.BetweenStaffDistance = 6.0;
+            targetOsmd.EngravingRules.MinSkyBottomDistBetweenSystems = 4.2;
+            targetOsmd.EngravingRules.VoiceSpacingMultiplierVexflow = 1.0;
+            targetOsmd.EngravingRules.VoiceSpacingAddendVexflow = 3.0;
+            targetOsmd.EngravingRules.SoftmaxFactorVexFlow = 100;
+            targetOsmd.EngravingRules.MeasureLeftMargin = 0.8;
+            targetOsmd.EngravingRules.MeasureRightMargin = 0.8;
+            targetOsmd.EngravingRules.StretchLastSystemLine = false;
+          }
+        };
+
         let osmd = preservePlayback ? osmdRef.current : null;
         if (osmd && Boolean(osmd.EngravingRules.RenderSingleHorizontalStaffline) !== wantLinear) {
           osmd = null;
@@ -2007,9 +2213,7 @@ export const ScorePreview: React.FC<ScorePreviewProps> = ({
           if (osmd.cursor?.CursorOptions) {
             osmd.cursor.CursorOptions.follow = shouldFollow;
           }
-          osmd.EngravingRules.AutoGenerateMultipleRestMeasuresFromRestMeasures = wantMultiRest;
-          osmd.EngravingRules.RenderMultipleRestMeasures = wantMultiRest;
-          osmd.EngravingRules.RenderSingleHorizontalStaffline = wantLinear;
+          applyOsmdSpacingRules(osmd, editorActiveRef.current, wantLinear, isNarrowMobile);
           if (wantLinear) {
             try {
               osmd.clear();
@@ -2052,39 +2256,7 @@ export const ScorePreview: React.FC<ScorePreviewProps> = ({
           osmd.EngravingRules.DefaultFontFamily = 'Georgia, "Times New Roman", serif';
           osmd.EngravingRules.ChordSymbolTextHeight = 2.15;
           osmd.EngravingRules.ChordSymbolRelativeXOffset = -0.3;
-          osmd.EngravingRules.AutoGenerateMultipleRestMeasuresFromRestMeasures = wantMultiRest;
-          osmd.EngravingRules.RenderMultipleRestMeasures = wantMultiRest;
-          if (editorActiveRef.current) {
-            osmd.EngravingRules.PageTopMargin = isNarrowMobile ? 1.2 : 1.6;
-            osmd.EngravingRules.PageLeftMargin = isNarrowMobile ? 0.8 : 2.0;
-            osmd.EngravingRules.PageRightMargin = isNarrowMobile ? 0.8 : 2.0;
-            osmd.EngravingRules.StaffDistance = isNarrowMobile ? 7.0 : 7.8;
-            osmd.EngravingRules.BetweenStaffDistance = isNarrowMobile ? 5.8 : 6.6;
-            osmd.EngravingRules.MinimumDistanceBetweenSystems = isNarrowMobile ? 4.8 : 5.5;
-            osmd.EngravingRules.MinSkyBottomDistBetweenSystems = isNarrowMobile ? 3.6 : 4.4;
-            osmd.EngravingRules.VoiceSpacingMultiplierVexflow = isNarrowMobile ? 0.78 : 0.88;
-            osmd.EngravingRules.VoiceSpacingAddendVexflow = isNarrowMobile ? 2.4 : 3.2;
-            osmd.EngravingRules.StretchLastSystemLine = false;
-          } else if (isNarrowMobile) {
-            osmd.EngravingRules.CompactMode = true;
-            osmd.EngravingRules.PageTopMargin = 1.1;
-            osmd.EngravingRules.PageLeftMargin = 0.6;
-            osmd.EngravingRules.PageRightMargin = 0.6;
-            osmd.EngravingRules.StaffDistance = 6.2;
-            osmd.EngravingRules.BetweenStaffDistance = 5.0;
-            osmd.EngravingRules.MinSkyBottomDistBetweenSystems = 3.2;
-            osmd.EngravingRules.VoiceSpacingMultiplierVexflow = 0.74;
-            osmd.EngravingRules.VoiceSpacingAddendVexflow = 1.8;
-            osmd.EngravingRules.StretchLastSystemLine = false;
-          } else {
-            osmd.EngravingRules.PageTopMargin = 1.5;
-            osmd.EngravingRules.PageLeftMargin = 2.2;
-            osmd.EngravingRules.PageRightMargin = 2.2;
-            osmd.EngravingRules.StaffDistance = 7.0;
-            osmd.EngravingRules.BetweenStaffDistance = 6.0;
-            osmd.EngravingRules.MinSkyBottomDistBetweenSystems = 4.2;
-            osmd.EngravingRules.StretchLastSystemLine = false;
-          }
+          applyOsmdSpacingRules(osmd, editorActiveRef.current, wantLinear, isNarrowMobile);
           osmdRef.current = osmd;
         }
 
@@ -6656,18 +6828,64 @@ export const ScorePreview: React.FC<ScorePreviewProps> = ({
         />
       )}
 
-      {/* Floating Chord Symbol Strip (2-tap + OS handwriting text input + beat stepper) */}
+      {/* Floating Chord Symbol Strip (Drag & Snap + 2-tap + beat stepper) */}
       {editorActive && chordStripOpen && createPortal(
-        <div
-          className="floating-marker-overlay"
-          style={{ left: 16, bottom: 86, width: 'min(94vw, 480px)', zIndex: 1200, padding: 10 }}
-          role="dialog"
-          aria-label="Akkordsymbol eingeben"
-        >
-          <div className="row between" style={{ marginBottom: 6 }}>
-            <strong className="small">
-              Akkord · T.{editorTargetMeasure} · Schlag {chordBeatOffset + 1}
-            </strong>
+        <>
+          <ToolbarSnapPreview />
+          <div
+            ref={chordStripRef}
+            className="floating-marker-overlay"
+            style={{ ...chordDockStyle, width: 'min(94vw, 480px)', zIndex: 1200, padding: 10 }}
+            role="dialog"
+            aria-label="Akkordsymbol eingeben"
+          >
+            <div className="row between" style={{ marginBottom: 6 }}>
+              <div className="row gap-1" style={{ alignItems: 'center' }}>
+                <button
+                  type="button"
+                  className="ned-chip"
+                  style={{ cursor: 'grab', touchAction: 'none', padding: '2px 5px' }}
+                  title="Ziehen & an Rand / andere Leiste andocken"
+                  onPointerDown={(ev) => {
+                    ev.stopPropagation();
+                    ev.currentTarget.setPointerCapture(ev.pointerId);
+                    const rect = chordStripRef.current?.getBoundingClientRect();
+                    const origX = rect ? rect.left : chordDockState.floatX;
+                    const origY = rect ? rect.top : chordDockState.floatY;
+                    if (chordDockState.zone !== 'floating') setChordFloatingPos(origX, origY);
+                    chordStripDragRef.current = {
+                      pointerId: ev.pointerId,
+                      startX: ev.clientX,
+                      startY: ev.clientY,
+                      origX,
+                      origY,
+                      pendingSnap: null,
+                    };
+                  }}
+                  onPointerMove={(ev) => {
+                    const st = chordStripDragRef.current;
+                    if (!st || st.pointerId !== ev.pointerId) return;
+                    const rect = chordStripRef.current?.getBoundingClientRect();
+                    setChordFloatingPos(st.origX + (ev.clientX - st.startX), st.origY + (ev.clientY - st.startY));
+                    const target = resolveDragSnap('editor-chord', ev.clientX, ev.clientY, rect?.width ?? 440, rect?.height ?? 260);
+                    st.pendingSnap = target;
+                    setChordSnapPreview(target.zone === 'floating' ? null : target);
+                  }}
+                  onPointerUp={(ev) => {
+                    const st = chordStripDragRef.current;
+                    if (!st || st.pointerId !== ev.pointerId) return;
+                    chordStripDragRef.current = null;
+                    try { ev.currentTarget.releasePointerCapture(ev.pointerId); } catch { /* ignore */ }
+                    setChordSnapPreview(null);
+                    if (st.pendingSnap) commitChordSnap(st.pendingSnap);
+                  }}
+                >
+                  <GripHorizontal size={13} />
+                </button>
+                <strong className="small">
+                  Akkord · T.{editorTargetMeasure} · Schlag {chordBeatOffset + 1}
+                </strong>
+              </div>
             <div className="row gap-1">
               <button
                 type="button"
@@ -6983,23 +7201,70 @@ export const ScorePreview: React.FC<ScorePreviewProps> = ({
               <Trash2 size={13} />
             </button>
           </div>
-        </div>,
+        </div>
+        </>,
         document.body
       )}
 
-      {/* Floating Lyric Entry Strip (Space / - / _ auto-advance across singable notes) */}
+      {/* Floating Lyric Entry Strip (Drag & Snap + Space / - / _ auto-advance) */}
       {editorActive && lyricStripOpen && createPortal(
-        <div
-          className="floating-marker-overlay"
-          style={{ left: 16, bottom: 86, width: 'min(94vw, 440px)', zIndex: 1200, padding: 10 }}
-          role="dialog"
-          aria-label="Liedtext eingeben"
-        >
-          <div className="row between" style={{ marginBottom: 6 }}>
-            <strong className="small">
-              Liedtext · Strophe {lyricVerse}
-              {selectedNoteTargets[0] ? ` · T.${selectedNoteTargets[0].measureNumber}` : ''}
-            </strong>
+        <>
+          <ToolbarSnapPreview />
+          <div
+            ref={lyricStripRef}
+            className="floating-marker-overlay"
+            style={{ ...lyricDockStyle, width: 'min(94vw, 440px)', zIndex: 1200, padding: 10 }}
+            role="dialog"
+            aria-label="Liedtext eingeben"
+          >
+            <div className="row between" style={{ marginBottom: 6 }}>
+              <div className="row gap-1" style={{ alignItems: 'center' }}>
+                <button
+                  type="button"
+                  className="ned-chip"
+                  style={{ cursor: 'grab', touchAction: 'none', padding: '2px 5px' }}
+                  title="Ziehen & an Rand / andere Leiste andocken"
+                  onPointerDown={(ev) => {
+                    ev.stopPropagation();
+                    ev.currentTarget.setPointerCapture(ev.pointerId);
+                    const rect = lyricStripRef.current?.getBoundingClientRect();
+                    const origX = rect ? rect.left : lyricDockState.floatX;
+                    const origY = rect ? rect.top : lyricDockState.floatY;
+                    if (lyricDockState.zone !== 'floating') setLyricFloatingPos(origX, origY);
+                    lyricStripDragRef.current = {
+                      pointerId: ev.pointerId,
+                      startX: ev.clientX,
+                      startY: ev.clientY,
+                      origX,
+                      origY,
+                      pendingSnap: null,
+                    };
+                  }}
+                  onPointerMove={(ev) => {
+                    const st = lyricStripDragRef.current;
+                    if (!st || st.pointerId !== ev.pointerId) return;
+                    const rect = lyricStripRef.current?.getBoundingClientRect();
+                    setLyricFloatingPos(st.origX + (ev.clientX - st.startX), st.origY + (ev.clientY - st.startY));
+                    const target = resolveDragSnap('editor-lyric', ev.clientX, ev.clientY, rect?.width ?? 420, rect?.height ?? 110);
+                    st.pendingSnap = target;
+                    setLyricSnapPreview(target.zone === 'floating' ? null : target);
+                  }}
+                  onPointerUp={(ev) => {
+                    const st = lyricStripDragRef.current;
+                    if (!st || st.pointerId !== ev.pointerId) return;
+                    lyricStripDragRef.current = null;
+                    try { ev.currentTarget.releasePointerCapture(ev.pointerId); } catch { /* ignore */ }
+                    setLyricSnapPreview(null);
+                    if (st.pendingSnap) commitLyricSnap(st.pendingSnap);
+                  }}
+                >
+                  <GripHorizontal size={13} />
+                </button>
+                <strong className="small">
+                  Liedtext · Strophe {lyricVerse}
+                  {selectedNoteTargets[0] ? ` · T.${selectedNoteTargets[0].measureNumber}` : ''}
+                </strong>
+              </div>
             <div className="row gap-1">
               {[1, 2, 3, 4].map((v) => (
                 <button
@@ -7136,7 +7401,8 @@ export const ScorePreview: React.FC<ScorePreviewProps> = ({
               <Trash2 size={13} />
             </button>
           </div>
-        </div>,
+        </div>
+        </>,
         document.body
       )}
 

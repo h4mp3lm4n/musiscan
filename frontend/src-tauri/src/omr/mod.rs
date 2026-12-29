@@ -1727,6 +1727,66 @@ mod tests {
     }
 
     #[test]
+    fn pathetique_mvt2_measure3_polyphonic_rh_8ths_and_16ths_stay_synced() {
+        let mk = |rhythm: &str, pitch: &str, pos: &str| EncodedSymbol {
+            rhythm: rhythm.into(),
+            pitch: pitch.into(),
+            lift: "empty".into(),
+            articulation: "empty".into(),
+            slur: "empty".into(),
+            position: pos.into(),
+        };
+        // 2/4 grand-staff measure (16 divisions => bar = 8 ticks)
+        // RH Voice 1 (upper): dotted 8th + 16th + 8th + 8th = 1/2
+        // RH Voice 2 (upper2): eight 16ths = 1/2 (with missed `chord` token on beat 2!)
+        // LH (lower): two quarter notes = 1/2
+        let syms = vec![
+            mk("clef_G2", "nonote", "upper"),
+            mk("clef_F4", "nonote", "lower"),
+            mk("timeSignature/4", "nonote", "upper"),
+            // Beat 1
+            mk("note_8.", "C5", "upper"),
+            mk("chord", "nonote", "nonote"),
+            mk("note_16", "E4", "upper2"),
+            mk("chord", "nonote", "nonote"),
+            mk("note_4", "A3", "lower"),
+            mk("note_16", "A4", "upper2"),
+            mk("note_16", "E4", "upper2"),
+            mk("note_16", "A4", "upper2"),
+            mk("note_16", "B4", "upper"),
+            // Beat 2 (missed `chord` token between upper note_8 and upper2 note_16!)
+            mk("note_8", "C5", "upper"),
+            mk("note_16", "E4", "upper2"),
+            mk("chord", "nonote", "nonote"),
+            mk("note_4", "E3", "lower"),
+            mk("note_16", "A4", "upper2"),
+            mk("note_8", "A4", "upper"),
+            mk("note_16", "E4", "upper2"),
+            mk("note_16", "A4", "upper2"),
+            mk("barline", "nonote", "nonote"),
+        ];
+        let xml = super::musicxml::generate_musicxml(&syms, "Polyphonic RH Test");
+        let measure_count = xml.matches("<measure number=").count();
+        assert_eq!(
+            measure_count, 1,
+            "Polyphonic 2/4 bar with RH 8ths + 16ths must stay 1 measure (not split into {measure_count}):\n{xml}"
+        );
+        assert!(
+            xml.contains("<backup>"),
+            "Expected <backup> separating polyphonic voices/staves:\n{xml}"
+        );
+        assert!(
+            xml.contains("<staff>1</staff>") && xml.contains("<staff>2</staff>"),
+            "Expected both staves present in measure:\n{xml}"
+        );
+        // Verify Staff 1 Voice 1 contains the upper melody and Staff 1 Voice 2 contains 16th accompaniment
+        assert!(
+            xml.contains("<voice>1</voice>") && xml.contains("<voice>2</voice>"),
+            "Expected Staff 1 separated into voice 1 and voice 2:\n{xml}"
+        );
+    }
+
+    #[test]
     fn generates_synchronized_multipart_vocal_and_piano_musicxml() {
         let mk = |rhythm: &str, pitch: &str, pos: &str| EncodedSymbol {
             rhythm: rhythm.into(),

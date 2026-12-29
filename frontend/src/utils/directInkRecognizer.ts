@@ -34,6 +34,7 @@ export interface DirectInkInsertAction {
   durationType: EditorDuration;
   dotted: boolean;
   isRest: boolean;
+  isGrace?: boolean;
   isTriplet?: boolean;
   beamGroupId?: number;
   hasOwnStem?: boolean;
@@ -430,13 +431,118 @@ function isHorizontalBarStroke(m: StrokeMetrics, ls: number): boolean {
 
 function isBeamLineStroke(m: StrokeMetrics, ls: number): boolean {
   const straightLen = Math.hypot(m.width, m.height);
+  const xRevsLax = countAxisReversals(m.points, 'x', Math.max(4, ls * 0.45));
   return (
-    m.width >= Math.max(20, ls * 2.0) &&
-    m.height <= Math.max(ls * 1.4, m.width * 0.55) &&
-    m.xReversals === 0 &&
-    m.pathLen <= straightLen * 1.38 &&
-    m.maxArcSagitta <= Math.max(ls * 0.42, m.width * 0.14)
+    m.width >= Math.max(11, ls * 1.15) &&
+    m.height <= Math.max(ls * 1.85, m.width * 0.85) &&
+    xRevsLax <= 1 &&
+    m.startEndDist >= m.width * 0.72 &&
+    m.pathLen <= straightLen * 1.48 &&
+    m.maxArcSagitta <= Math.max(ls * 0.55, m.width * 0.18)
   );
+}
+
+/**
+ * Estimates the Y coordinate of a (possibly steeply sloped) handwritten beam at horizontal
+ * position `x` by averaging nearby stroke points, with linear endpoint interpolation fallback.
+ */
+function beamYAtX(beam: StrokeMetrics, x: number, ls: number): number {
+  const tol = Math.max(4, ls * 0.42);
+  let sumY = 0;
+  let count = 0;
+  for (const p of beam.points) {
+    if (Math.abs(p.x - x) <= tol) {
+      sumY += p.y;
+      count++;
+    }
+  }
+  if (count > 0) return sumY / count;
+  const leftPt = beam.start.x <= beam.end.x ? beam.start : beam.end;
+  const rightPt = beam.start.x <= beam.end.x ? beam.end : beam.start;
+  const dx = rightPt.x - leftPt.x;
+  if (Math.abs(dx) < 1) return beam.cy;
+  const t = Math.max(0, Math.min(1, (x - leftPt.x) / dx));
+  return leftPt.y + (rightPt.y - leftPt.y) * t;
+}
+
+/**
+ * Pre-splits single-stroke compound stem+beam (`Γ`, `┐`, `Π`, `⊔`) gestures at sharp ~90°
+ * corners so continuous multi-note pen strokes cleanly expose both their stems and beam bar.
+ * Quick scribbles are left untouched.
+ */
+function splitCompoundStemBeamStrokes(strokes: InkStroke[], avgLs: number): InkStroke[] {
+  const out: InkStroke[] = [];
+  for (const pts of strokes) {
+    if (pts.length < 8) {
+      out.push(pts);
+      continue;
+    }
+    const m = analyzeStroke(pts, 0, avgLs);
+    if (m.xReversals + m.yReversals >= 5 || m.height < avgLs * 1.4 || m.width < avgLs * 1.2) {
+      out.push(pts);
+      continue;
+    }
+    // Find up to 2 sharp direction-change corner vertices (>= ~58°)
+    const stride = Math.max(2, Math.floor(pts.length / 10));
+    const corners: Array<{ idx: number; score: number }> = [];
+    for (let i = stride; i < pts.length - stride; i++) {
+      const a = pts[i - stride];
+      const b = pts[i];
+      const c = pts[i + stride];
+      const v1x = b.x - a.x;
+      const v1y = b.y - a.y;
+      const v2x = c.x - b.x;
+      const v2y = c.y - b.y;
+      const l1 = Math.hypot(v1x, v1y);
+      const l2 = Math.hypot(v2x, v2y);
+      if (l1 < avgLs * 0.45 || l2 < avgLs * 0.45) continue;
+      const cos = (v1x * v2x + v1y * v2y) / (l1 * l2);
+      // Orthogonal bend (cos near 0, tolerate ±0.53) between vertical & horizontal-ish segments
+      const oneVert = (Math.abs(v1y) > Math.abs(v1x) * 1.45) !== (Math.abs(v2y) > Math.abs(v2x) * 1.45);
+      if (cos < 0.53 && cos > -0.55 && oneVert) {
+        const sharpness = 1 - Math.abs(cos);
+        corners.push({ idx: i, score: sharpness });
+      }
+    }
+    if (corners.length === 0) {
+      out.push(pts);
+      continue;
+    }
+    // Keep up to 2 strongest well-separated corner splits
+    corners.sort((a, b) => b.score - a.score);
+    const chosen: number[] = [];
+    for (const c of corners) {
+      if (chosen.every((k) => Math.abs(k - c.idx) >= Math.max(4, Math.floor(pts.length * 0.18)))) {
+        chosen.push(c.idx);
+        if (chosen.length >= 2) break;
+      }
+    }
+    chosen.sort((a, b) => a - b);
+    const bounds = [0, ...chosen, pts.length - 1];
+    const segs: InkStroke[] = [];
+    let validSplit = true;
+    for (let si = 0; si < bounds.length - 1; si++) {
+      const slice = pts.slice(bounds[si], bounds[si + 1] + 1);
+      if (slice.length < 2) {
+        validSplit = false;
+        break;
+      }
+      const sm = analyzeStroke(slice, si, avgLs);
+      const isStemSeg = sm.height >= avgLs * 1.35 && sm.width <= sm.height * 0.56;
+      const isBeamSeg = sm.width >= avgLs * 1.2 && sm.width >= sm.height * 1.15;
+      if (!isStemSeg && !isBeamSeg) {
+        validSplit = false;
+        break;
+      }
+      segs.push(slice);
+    }
+    if (validSplit && segs.length >= 2) {
+      out.push(...segs);
+    } else {
+      out.push(pts);
+    }
+  }
+  return out;
 }
 
 /**
@@ -541,11 +647,11 @@ function classifyTwoStrokeHairpin(
   const combinedH = Math.max(a.maxY, b.maxY) - Math.min(a.minY, b.minY);
   if (combinedH < ls * 0.7 || combinedH > ls * 4.8) return null;
 
-  const apexTol = Math.max(10, ls * 1.15);
-  if (leftGap <= apexTol && rightGap >= Math.max(ls * 0.7, leftGap * 1.85)) {
+  const apexTol = Math.min(Math.max(8, ls * 0.65), combinedH * 0.42);
+  if (leftGap <= apexTol && rightGap >= Math.max(ls * 0.75, leftGap * 2.1)) {
     return 'crescendo';
   }
-  if (rightGap <= apexTol && leftGap >= Math.max(ls * 0.7, rightGap * 1.85)) {
+  if (rightGap <= apexTol && leftGap >= Math.max(ls * 0.75, rightGap * 2.1)) {
     return 'diminuendo';
   }
   return null;
@@ -772,13 +878,23 @@ function classifyAccidentalGroup(strokes: StrokeMetrics[], ls: number): EditorAc
     if (homusPred.label === 'Double-Sharp') return 2;
   }
 
-  // Sharp `#`: 3-5 strokes (at least 1 vertical-ish + at least 1 horizontal-ish crossing)
+  // Sharp `#` vs 3/4-stroke Natural `♮`
   if (strokes.length >= 3 && strokes.length <= 5) {
-    let vertCount = 0;
-    let horizCount = 0;
-    for (const s of strokes) {
-      if (s.height >= s.width * 1.15) vertCount++;
-      else if (s.width >= s.height * 1.15) horizCount++;
+    const verts = strokes.filter((s) => s.height >= s.width * 1.15).sort((a, b) => a.cx - b.cx);
+    const horizs = strokes.filter((s) => s.width >= s.height * 1.15);
+    const vertCount = verts.length;
+    const horizCount = horizs.length;
+    if (vertCount === 2 && horizCount >= 1 && horizCount <= 2) {
+      const [leftV, rightV] = verts;
+      const horizMinX = Math.min(...horizs.map((h) => h.minX));
+      const horizMaxX = Math.max(...horizs.map((h) => h.maxX));
+      const staggered =
+        leftV.minY < rightV.minY - ls * 0.2 && rightV.maxY > leftV.maxY + ls * 0.2;
+      const insideVerts =
+        horizMaxX <= rightV.maxX + ls * 0.28 && horizMinX >= leftV.minX - ls * 0.28;
+      if (staggered && insideVerts) {
+        return 0;
+      }
     }
     if (vertCount >= 2 && horizCount >= 1) return 1;
     if (vertCount >= 1 && horizCount >= 2) return 1;
@@ -998,17 +1114,24 @@ export function detectBarlineStroke(
     return null;
   }
 
-  // Single staff: clean vertical line spanning full staff height with no notehead beside/under it
+  // Single staff: clean vertical line extending slightly above & below staff with no notehead or pending ink nearby
   const s = bestStaves[0];
-  if (m.minY <= s.staffTopY + ls * 0.45 && m.maxY >= s.staffBottomY - ls * 0.45 && m.height >= ls * 3.8) {
+  if (
+    m.minY <= s.staffTopY - ls * 0.12 &&
+    m.maxY >= s.staffBottomY + ls * 0.12 &&
+    m.height >= ls * 4.25
+  ) {
     const nearExistingNote = s.notes.some((n) => !n.isRest && Math.abs(n.x - m.cx) <= ls * 0.7);
     if (nearExistingNote) return null;
-    const nearPendingHead = otherStrokes.some((os) => {
-      if (os.length === 0) return false;
-      const om = analyzeStroke(os, 0, ls);
-      return Math.abs(om.cx - m.cx) <= ls * 1.5 && om.cy >= m.minY - ls && om.cy <= m.maxY + ls;
-    });
-    if (nearPendingHead) return null;
+    const nearRightEdge = m.cx >= s.noteAreaRightX - ls * 1.8;
+    const nearPendingStroke =
+      !nearRightEdge &&
+      otherStrokes.some((os) => {
+        if (os.length === 0) return false;
+        const om = analyzeStroke(os, 0, ls);
+        return Math.abs(om.cx - m.cx) <= ls * 3.2 && om.cy >= m.minY - ls && om.cy <= m.maxY + ls;
+      });
+    if (nearPendingStroke) return null;
     return {
       kind: 'barline',
       measureNumber: bestM,
@@ -1127,10 +1250,11 @@ export function recognizeDirectInk(
   strokes: InkStroke[],
   geom: ScoreGeometryMap
 ): DirectInkAction[] {
-  const validStrokes = strokes.filter((s) => s && s.length > 0);
-  if (!validStrokes.length || !geom.measures.length) return [];
+  const rawValid = strokes.filter((s) => s && s.length > 0);
+  if (!rawValid.length || !geom.measures.length) return [];
 
   const avgLs = defaultLineSpacing(geom);
+  const validStrokes = splitCompoundStemBeamStrokes(rawValid, avgLs);
   const metrics = validStrokes.map((pts, idx) => analyzeStroke(pts, idx, avgLs));
   const consumed = new Set<number>();
   const actions: DirectInkAction[] = [];
@@ -1148,136 +1272,9 @@ export function recognizeDirectInk(
   }
 
   // =========================================================================
-  // 1b) Detect Crescendo (`<`) & Diminuendo (`>`) Hairpins above/below staff
-  // =========================================================================
-  for (const m of metrics) {
-    if (consumed.has(m.index)) continue;
-    const measure = findMeasureForPoint(geom, m.cx, m.cy, 8.0);
-    if (!measure) continue;
-    const ls = measure.lineSpacing;
-    const outsideMiddleStaff =
-      m.cy <= measure.staffTopY + ls * 1.0 || m.cy >= measure.staffBottomY - ls * 1.0;
-    if (!outsideMiddleStaff) continue;
-
-    const hpType = classifySingleStrokeHairpin(m, ls);
-    if (hpType) {
-      consumed.add(m.index);
-      const span = mapHorizontalSpanToMeasures(geom, measure, m.minX, m.maxX);
-      const spanLabel =
-        span.endMeasure > span.startMeasure
-          ? `T.${span.startMeasure}–${span.endMeasure}`
-          : `T.${span.startMeasure}`;
-      actions.push({
-        kind: 'hairpin',
-        hairpinType: hpType,
-        startMeasure: span.startMeasure,
-        endMeasure: span.endMeasure,
-        staff: measure.staff,
-        x: m.cx,
-        y: m.cy,
-        confidence: 0.88,
-        label: hpType === 'crescendo' ? `Crescendo ${spanLabel}` : `Decrescendo ${spanLabel}`,
-      });
-    }
-  }
-
-  // Also detect 2-stroke `<` / `>` hairpins drawn as two slanted arms meeting at an apex
-  const unconsumedForPairHp = metrics.filter((m) => !consumed.has(m.index));
-  for (let i = 0; i < unconsumedForPairHp.length; i++) {
-    const a = unconsumedForPairHp[i];
-    if (consumed.has(a.index)) continue;
-    const mA = findMeasureForPoint(geom, a.cx, a.cy, 8.0);
-    if (!mA) continue;
-    const ls = mA.lineSpacing;
-    for (let j = i + 1; j < unconsumedForPairHp.length; j++) {
-      const b = unconsumedForPairHp[j];
-      if (consumed.has(b.index)) continue;
-      const combinedCy = (Math.min(a.minY, b.minY) + Math.max(a.maxY, b.maxY)) / 2;
-      const outsideMiddleStaff =
-        combinedCy <= mA.staffTopY + ls * 1.0 || combinedCy >= mA.staffBottomY - ls * 1.0;
-      if (!outsideMiddleStaff) continue;
-
-      const hpType = classifyTwoStrokeHairpin(a, b, ls);
-      if (hpType) {
-        consumed.add(a.index);
-        consumed.add(b.index);
-        const minX = Math.min(a.minX, b.minX);
-        const maxX = Math.max(a.maxX, b.maxX);
-        const cx = (minX + maxX) / 2;
-        const span = mapHorizontalSpanToMeasures(geom, mA, minX, maxX);
-        const spanLabel =
-          span.endMeasure > span.startMeasure
-            ? `T.${span.startMeasure}–${span.endMeasure}`
-            : `T.${span.startMeasure}`;
-        actions.push({
-          kind: 'hairpin',
-          hairpinType: hpType,
-          startMeasure: span.startMeasure,
-          endMeasure: span.endMeasure,
-          staff: mA.staff,
-          x: cx,
-          y: combinedCy,
-          confidence: 0.86,
-          label: hpType === 'crescendo' ? `Crescendo ${spanLabel}` : `Decrescendo ${spanLabel}`,
-        });
-        break;
-      }
-    }
-  }
-
-  // =========================================================================
-  // 2) Detect Slur / Tie Arc spanning two existing rendered notes
-  // =========================================================================
-  for (const m of metrics) {
-    if (consumed.has(m.index)) continue;
-    const measure = findMeasureForPoint(geom, m.cx, m.cy);
-    const ls = measure?.lineSpacing ?? avgLs;
-    const isArcShape =
-      m.width >= Math.max(22, ls * 2.1) &&
-      m.aspect >= 1.35 &&
-      m.xReversals === 0 &&
-      m.startEndDist >= m.width * 0.78 &&
-      m.maxArcSagitta >= Math.max(3.5, ls * 0.32) &&
-      m.maxArcSagitta <= m.width * 0.55;
-
-    if (!isArcShape) continue;
-
-    const endSearchRadius = Math.max(26, ls * 3.2);
-    const startHit = findNearestNoteHit(geom, m.start.x, m.start.y, endSearchRadius);
-    const endHit = findNearestNoteHit(geom, m.end.x, m.end.y, endSearchRadius);
-
-    if (
-      startHit &&
-      endHit &&
-      !startHit.isRest &&
-      !endHit.isRest &&
-      startHit.staff === endHit.staff &&
-      (startHit.measureNumber !== endHit.measureNumber ||
-        startHit.noteIndex !== endHit.noteIndex)
-    ) {
-      consumed.add(m.index);
-      const ordered =
-        startHit.x <= endHit.x ? [startHit, endHit] : [endHit, startHit];
-      actions.push({
-        kind: 'slur',
-        from: {
-          measureNumber: ordered[0].measureNumber,
-          noteIndex: ordered[0].noteIndex,
-        },
-        to: {
-          measureNumber: ordered[1].measureNumber,
-          noteIndex: ordered[1].noteIndex,
-        },
-        x: m.cx,
-        y: m.cy,
-        confidence: 0.86,
-        label: 'Bindebogen',
-      });
-    }
-  }
-
-  // =========================================================================
-  // 3) Detect connecting Beams:
+  // 2) Detect connecting Beams FIRST (BEFORE hairpins & slurs!) so parallel
+  //    16th-note beams or slightly curved 8th beams are NEVER stolen as `<`/`>`
+  //    hairpins or slurs!
   //    (a) Beams over NEW strokes in this draw session
   //    (b) Beams spanning 2+ EXISTING rendered notes (`DirectInkBeamAction`)
   // =========================================================================
@@ -1303,17 +1300,18 @@ export function recognizeDirectInk(
     const ls = measure?.lineSpacing ?? avgLs;
     if (!isBeamLineStroke(m, ls)) continue;
 
-    // (a) Check if at least 2 distinct newly drawn non-horizontal strokes lie under/over this bar
-    const touchedNew = remainingInitial.filter(
-      (other) =>
-        other.index !== m.index &&
-        !isHorizontalBarStroke(other, ls) &&
-        !isBeamLineStroke(other, ls) &&
-        other.cx >= m.minX - ls * 0.9 &&
-        other.cx <= m.maxX + ls * 0.9 &&
-        Math.min(Math.abs(other.minY - m.cy), Math.abs(other.maxY - m.cy)) <= ls * 2.5
-    );
-    const distinctNewCols = new Set(touchedNew.map((t) => Math.round(t.cx / Math.max(7, ls * 0.85))));
+    // (a) Check if at least 2 distinct newly drawn non-horizontal strokes lie under/over this sloped beam
+    const touchedNew = remainingInitial.filter((other) => {
+      if (other.index === m.index) return false;
+      if (isHorizontalBarStroke(other, ls) || isBeamLineStroke(other, ls)) return false;
+      if (other.cx < m.minX - ls * 0.9 || other.cx > m.maxX + ls * 0.9) return false;
+      const by = beamYAtX(m, other.cx, ls);
+      return (
+        Math.min(Math.abs(other.minY - by), Math.abs(other.maxY - by)) <= ls * 2.8 ||
+        Math.abs(other.cy - by) <= ls * 4.6
+      );
+    });
+    const distinctNewCols = new Set(touchedNew.map((t) => Math.round(t.cx / Math.max(5, ls * 0.52))));
     if (distinctNewCols.size >= 2) {
       newBatchBeamStrokes.push(m);
       consumed.add(m.index);
@@ -1327,7 +1325,7 @@ export function recognizeDirectInk(
           !h.isRest &&
           h.x >= m.minX - ls * 1.1 &&
           h.x <= m.maxX + ls * 1.1 &&
-          Math.abs(h.y - m.cy) <= ls * 5.8
+          Math.abs(h.y - beamYAtX(m, h.x, ls)) <= ls * 5.8
       );
       const uniqueGroups = new Map<string, RenderedNoteHit>();
       for (const h of spannedHits) {
@@ -1500,8 +1498,7 @@ export function recognizeDirectInk(
   }
 
   // Secondary / partial beam absorption pass: attach shorter 16th/32nd secondary beams & hooks
-  // to their matching primary `newBeamGroup` so mixed runs (`16th+8th+8th`, `8th+8th+16th`, etc.)
-  // are preserved instead of being lost or turned into stray dashes!
+  // to their matching primary `newBeamGroup` using sloped `beamYAtX` interpolation!
   for (const m of metrics) {
     if (consumed.has(m.index)) continue;
     const meas = findMeasureForPoint(geom, m.cx, m.cy, 6.5);
@@ -1511,10 +1508,10 @@ export function recognizeDirectInk(
     const straightLen = Math.hypot(m.width, m.height);
     const isPartialBar =
       m.width >= Math.max(7, ls * 0.65) &&
-      m.height <= Math.max(ls * 1.2, m.width * 0.65) &&
-      m.xReversals === 0 &&
-      m.pathLen <= straightLen * 1.4 &&
-      m.maxArcSagitta <= Math.max(ls * 0.4, m.width * 0.2);
+      m.height <= Math.max(ls * 1.4, m.width * 0.78) &&
+      countAxisReversals(m.points, 'x', Math.max(4, ls * 0.45)) <= 1 &&
+      m.pathLen <= straightLen * 1.48 &&
+      m.maxArcSagitta <= Math.max(ls * 0.48, m.width * 0.22);
     if (!isPartialBar) continue;
 
     let bestBg: BeamGroup | null = null;
@@ -1528,8 +1525,8 @@ export function recognizeDirectInk(
       }
       const overlapsHoriz = m.maxX >= bg.minX - ls * 0.8 && m.minX <= bg.maxX + ls * 0.8;
       if (!overlapsHoriz) continue;
-      const minYDist = Math.min(...bg.strokes.map((bs) => Math.abs(bs.cy - m.cy)));
-      if (minYDist <= ls * 1.9 && minYDist < bestYDist) {
+      const minYDist = Math.min(...bg.strokes.map((bs) => Math.abs(beamYAtX(bs, m.cx, ls) - m.cy)));
+      if (minYDist <= ls * 2.15 && minYDist < bestYDist) {
         bestYDist = minYDist;
         bestBg = bg;
       }
@@ -1543,6 +1540,146 @@ export function recognizeDirectInk(
       bestBg.cx = (bestBg.minX + bestBg.maxX) / 2;
       bestBg.cy = (bestBg.minY + bestBg.maxY) / 2;
       consumed.add(m.index);
+    }
+  }
+
+  // =========================================================================
+  // 2b) Detect Crescendo (`<`) & Diminuendo (`>`) Hairpins above/below staff
+  //     (runs AFTER beam detection so parallel beams are never misread!)
+  // =========================================================================
+  for (const m of metrics) {
+    if (consumed.has(m.index)) continue;
+    const measure = findMeasureForPoint(geom, m.cx, m.cy, 8.0);
+    if (!measure) continue;
+    const ls = measure.lineSpacing;
+    const outsideMiddleStaff =
+      m.cy <= measure.staffTopY + ls * 1.0 || m.cy >= measure.staffBottomY - ls * 1.0;
+    if (!outsideMiddleStaff) continue;
+
+    const hpType = classifySingleStrokeHairpin(m, ls);
+    if (hpType) {
+      consumed.add(m.index);
+      const span = mapHorizontalSpanToMeasures(geom, measure, m.minX, m.maxX);
+      const spanLabel =
+        span.endMeasure > span.startMeasure
+          ? `T.${span.startMeasure}–${span.endMeasure}`
+          : `T.${span.startMeasure}`;
+      actions.push({
+        kind: 'hairpin',
+        hairpinType: hpType,
+        startMeasure: span.startMeasure,
+        endMeasure: span.endMeasure,
+        staff: measure.staff,
+        x: m.cx,
+        y: m.cy,
+        confidence: 0.88,
+        label: hpType === 'crescendo' ? `Crescendo ${spanLabel}` : `Decrescendo ${spanLabel}`,
+      });
+    }
+  }
+
+  // Also detect 2-stroke `<` / `>` hairpins, rejecting pairs touched by >= 2 vertical stem strokes
+  const unconsumedForPairHp = metrics.filter((m) => !consumed.has(m.index));
+  for (let i = 0; i < unconsumedForPairHp.length; i++) {
+    const a = unconsumedForPairHp[i];
+    if (consumed.has(a.index)) continue;
+    const mA = findMeasureForPoint(geom, a.cx, a.cy, 8.0);
+    if (!mA) continue;
+    const ls = mA.lineSpacing;
+    for (let j = i + 1; j < unconsumedForPairHp.length; j++) {
+      const b = unconsumedForPairHp[j];
+      if (consumed.has(b.index)) continue;
+      const combinedCy = (Math.min(a.minY, b.minY) + Math.max(a.maxY, b.maxY)) / 2;
+      const outsideMiddleStaff =
+        combinedCy <= mA.staffTopY + ls * 1.0 || combinedCy >= mA.staffBottomY - ls * 1.0;
+      if (!outsideMiddleStaff) continue;
+
+      const hpType = classifyTwoStrokeHairpin(a, b, ls);
+      if (hpType) {
+        const minX = Math.min(a.minX, b.minX);
+        const maxX = Math.max(a.maxX, b.maxX);
+        const touchingStems = unconsumedForPairHp.filter(
+          (st) =>
+            st.index !== a.index &&
+            st.index !== b.index &&
+            isVerticalStemStroke(st, ls) &&
+            st.cx >= minX - ls * 0.6 &&
+            st.cx <= maxX + ls * 0.6 &&
+            (Math.abs(st.minY - combinedCy) <= ls * 2.2 || Math.abs(st.maxY - combinedCy) <= ls * 2.2)
+        );
+        if (touchingStems.length >= 2) continue;
+        consumed.add(a.index);
+        consumed.add(b.index);
+        const cx = (minX + maxX) / 2;
+        const span = mapHorizontalSpanToMeasures(geom, mA, minX, maxX);
+        const spanLabel =
+          span.endMeasure > span.startMeasure
+            ? `T.${span.startMeasure}–${span.endMeasure}`
+            : `T.${span.startMeasure}`;
+        actions.push({
+          kind: 'hairpin',
+          hairpinType: hpType,
+          startMeasure: span.startMeasure,
+          endMeasure: span.endMeasure,
+          staff: mA.staff,
+          x: cx,
+          y: combinedCy,
+          confidence: 0.86,
+          label: hpType === 'crescendo' ? `Crescendo ${spanLabel}` : `Decrescendo ${spanLabel}`,
+        });
+        break;
+      }
+    }
+  }
+
+  // =========================================================================
+  // 3) Detect Slur / Tie Arc spanning two existing rendered notes
+  // =========================================================================
+  for (const m of metrics) {
+    if (consumed.has(m.index)) continue;
+    const measure = findMeasureForPoint(geom, m.cx, m.cy);
+    const ls = measure?.lineSpacing ?? avgLs;
+    const isArcShape =
+      m.width >= Math.max(22, ls * 2.1) &&
+      m.aspect >= 1.35 &&
+      m.xReversals === 0 &&
+      m.startEndDist >= m.width * 0.78 &&
+      m.maxArcSagitta >= Math.max(3.5, ls * 0.32) &&
+      m.maxArcSagitta <= m.width * 0.55;
+
+    if (!isArcShape) continue;
+
+    const endSearchRadius = Math.max(26, ls * 3.2);
+    const startHit = findNearestNoteHit(geom, m.start.x, m.start.y, endSearchRadius);
+    const endHit = findNearestNoteHit(geom, m.end.x, m.end.y, endSearchRadius);
+
+    if (
+      startHit &&
+      endHit &&
+      !startHit.isRest &&
+      !endHit.isRest &&
+      startHit.staff === endHit.staff &&
+      (startHit.measureNumber !== endHit.measureNumber ||
+        startHit.noteIndex !== endHit.noteIndex)
+    ) {
+      consumed.add(m.index);
+      const ordered =
+        startHit.x <= endHit.x ? [startHit, endHit] : [endHit, startHit];
+      actions.push({
+        kind: 'slur',
+        from: {
+          measureNumber: ordered[0].measureNumber,
+          noteIndex: ordered[0].noteIndex,
+        },
+        to: {
+          measureNumber: ordered[1].measureNumber,
+          noteIndex: ordered[1].noteIndex,
+        },
+        x: m.cx,
+        y: m.cy,
+        confidence: 0.86,
+        label: 'Bindebogen',
+      });
     }
   }
 
@@ -1626,16 +1763,17 @@ export function recognizeDirectInk(
       }
     }
 
-    // Build stem columns sorted left-to-right (deduplicated within ls * 0.65)
+    // Build stem columns sorted left-to-right (tight ls * 0.32 dedup so rapid 16th stems never merge!)
     interface ColBucket {
       cx: number;
       stems: StrokeMetrics[];
       strokes: StrokeMetrics[];
       heads: StrokeMetrics[];
+      hasVirtualStem?: boolean;
     }
     const cols: ColBucket[] = [];
     for (const st of [...noteStems].sort((a, b) => a.cx - b.cx)) {
-      const existing = cols.find((c) => c.stems.length > 0 && Math.abs(c.cx - st.cx) <= ls * 0.65);
+      const existing = cols.find((c) => c.stems.length > 0 && Math.abs(c.cx - st.cx) <= ls * 0.32);
       if (existing) {
         existing.stems.push(st);
         existing.strokes.push(st);
@@ -1645,12 +1783,23 @@ export function recognizeDirectInk(
       }
     }
 
-    // Attach each HeadCandidate to its closest stem column if horizontally & vertically near
+    // Seed single-stroke attached notehead+stem candidates as their own column so rapid runs never merge
     const unattachedHeads: StrokeMetrics[] = [];
     for (const rh of rawHeads) {
+      if (rh.head.hasAttachedStem) {
+        cols.push({
+          cx: rh.head.cx,
+          stems: [],
+          strokes: [rh.m],
+          heads: [rh.m],
+          hasVirtualStem: true,
+        });
+        continue;
+      }
       let bestCol: ColBucket | null = null;
       let bestDist = Infinity;
       for (const col of cols) {
+        if (col.stems.length === 0) continue;
         const sMinY = Math.min(...col.stems.map((s) => s.minY));
         const sMaxY = Math.max(...col.stems.map((s) => s.maxY));
         const dx = Math.abs(rh.m.cx - col.cx);
@@ -1706,9 +1855,20 @@ export function recognizeDirectInk(
       }
     }
 
-    // Group remaining unattached heads into tight stemless columns (<= ls * 0.85)
+    // Group remaining unattached heads into tight stemless columns (tighter ls * 0.45 under a beam!)
     for (const hm of [...unattachedHeads].sort((a, b) => a.cx - b.cx)) {
-      const existing = cols.find((c) => c.stems.length === 0 && Math.abs(c.cx - hm.cx) <= ls * 0.85);
+      const underBeam = newBeamGroups.some(
+        (bg) =>
+          bg.measure.measureNumber === meas.measureNumber &&
+          bg.measure.staff === meas.staff &&
+          hm.cx >= bg.minX - ls * 0.95 &&
+          hm.cx <= bg.maxX + ls * 0.95 &&
+          Math.abs(hm.cy - beamYAtX(bg.strokes[0], hm.cx, ls)) <= ls * 4.8
+      );
+      const mergeTol = underBeam ? ls * 0.45 : ls * 0.78;
+      const existing = cols.find(
+        (c) => c.stems.length === 0 && !c.hasVirtualStem && Math.abs(c.cx - hm.cx) <= mergeTol
+      );
       if (existing) {
         existing.heads.push(hm);
         existing.strokes.push(hm);
@@ -1852,15 +2012,19 @@ export function recognizeDirectInk(
     if (!measure) continue;
     const ls = measure.lineSpacing;
 
-    // Count connecting new-batch beams overlapping this cluster horizontally
-    const matchedBeamGroups = newBeamGroups.filter(
-      (bg) =>
-        bg.measure.measureNumber === measure.measureNumber &&
-        bg.measure.staff === measure.staff &&
-        clusterCx >= bg.minX - ls * 0.95 &&
-        clusterCx <= bg.maxX + ls * 0.95 &&
-        Math.min(Math.abs(allMinY - bg.cy), Math.abs(allMaxY - bg.cy)) <= ls * 2.8
-    );
+    // Count connecting new-batch beams overlapping this cluster horizontally (sloped beamYAtX aware!)
+    const matchedBeamGroups = newBeamGroups.filter((bg) => {
+      if (bg.measure.measureNumber !== measure.measureNumber || bg.measure.staff !== measure.staff) {
+        return false;
+      }
+      if (clusterCx < bg.minX - ls * 0.95 || clusterCx > bg.maxX + ls * 0.95) return false;
+      const primaryBeam = bg.strokes[0];
+      const by = primaryBeam ? beamYAtX(primaryBeam, clusterCx, ls) : bg.cy;
+      return (
+        Math.min(Math.abs(allMinY - by), Math.abs(allMaxY - by)) <= ls * 3.1 ||
+        Math.abs(clusterCy - by) <= ls * 4.8
+      );
+    });
     const overlappingBeams = matchedBeamGroups.reduce((acc, bg) => acc + bg.strokes.length, 0);
     const beamHasTriplet = matchedBeamGroups.some((bg) => bg.hasTriplet);
 
@@ -2686,6 +2850,29 @@ export function recognizeDirectInk(
 
       const head = colHeads[0];
       const resolvedPitch = resolveInkHeadPitch(head.cx, head.cy, colLedgers);
+
+      // Detect compact slashed Grace Note (acciaccatura): short stem + small head + diagonal `/` crossing stem mid-height
+      let isGrace = false;
+      if (colBeams === 0 && colStems.length > 0 && head.width <= ls * 1.15) {
+        const stem0 = colStems[0];
+        if (stem0.height <= ls * 2.15) {
+          const crossingSlash = [...colFlags, ...colAccStrokes].find(
+            (s) =>
+              s.width >= ls * 0.35 &&
+              s.width <= ls * 1.5 &&
+              s.minX < stem0.cx &&
+              s.maxX > stem0.cx &&
+              s.cy > stem0.minY + stem0.height * 0.15 &&
+              s.cy < stem0.maxY - stem0.height * 0.15 &&
+              (s.end.x - s.start.x) * (s.end.y - s.start.y) < 0
+          );
+          if (crossingSlash) {
+            isGrace = true;
+            durationType = 'eighth';
+          }
+        }
+      }
+
       const placement = resolvePointerPlacement(
         geom,
         head.cx,
@@ -2698,8 +2885,8 @@ export function recognizeDirectInk(
       const pitchStr = formatPitchLabel(resolvedPitch.step, resolvedPitch.octave, alter);
       const glyph = DURATION_GLYPH[durationType] ?? '♩';
       const dotStr = dotted ? '.' : '';
-      const chordSuffix = placement.placementKind === 'chord' ? ' (Akkord)' : '';
-      const tripletSuffix = beamHasTriplet ? ' ³' : '';
+      const chordSuffix = !isGrace && placement.placementKind === 'chord' ? ' (Akkord)' : '';
+      const tripletSuffix = !isGrace && beamHasTriplet ? ' ³' : '';
 
       // If drawn directly over an existing rest (leading, interior, or trailing), target that
       // exact rest's noteIndex and beatOffset for true in-place non-sequential replacement!
@@ -2722,23 +2909,26 @@ export function recognizeDirectInk(
         kind: 'insert',
         measureNumber: placement.measureNumber,
         staff: placement.staff,
-        placementKind: placement.placementKind,
+        placementKind: isGrace ? 'single' : placement.placementKind,
         step: resolvedPitch.step,
         octave: resolvedPitch.octave,
         alter,
         durationType,
-        dotted,
+        dotted: isGrace ? false : dotted,
         isRest: false,
-        isTriplet: beamHasTriplet || undefined,
-        beamGroupId: colBeamGroupId,
+        isGrace: isGrace || undefined,
+        isTriplet: !isGrace && beamHasTriplet ? true : undefined,
+        beamGroupId: isGrace ? undefined : colBeamGroupId,
         hasOwnStem: colHasStem,
-        chordTargetNoteIndex: placement.chordTargetNoteIndex,
+        chordTargetNoteIndex: isGrace ? undefined : placement.chordTargetNoteIndex,
         atNoteIndex: targetAtIdx,
         targetBeatOffset: targetBeatOff,
         x: placement.snapX,
         y: resolvedPitch.snapY,
         confidence: colHasStem || allHollow ? 0.88 : 0.78,
-        label: `${pitchStr} ${glyph}${dotStr}${tripletSuffix}${chordSuffix}`,
+        label: isGrace
+          ? `${pitchStr} ♪ (Vorschlag)`
+          : `${pitchStr} ${glyph}${dotStr}${tripletSuffix}${chordSuffix}`,
       };
       actions.push(insertAction);
       for (const bg of matchedBeamGroups) {
@@ -2750,11 +2940,11 @@ export function recognizeDirectInk(
       }
     };
 
-    // Multi-stem splitter: deduplicate `noteStems` horizontally within `ls * 0.65` sorted left-to-right.
+    // Multi-stem splitter: deduplicate `noteStems` horizontally within `ls * 0.32` sorted left-to-right.
     // If >= 2 distinct stems exist inside one cluster, split into independent melodic columns!
     const distinctStems: StrokeMetrics[] = [];
     for (const st of [...noteStems].sort((a, b) => a.cx - b.cx)) {
-      if (distinctStems.every((ds) => Math.abs(ds.cx - st.cx) > ls * 0.65)) {
+      if (distinctStems.every((ds) => Math.abs(ds.cx - st.cx) > ls * 0.32)) {
         distinctStems.push(st);
       }
     }
@@ -2973,6 +3163,8 @@ export function recognizeDirectInk(
       if (
         nxt.kind === 'insert' &&
         !nxt.isRest &&
+        !cur.isGrace &&
+        !nxt.isGrace &&
         cur.beamGroupId === undefined &&
         nxt.beamGroupId === undefined &&
         !(cur.hasOwnStem && nxt.hasOwnStem) &&
