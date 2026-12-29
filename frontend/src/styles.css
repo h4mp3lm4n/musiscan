@@ -4869,11 +4869,11 @@ html[data-theme-tone='light'] .studio-sheet-modal {
 
 .sec-ink-canvas {
   position: absolute;
-  inset: 0;
-  width: 100%;
-  height: 100%;
+  top: 0;
+  left: 0;
   touch-action: none;
   pointer-events: auto;
+  will-change: transform;
 }
 
 .sec-floating-pill {

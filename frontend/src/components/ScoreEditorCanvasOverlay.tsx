@@ -26,15 +26,19 @@ import {
   batchApplyArticulation,
   batchDeleteNotes,
   batchModifyNotes,
+  deleteHarmonyInMeasure,
   duplicateNotes,
   eraseNoteModifier,
   extractNoteClip,
+  getMeasureHarmonies,
   getMeasureNoteSlots,
+  getMeasureRehearsalMark,
   groupNotesIntoSubdivision,
   insertBlankMeasureAfter,
   insertMultiMeasureHairpin,
   insertNoteSmart,
   pasteNoteClipIntoMeasure,
+  setMeasureRehearsalMark,
   type ChordPlacementMode,
   type EditorAccidental,
   type EditorDots,
@@ -56,9 +60,12 @@ import {
   type ScoreGeometryMap,
 } from '../utils/scoreGeometry';
 import {
+  detectBarlineStroke,
   detectScribbleDeleteStroke,
+  isQuickScribbleStroke,
   recognizeDirectInk,
   type DirectInkAction,
+  type InkPoint,
   type InkStroke,
 } from '../utils/directInkRecognizer';
 import { t } from '../utils/i18n';
@@ -362,8 +369,17 @@ export const ScoreEditorCanvasOverlay: React.FC<ScoreEditorCanvasOverlayProps> =
   const inkStrokesRef = useRef<InkStroke[]>([]);
   const inkMeasureRef = useRef<number | null>(null);
   const inkStaffRef = useRef<number | null>(null);
+  const prevInkStaffRef = useRef<number | null>(null);
+  const tapTargetStaffRef = useRef<number | null>(null);
   const startedOutsideAllStavesRef = useRef(false);
   const inkDrawingRef = useRef(false);
+  const viewportRef = useRef<{ left: number; top: number; w: number; h: number }>({
+    left: 0,
+    top: 0,
+    w: 1200,
+    h: 800,
+  });
+  const [scrolledPastClef, setScrolledPastClef] = useState(false);
 
   const setRailDimmed = useCallback((dim: boolean) => {
     document.querySelectorAll('.ned-rail-anchor').forEach((el) => {
@@ -568,21 +584,42 @@ export const ScoreEditorCanvasOverlay: React.FC<ScoreEditorCanvasOverlayProps> =
     }, 3200);
   }, []);
 
-  // ---------- DIRECT HANDWRITING INK CANVAS ----------
+  // ---------- DIRECT HANDWRITING INK CANVAS (viewport-pinned + 120fps incremental) ----------
+  const syncCanvasViewport = useCallback((): { left: number; top: number; w: number; h: number; dpr: number } => {
+    const scroller = scrollContainerRef?.current;
+    const dpr = Math.min(2, window.devicePixelRatio || 1);
+    const maxW = Math.max(1, Math.round(overlaySize.w));
+    const maxH = Math.max(1, Math.round(overlaySize.h));
+    const rawW = scroller ? scroller.clientWidth || maxW : maxW;
+    const rawH = scroller ? scroller.clientHeight || maxH : maxH;
+    const vpW = Math.max(1, Math.min(2048, rawW, maxW || rawW));
+    const vpH = Math.max(1, Math.min(1600, rawH, maxH || rawH));
+    const vpLeft = scroller ? Math.max(0, Math.min(Math.max(0, maxW - vpW), scroller.scrollLeft)) : 0;
+    const vpTop = scroller ? Math.max(0, Math.min(Math.max(0, maxH - vpH), scroller.scrollTop)) : 0;
+    viewportRef.current = { left: vpLeft, top: vpTop, w: vpW, h: vpH };
+    const canvas = inkCanvasRef.current;
+    if (canvas) {
+      const targetCw = Math.round(vpW * dpr);
+      const targetCh = Math.round(vpH * dpr);
+      if (canvas.width !== targetCw || canvas.height !== targetCh) {
+        canvas.width = targetCw;
+        canvas.height = targetCh;
+      }
+      canvas.style.width = `${vpW}px`;
+      canvas.style.height = `${vpH}px`;
+      canvas.style.transform = `translate3d(${Math.round(vpLeft)}px, ${Math.round(vpTop)}px, 0)`;
+    }
+    return { left: vpLeft, top: vpTop, w: vpW, h: vpH, dpr };
+  }, [overlaySize.h, overlaySize.w, scrollContainerRef]);
+
   const redrawInk = useCallback(() => {
     const canvas = inkCanvasRef.current;
     if (!canvas) return;
-    const dpr = Math.min(2, window.devicePixelRatio || 1);
-    const w = Math.max(1, Math.round(overlaySize.w));
-    const h = Math.max(1, Math.round(overlaySize.h));
-    if (canvas.width !== Math.round(w * dpr) || canvas.height !== Math.round(h * dpr)) {
-      canvas.width = Math.round(w * dpr);
-      canvas.height = Math.round(h * dpr);
-    }
+    const { left: vpLeft, top: vpTop, w: vpW, h: vpH, dpr } = syncCanvasViewport();
     const ctx = canvas.getContext('2d');
     if (!ctx) return;
-    ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
-    ctx.clearRect(0, 0, w, h);
+    ctx.setTransform(dpr, 0, 0, dpr, -vpLeft * dpr, -vpTop * dpr);
+    ctx.clearRect(vpLeft, vpTop, vpW, vpH);
 
     // Subtle highlight over active staff/measure while writing
     if (activeInkStaff) {
@@ -654,7 +691,65 @@ export const ScoreEditorCanvasOverlay: React.FC<ScoreEditorCanvasOverlayProps> =
       ctx.stroke();
       ctx.restore();
     }
-  }, [activeInkStaff, overlaySize.h, overlaySize.w]);
+  }, [activeInkStaff, syncCanvasViewport]);
+
+  /** Draws ONLY the newest ink segment for silky-smooth 120fps stylus tracking. */
+  const drawLastInkSegment = useCallback((a: InkPoint, b: InkPoint) => {
+    const canvas = inkCanvasRef.current;
+    if (!canvas) return;
+    const ctx = canvas.getContext('2d');
+    if (!ctx) return;
+    const dpr = Math.min(2, window.devicePixelRatio || 1);
+    const { left: vpLeft, top: vpTop } = viewportRef.current;
+    let targetW = 2.6;
+    if (typeof b.p === 'number' && b.p > 0 && Math.abs(b.p - 0.5) > 0.02) {
+      targetW = 1.5 + Math.min(1, b.p) * 2.9;
+    } else if (typeof a.t === 'number' && typeof b.t === 'number' && b.t > a.t) {
+      const dist = Math.hypot(b.x - a.x, b.y - a.y);
+      const speed = dist / Math.max(1, b.t - a.t);
+      targetW = Math.max(1.9, Math.min(3.6, 3.6 - speed * 1.4));
+    }
+    ctx.setTransform(dpr, 0, 0, dpr, -vpLeft * dpr, -vpTop * dpr);
+    ctx.strokeStyle = '#0284c7';
+    ctx.lineCap = 'round';
+    ctx.lineJoin = 'round';
+    ctx.lineWidth = targetW;
+    ctx.beginPath();
+    ctx.moveTo(a.x, a.y);
+    ctx.lineTo(b.x, b.y);
+    ctx.stroke();
+  }, []);
+
+  // Reposition viewport-pinned canvas passively on scroll (zero redraw when idle!)
+  useEffect(() => {
+    const scroller = scrollContainerRef?.current;
+    if (!scroller) return;
+    let rafId = 0;
+    const onScroll = () => {
+      if (rafId) return;
+      rafId = window.requestAnimationFrame(() => {
+        rafId = 0;
+        const past = scroller.scrollLeft > 42;
+        setScrolledPastClef((prev) => (prev === past ? prev : past));
+        if (mode === 'handwriting') {
+          const hadWork =
+            inkStrokesRef.current.length > 0 ||
+            erasingNowRef.current ||
+            inkStaffRef.current !== null;
+          if (hadWork) {
+            redrawInk();
+          } else {
+            syncCanvasViewport();
+          }
+        }
+      });
+    };
+    scroller.addEventListener('scroll', onScroll, { passive: true });
+    return () => {
+      if (rafId) window.cancelAnimationFrame(rafId);
+      scroller.removeEventListener('scroll', onScroll);
+    };
+  }, [mode, redrawInk, scrollContainerRef, syncCanvasViewport]);
 
   useEffect(() => {
     if (mode === 'handwriting') {
@@ -1872,12 +1967,15 @@ export const ScoreEditorCanvasOverlay: React.FC<ScoreEditorCanvasOverlayProps> =
     const hitStaff = geom
       ? geom.measures.find(
           (m) =>
-            pt.x >= m.x - m.lineSpacing * 1.6 &&
-            pt.x <= m.x + m.width + m.lineSpacing * 1.6 &&
-            pt.y >= m.staffTopY - m.lineSpacing * 4.5 &&
-            pt.y <= m.staffBottomY + m.lineSpacing * 4.5
+            pt.x >= m.x - m.lineSpacing * 1.2 &&
+            pt.x <= m.x + m.width + m.lineSpacing * 1.2 &&
+            pt.y >= m.staffTopY - m.lineSpacing * 1.9 &&
+            pt.y <= m.staffBottomY + m.lineSpacing * 1.9
         )
       : undefined;
+
+    prevInkStaffRef.current = inkStaffRef.current;
+    tapTargetStaffRef.current = hitStaff?.staff ?? null;
 
     // Measure-change auto-commit: commit previous measure first, then STILL record the new stroke!
     // Switching between treble and bass inside the same measure keeps the batch intact.
@@ -1980,9 +2078,15 @@ export const ScoreEditorCanvasOverlay: React.FC<ScoreEditorCanvasOverlayProps> =
     const pressure = e.pointerType === 'pen' ? e.pressure : undefined;
     const cur = inkStrokesRef.current[inkStrokesRef.current.length - 1];
     if (cur) {
-      cur.push({ x: pt.x, y: pt.y, t: Date.now(), p: pressure });
+      const nextPt: InkPoint = { x: pt.x, y: pt.y, t: Date.now(), p: pressure };
+      const prevPt = cur[cur.length - 1];
+      cur.push(nextPt);
+      if (prevPt) {
+        drawLastInkSegment(prevPt, nextPt);
+      } else {
+        redrawInk();
+      }
     }
-    redrawInk();
   };
 
   const handleInkUp = (e: React.PointerEvent<HTMLCanvasElement>) => {
@@ -2090,10 +2194,14 @@ export const ScoreEditorCanvasOverlay: React.FC<ScoreEditorCanvasOverlayProps> =
 
     const finishedStroke = inkStrokesRef.current[inkStrokesRef.current.length - 1];
     const startedOutside = startedOutsideAllStavesRef.current;
+    const tappedOtherStaff =
+      tapTargetStaffRef.current !== null &&
+      prevInkStaffRef.current !== null &&
+      tapTargetStaffRef.current !== prevInkStaffRef.current;
     startedOutsideAllStavesRef.current = false;
 
-    // Tiny quick tap in empty space outside all staves when strokes are pending -> "Set"!
-    if (startedOutside && finishedStroke && inkStrokesRef.current.length >= 2) {
+    // Quick tap in empty space OR in the other staff when strokes are pending -> commit ("Set")!
+    if ((startedOutside || tappedOtherStaff) && finishedStroke && inkStrokesRef.current.length >= 2) {
       const p0 = finishedStroke[0];
       let maxDisp = 0;
       let pathLen = 0;
@@ -2105,7 +2213,7 @@ export const ScoreEditorCanvasOverlay: React.FC<ScoreEditorCanvasOverlayProps> =
         );
       }
       const dur = Date.now() - (p0.t ?? Date.now());
-      if (maxDisp <= 9 && pathLen <= 14 && dur <= 260) {
+      if (maxDisp <= 14 && pathLen <= 22 && dur <= 320) {
         inkStrokesRef.current.pop();
         setInkStrokeCount(inkStrokesRef.current.length);
         runInkRecognition();
@@ -2113,7 +2221,136 @@ export const ScoreEditorCanvasOverlay: React.FC<ScoreEditorCanvasOverlayProps> =
       }
     }
     if (geom && finishedStroke) {
-      // Instant scribble-delete over existing rendered notes without waiting for "Set"
+      // 1) Instant vertical barline gesture across staff(s) -> insert new blank measure
+      const priorStrokes = inkStrokesRef.current.slice(0, -1);
+      const barAct = detectBarlineStroke(finishedStroke, geom, priorStrokes);
+      if (barAct) {
+        inkStrokesRef.current.pop();
+        setInkStrokeCount(inkStrokesRef.current.length);
+        if (inkStrokesRef.current.length > 0) {
+          const pending = recognizeDirectInk(inkStrokesRef.current, geom);
+          clearInk();
+          if (pending.length > 0) {
+            commitInkActions(pending);
+          }
+        } else {
+          redrawInk();
+        }
+        const curBase = xml;
+        const addedXml = insertBlankMeasureAfter(curBase, barAct.measureNumber);
+        if (addedXml !== curBase) {
+          onActiveMeasureChange?.(barAct.measureNumber + 1);
+          onApplyXml(addedXml, { measureNumber: barAct.measureNumber + 1 });
+          showToast(barAct.label, true);
+        }
+        return;
+      }
+
+      // 2) Instant scribble-delete over ANY symbol (Dynamics, Hairpins, Chords, Form Marks, Dots, Accidentals, Notes)
+      const scrib = isQuickScribbleStroke(finishedStroke, geom);
+      if (scrib) {
+        const popAndRefresh = () => {
+          inkStrokesRef.current.pop();
+          const remaining = inkStrokesRef.current.length;
+          setInkStrokeCount(remaining);
+          if (remaining === 0) {
+            inkMeasureRef.current = null;
+            inkStaffRef.current = null;
+            setActiveInkStaff(null);
+            setLivePreviewActions([]);
+          } else {
+            scheduleLivePreview();
+          }
+          redrawInk();
+        };
+
+        // 2a) Check Dynamics below staff
+        for (const dyn of dynamics) {
+          const mBox =
+            geom.measures.find((m) => m.measureNumber === dyn.measureNumber && m.staff === dyn.staff) ||
+            geom.measures.find((m) => m.measureNumber === dyn.measureNumber);
+          if (!mBox) continue;
+          const dyTop = mBox.staffBottomY + mBox.lineSpacing * 0.4;
+          const dyBot = mBox.staffBottomY + mBox.lineSpacing * 3.4;
+          if (
+            scrib.cx >= mBox.x - 4 &&
+            scrib.cx <= mBox.x + 64 &&
+            scrib.cy >= dyTop &&
+            scrib.cy <= dyBot &&
+            onDeleteDynamic
+          ) {
+            popAndRefresh();
+            onDeleteDynamic(dyn.measureNumber, dyn.value, dyn.directionIndex);
+            showToast(`Dynamik ${dyn.value} gelöscht`, true);
+            return;
+          }
+        }
+
+        // 2b) Check Hairpins (Crescendo / Diminuendo) below staff
+        for (const hp of hairpins) {
+          const b0 =
+            geom.measures.find((m) => m.measureNumber === hp.startMeasure && m.staff === hp.staff) ||
+            geom.measures.find((m) => m.measureNumber === hp.startMeasure);
+          const b1 =
+            geom.measures.find((m) => m.measureNumber === hp.endMeasure && m.staff === hp.staff) ||
+            geom.measures.find((m) => m.measureNumber === hp.endMeasure);
+          if (!b0 || !b1) continue;
+          const hpTop = b0.staffBottomY + b0.lineSpacing * 1.4;
+          const hpBot = b0.staffBottomY + b0.lineSpacing * 4.8;
+          const hpRight = b1.x + b1.width;
+          if (
+            scrib.cx >= b0.x &&
+            scrib.cx <= hpRight &&
+            scrib.cy >= hpTop &&
+            scrib.cy <= hpBot &&
+            onDeleteHairpin
+          ) {
+            popAndRefresh();
+            onDeleteHairpin(hp.startMeasure, hp.type);
+            showToast(hp.type === 'crescendo' ? 'Crescendo gelöscht' : 'Diminuendo gelöscht', true);
+            return;
+          }
+        }
+
+        // 2c) Check Chords & Rehearsal/Form Marks above staff
+        const aboveMeasure = geom.measures.find(
+          (m) =>
+            scrib.cx >= m.x - m.lineSpacing &&
+            scrib.cx <= m.x + m.width + m.lineSpacing &&
+            scrib.cy < m.staffTopY - m.lineSpacing * 0.35 &&
+            scrib.cy >= m.staffTopY - m.lineSpacing * 5.5
+        );
+        if (aboveMeasure) {
+          const hs = getMeasureHarmonies(xml, aboveMeasure.measureNumber);
+          if (hs.length > 0) {
+            const relBeat =
+              ((scrib.cx - aboveMeasure.x) / Math.max(1, aboveMeasure.width)) *
+              Math.max(1, aboveMeasure.beats);
+            const closest = hs.reduce((best, cur) =>
+              Math.abs(cur.beatOffset - relBeat) < Math.abs(best.beatOffset - relBeat) ? cur : best
+            );
+            const nextXml = deleteHarmonyInMeasure(xml, aboveMeasure.measureNumber, closest.beatOffset);
+            if (nextXml !== xml) {
+              popAndRefresh();
+              onApplyXml(nextXml, { measureNumber: aboveMeasure.measureNumber });
+              showToast(`Akkord ${closest.displayText} gelöscht`, true);
+              return;
+            }
+          }
+          const reh = getMeasureRehearsalMark(xml, aboveMeasure.measureNumber);
+          if (reh) {
+            const nextXml = setMeasureRehearsalMark(xml, aboveMeasure.measureNumber, null);
+            if (nextXml !== xml) {
+              popAndRefresh();
+              onApplyXml(nextXml, { measureNumber: aboveMeasure.measureNumber });
+              showToast(`Marker ${reh} gelöscht`, true);
+              return;
+            }
+          }
+        }
+      }
+
+      // 2d) Instant scribble-delete over existing rendered notes / dots / accidentals
       const delAct = detectScribbleDeleteStroke(finishedStroke, geom);
       if (delAct && delAct.targets.length > 0) {
         inkStrokesRef.current.pop();
@@ -3010,7 +3247,86 @@ export const ScoreEditorCanvasOverlay: React.FC<ScoreEditorCanvasOverlayProps> =
           );
         })()}
 
-        {/* Full-sheet Transparent Handwriting Ink Canvas */}
+        {/* Pixel-Accurate Translucent Sticky Clef & Key Gutter (Linear Single-Line Mode) */}
+        {linearMode && scrolledPastClef && geom && geom.measures.length > 0 && (() => {
+          const staffMap = new Map<number, MeasureStaffGeometry>();
+          for (const ms of geom.measures) {
+            if (!staffMap.has(ms.staff)) staffMap.set(ms.staff, ms);
+          }
+          const staves = Array.from(staffMap.values()).sort((a, b) => a.staff - b.staff);
+          if (staves.length === 0) return null;
+          return (
+            <div
+              aria-hidden="true"
+              style={{
+                position: 'sticky',
+                left: 0,
+                top: 0,
+                width: 0,
+                height: 0,
+                zIndex: 15,
+                pointerEvents: 'none',
+                overflow: 'visible',
+              }}
+            >
+              {staves.map((st) => {
+                const ls = st.lineSpacing || 10;
+                const glyph = st.clef.startsWith('F') ? '𝄢' : st.clef.startsWith('C') ? '𝄡' : '𝄞';
+                const topPx = st.clef.startsWith('F')
+                  ? st.staffTopY - ls * 0.45
+                  : st.clef.startsWith('C')
+                    ? st.staffTopY - ls * 0.25
+                    : st.staffTopY - ls * 1.45;
+                const fontPx = st.clef.startsWith('F') ? ls * 4.3 : st.clef.startsWith('C') ? ls * 4.4 : ls * 6.8;
+                return (
+                  <div
+                    key={st.staff}
+                    style={{
+                      position: 'absolute',
+                      left: 0,
+                      top: `${st.staffTopY - ls * 0.6}px`,
+                      width: `${Math.max(42, ls * 5.2)}px`,
+                      height: `${st.staffBottomY - st.staffTopY + ls * 1.2}px`,
+                      background: 'linear-gradient(90deg, rgba(255,255,255,0.88) 68%, rgba(255,255,255,0) 100%)',
+                      pointerEvents: 'none',
+                    }}
+                  >
+                    <span
+                      style={{
+                        position: 'absolute',
+                        left: `${Math.max(4, ls * 0.5)}px`,
+                        top: `${topPx - (st.staffTopY - ls * 0.6)}px`,
+                        fontSize: `${fontPx}px`,
+                        lineHeight: 1,
+                        color: 'rgba(15, 23, 42, 0.52)',
+                        fontFamily: '"Noto Music", "Bravura", "Apple Symbols", "Segoe UI Symbol", serif',
+                      }}
+                    >
+                      {glyph}
+                    </span>
+                    {st.keyFifths !== 0 && (
+                      <span
+                        style={{
+                          position: 'absolute',
+                          left: `${Math.max(26, ls * 3.1)}px`,
+                          top: `${ls * 1.1}px`,
+                          fontSize: `${Math.max(10, ls * 1.15)}px`,
+                          fontWeight: 700,
+                          color: 'rgba(15, 23, 42, 0.55)',
+                          fontFamily: 'Georgia, serif',
+                        }}
+                      >
+                        {st.keyFifths > 0 ? `${st.keyFifths}♯` : `${Math.abs(st.keyFifths)}♭`}
+                      </span>
+                    )}
+                  </div>
+                );
+              })}
+            </div>
+          );
+        })()}
+
+        {/* Viewport-Pinned 120FPS Handwriting Ink Canvas */}
         {mode === 'handwriting' && (
           <canvas
             ref={inkCanvasRef}

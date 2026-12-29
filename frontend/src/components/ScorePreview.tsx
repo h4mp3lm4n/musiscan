@@ -938,45 +938,6 @@ export const ScorePreview: React.FC<ScorePreviewProps> = ({
     if (osmd.cursor?.CursorOptions) {
       osmd.cursor.CursorOptions.follow = shouldFollow;
     }
-    const wantMultiRest = !editorActive;
-    const cw = containerRef.current?.clientWidth || window.innerWidth;
-    const isNarrow = cw < 560;
-    if (
-      osmd.EngravingRules.AutoGenerateMultipleRestMeasuresFromRestMeasures !== wantMultiRest ||
-      osmd.EngravingRules.RenderMultipleRestMeasures !== wantMultiRest ||
-      osmd.EngravingRules.StretchLastSystemLine !== editorActive
-    ) {
-      osmd.EngravingRules.AutoGenerateMultipleRestMeasuresFromRestMeasures = wantMultiRest;
-      osmd.EngravingRules.RenderMultipleRestMeasures = wantMultiRest;
-      if (editorActive) {
-        osmd.EngravingRules.StaffDistance = isNarrow ? 7.4 : 8.5;
-        osmd.EngravingRules.BetweenStaffDistance = isNarrow ? 6.2 : 7.2;
-        osmd.EngravingRules.MinimumDistanceBetweenSystems = isNarrow ? 5.5 : 6.5;
-        osmd.EngravingRules.VoiceSpacingAddendVexflow = isNarrow ? 3.2 : 4.2;
-        osmd.EngravingRules.StretchLastSystemLine = true;
-      } else {
-        osmd.EngravingRules.StaffDistance = isNarrow ? 6.2 : 7.0;
-        osmd.EngravingRules.BetweenStaffDistance = isNarrow ? 5.0 : 6.0;
-        osmd.EngravingRules.MinimumDistanceBetweenSystems = isNarrow ? 3.2 : 4.2;
-        osmd.EngravingRules.VoiceSpacingAddendVexflow = isNarrow ? 1.8 : 3.0;
-        osmd.EngravingRules.StretchLastSystemLine = false;
-      }
-      if (displayModeRef.current !== 'scan' && containerRef.current && osmd.Sheet) {
-        const sTop = scoreScrollRef.current?.scrollTop ?? 0;
-        const sLeft = scoreScrollRef.current?.scrollLeft ?? 0;
-        try {
-          osmd.updateGraphic();
-          osmd.render();
-          setScoreRenderVersion((v) => v + 1);
-          if (scoreScrollRef.current) {
-            scoreScrollRef.current.scrollTop = sTop;
-            scoreScrollRef.current.scrollLeft = sLeft;
-          }
-        } catch {
-          // ignore if sheet is not ready yet
-        }
-      }
-    }
   }, [editorActive]);
   const [editorTargetStaff, setEditorTargetStaff] = useState<number>(1);
   const [editorTargetMeasure, setEditorTargetMeasure] = useState<number>(1);
@@ -2026,16 +1987,17 @@ export const ScorePreview: React.FC<ScorePreviewProps> = ({
         const containerW = containerEl.clientWidth || window.innerWidth;
         const isNarrowMobile = containerW < 560;
         const shouldFollow = !editorActiveRef.current && displayModeRef.current !== 'scan';
-        const wantMultiRest = !editorActiveRef.current;
+        const wantMultiRest = false; // Show measures in the exact same structure as the saved file!
+        const wantLinear = editorActiveRef.current && editorLinearModeRef.current;
 
-        const lockedPrevHeight = preservePlayback ? containerEl.offsetHeight : 0;
-        const lockedPrevWidth = preservePlayback ? containerEl.offsetWidth : 0;
-        if (preservePlayback && lockedPrevHeight > 0) {
-          containerEl.style.minHeight = `${lockedPrevHeight}px`;
-          containerEl.style.minWidth = `${lockedPrevWidth}px`;
+        if (wantLinear) {
+          containerEl.style.minHeight = '';
+          containerEl.style.minWidth = '';
+        } else if (preservePlayback && containerEl.offsetHeight > 0) {
+          containerEl.style.minHeight = `${containerEl.offsetHeight}px`;
+          containerEl.style.minWidth = `${containerEl.offsetWidth}px`;
         }
 
-        const wantLinear = editorActiveRef.current && editorLinearModeRef.current;
         let osmd = preservePlayback ? osmdRef.current : null;
         if (osmd && Boolean(osmd.EngravingRules.RenderSingleHorizontalStaffline) !== wantLinear) {
           osmd = null;
@@ -2047,6 +2009,14 @@ export const ScorePreview: React.FC<ScorePreviewProps> = ({
           }
           osmd.EngravingRules.AutoGenerateMultipleRestMeasuresFromRestMeasures = wantMultiRest;
           osmd.EngravingRules.RenderMultipleRestMeasures = wantMultiRest;
+          osmd.EngravingRules.RenderSingleHorizontalStaffline = wantLinear;
+          if (wantLinear) {
+            try {
+              osmd.clear();
+            } catch {
+              // ignore
+            }
+          }
         } else {
           try {
             osmdRef.current?.clear();
@@ -2088,13 +2058,13 @@ export const ScorePreview: React.FC<ScorePreviewProps> = ({
             osmd.EngravingRules.PageTopMargin = isNarrowMobile ? 1.2 : 1.6;
             osmd.EngravingRules.PageLeftMargin = isNarrowMobile ? 0.8 : 2.0;
             osmd.EngravingRules.PageRightMargin = isNarrowMobile ? 0.8 : 2.0;
-            osmd.EngravingRules.StaffDistance = isNarrowMobile ? 7.4 : 8.5;
-            osmd.EngravingRules.BetweenStaffDistance = isNarrowMobile ? 6.2 : 7.2;
-            osmd.EngravingRules.MinimumDistanceBetweenSystems = isNarrowMobile ? 5.5 : 6.5;
-            osmd.EngravingRules.MinSkyBottomDistBetweenSystems = isNarrowMobile ? 3.8 : 4.8;
-            osmd.EngravingRules.VoiceSpacingMultiplierVexflow = isNarrowMobile ? 0.82 : 0.92;
-            osmd.EngravingRules.VoiceSpacingAddendVexflow = isNarrowMobile ? 3.2 : 4.2;
-            osmd.EngravingRules.StretchLastSystemLine = true;
+            osmd.EngravingRules.StaffDistance = isNarrowMobile ? 7.0 : 7.8;
+            osmd.EngravingRules.BetweenStaffDistance = isNarrowMobile ? 5.8 : 6.6;
+            osmd.EngravingRules.MinimumDistanceBetweenSystems = isNarrowMobile ? 4.8 : 5.5;
+            osmd.EngravingRules.MinSkyBottomDistBetweenSystems = isNarrowMobile ? 3.6 : 4.4;
+            osmd.EngravingRules.VoiceSpacingMultiplierVexflow = isNarrowMobile ? 0.78 : 0.88;
+            osmd.EngravingRules.VoiceSpacingAddendVexflow = isNarrowMobile ? 2.4 : 3.2;
+            osmd.EngravingRules.StretchLastSystemLine = false;
           } else if (isNarrowMobile) {
             osmd.EngravingRules.CompactMode = true;
             osmd.EngravingRules.PageTopMargin = 1.1;
@@ -4118,6 +4088,11 @@ export const ScorePreview: React.FC<ScorePreviewProps> = ({
     return activeXml ? listScoreDynamics(activeXml) : [];
   }, [editedXml, scoreRenderVersion]);
 
+  const scoreHarmonies = useMemo(() => {
+    const activeXml = editedXml ?? rawXmlRef.current ?? '';
+    return activeXml ? getAllScoreHarmonies(activeXml) : [];
+  }, [editedXml, scoreRenderVersion]);
+
   const scoreHeader = useMemo(() => {
     const activeXml = editedXml ?? rawXmlRef.current ?? '';
     return extractScoreHeaderMetadata(activeXml, {
@@ -5086,72 +5061,67 @@ export const ScorePreview: React.FC<ScorePreviewProps> = ({
                   </div>
                 </header>
               )}
-              {(() => {
-                const xmlNow = editedXml ?? rawXmlRef.current;
-                const scoreHarmonies = xmlNow ? getAllScoreHarmonies(xmlNow) : [];
-                if (scoreHarmonies.length === 0) return null;
-                return (
-                  <div
-                    className="row gap-2 wrap"
-                    style={{
-                      padding: '6px 14px',
-                      justifyContent: 'center',
-                      borderBottom: '1px solid rgba(148,163,184,0.2)',
-                    }}
+              {scoreHarmonies.length > 0 && (
+                <div
+                  className="row gap-2 wrap"
+                  style={{
+                    padding: '6px 14px',
+                    justifyContent: 'center',
+                    borderBottom: '1px solid rgba(148,163,184,0.2)',
+                  }}
+                >
+                  <button
+                    type="button"
+                    className={`btn btn-xs ${showGuitarDiagrams ? 'btn-primary' : 'btn-secondary'}`}
+                    onClick={() => setShowGuitarDiagrams((v) => !v)}
                   >
-                    <button
-                      type="button"
-                      className={`btn btn-xs ${showGuitarDiagrams ? 'btn-primary' : 'btn-secondary'}`}
-                      onClick={() => setShowGuitarDiagrams((v) => !v)}
-                    >
-                      Gitarren-Griffe ({scoreHarmonies.length})
-                    </button>
-                    {showGuitarDiagrams && (
-                      <label className="row gap-1 tiny">
-                        <span>Capo</span>
-                        <select
-                          className="compact-tool-select"
-                          value={guitarCapo}
-                          onChange={(e) => setGuitarCapo(parseInt(e.target.value, 10) || 0)}
-                        >
-                          {[0, 1, 2, 3, 4, 5, 6, 7, 8, 9].map((c) => (
-                            <option key={c} value={c}>
-                              {c === 0 ? 'Off' : `Bund ${c}`}
-                            </option>
-                          ))}
-                        </select>
-                      </label>
-                    )}
-                    {showGuitarDiagrams && (
-                      <div
-                        className="row gap-2"
-                        style={{
-                          width: '100%',
-                          overflowX: 'auto',
-                          justifyContent: 'center',
-                          color: '#0f172a',
-                          paddingTop: 4,
-                        }}
+                    Gitarren-Griffe ({scoreHarmonies.length})
+                  </button>
+                  {showGuitarDiagrams && (
+                    <label className="row gap-1 tiny">
+                      <span>Capo</span>
+                      <select
+                        className="compact-tool-select"
+                        value={guitarCapo}
+                        onChange={(e) => setGuitarCapo(parseInt(e.target.value, 10) || 0)}
                       >
-                        {scoreHarmonies.map((ch) => (
-                          <span
-                            key={`${ch}-${guitarCapo}`}
-                            style={{
-                              display: 'inline-flex',
-                              padding: 3,
-                              borderRadius: 6,
-                              background: 'rgba(241,245,249,0.9)',
-                            }}
-                            dangerouslySetInnerHTML={{
-                              __html: renderChordDiagramSvg(ch, guitarCapo),
-                            }}
-                          />
+                        {[0, 1, 2, 3, 4, 5, 6, 7, 8, 9].map((c) => (
+                          <option key={c} value={c}>
+                            {c === 0 ? 'Off' : `Bund ${c}`}
+                          </option>
                         ))}
-                      </div>
-                    )}
-                  </div>
-                );
-              })()}
+                      </select>
+                    </label>
+                  )}
+                  {showGuitarDiagrams && (
+                    <div
+                      className="row gap-2"
+                      style={{
+                        width: '100%',
+                        overflowX: 'auto',
+                        justifyContent: 'center',
+                        color: '#0f172a',
+                        paddingTop: 4,
+                      }}
+                    >
+                      {scoreHarmonies.map((ch) => (
+                        <span
+                          key={`${ch}-${guitarCapo}`}
+                          style={{
+                            display: 'inline-flex',
+                            padding: 3,
+                            borderRadius: 6,
+                            background: 'rgba(241,245,249,0.9)',
+                          }}
+                          dangerouslySetInnerHTML={{
+                            __html: renderChordDiagramSvg(ch, guitarCapo),
+                          }}
+                        />
+                      ))}
+                    </div>
+                  )}
+                </div>
+              )}
               {editorActive && displayMode === 'score' && (
                 <div
                   className="row gap-2"
@@ -5162,8 +5132,7 @@ export const ScorePreview: React.FC<ScorePreviewProps> = ({
                     padding: '4px 10px',
                     width: 'fit-content',
                     borderRadius: '0 0 10px 0',
-                    background: 'rgba(255,255,255,0.78)',
-                    backdropFilter: 'blur(6px)',
+                    background: 'rgba(255,255,255,0.92)',
                     borderBottom: '1px solid rgba(148,163,184,0.28)',
                     borderRight: '1px solid rgba(148,163,184,0.28)',
                   }}
@@ -5184,40 +5153,6 @@ export const ScorePreview: React.FC<ScorePreviewProps> = ({
                 </div>
               )}
               <div className="score-notation-stage" style={editorActive && editorLinearMode ? { position: 'relative' } : undefined}>
-              {editorActive && editorLinearMode && displayMode === 'score' && (
-                <div
-                  aria-hidden="true"
-                  style={{
-                    position: 'sticky',
-                    left: 0,
-                    top: 0,
-                    width: 44,
-                    marginRight: -44,
-                    zIndex: 14,
-                    pointerEvents: 'none',
-                    display: 'inline-flex',
-                    flexDirection: 'column',
-                    justifyContent: 'space-around',
-                    alignItems: 'center',
-                    alignSelf: 'stretch',
-                    minHeight: 160,
-                    background: 'linear-gradient(90deg, rgba(255,255,255,0.82) 60%, rgba(255,255,255,0) 100%)',
-                    backdropFilter: 'blur(3px)',
-                    color: 'rgba(15,23,42,0.48)',
-                    fontSize: 30,
-                    lineHeight: 1,
-                    float: 'left',
-                  }}
-                >
-                  <span>𝄞</span>
-                  {staffTracks.length >= 2 && <span>𝄢</span>}
-                  {editorKeyFifths !== 0 && (
-                    <span style={{ fontSize: 12, fontWeight: 700, fontFamily: 'Georgia, serif' }}>
-                      {editorKeyFifths > 0 ? `${editorKeyFifths}♯` : `${Math.abs(editorKeyFifths)}♭`}
-                    </span>
-                  )}
-                </div>
-              )}
               <div
                 ref={containerRef}
                 className="osmd-container clickable-score"

@@ -885,6 +885,142 @@ function boxesClose(a: StrokeMetrics, b: StrokeMetrics, hGap: number, vGap: numb
   return dx <= hGap && dy <= vGap;
 }
 
+/**
+ * Checks whether a single ink stroke is a compact/fast scratch-out scribble gesture.
+ * Shared across note, dot, accidental, dynamic, hairpin, chord, and form-marker deletion.
+ */
+export function isQuickScribbleStroke(
+  stroke: InkStroke,
+  geom: ScoreGeometryMap
+): {
+  cx: number;
+  cy: number;
+  minX: number;
+  maxX: number;
+  minY: number;
+  maxY: number;
+  width: number;
+  height: number;
+  ls: number;
+  measure: MeasureStaffGeometry | null;
+} | null {
+  if (!stroke || stroke.length < 6 || !geom.measures.length) return null;
+  const avgLs = defaultLineSpacing(geom);
+  const m = analyzeStroke(stroke, 0, avgLs);
+  const measure = findMeasureForPoint(geom, m.cx, m.cy);
+  const ls = measure?.lineSpacing ?? avgLs;
+  const xRevs = countAxisReversals(m.points, 'x', Math.max(2.2, ls * 0.2));
+  const yRevs = countAxisReversals(m.points, 'y', Math.max(2.2, ls * 0.2));
+  if (
+    (xRevs >= 3 || yRevs >= 3) &&
+    Math.max(m.width, m.height) >= ls * 0.5 &&
+    m.pathLen >= (m.width + m.height) * 1.95
+  ) {
+    return {
+      cx: m.cx,
+      cy: m.cy,
+      minX: m.minX,
+      maxX: m.maxX,
+      minY: m.minY,
+      maxY: m.maxY,
+      width: m.width,
+      height: m.height,
+      ls,
+      measure,
+    };
+  }
+  return null;
+}
+
+/**
+ * Detects a clean vertical barline stroke drawn across staff lines (single staff or grand staff)
+ * so the user can insert a new blank measure immediately with one vertical slash.
+ */
+export function detectBarlineStroke(
+  stroke: InkStroke,
+  geom: ScoreGeometryMap,
+  otherStrokes: InkStroke[] = []
+): DirectInkBarlineAction | null {
+  if (!stroke || stroke.length < 2 || !geom.measures.length) return null;
+  const avgLs = defaultLineSpacing(geom);
+  const m = analyzeStroke(stroke, 0, avgLs);
+  if (m.height < avgLs * 3.6) return null;
+  if (m.width > Math.max(14, avgLs * 1.25)) return null;
+  if (m.xReversals > 1 || m.yReversals > 0) return null;
+  if (m.pathLen > m.height * 1.32) return null;
+
+  // Group staves horizontally overlapping the stroke's X coordinate by measureNumber
+  const byMeasure = new Map<number, MeasureStaffGeometry[]>();
+  for (const ms of geom.measures) {
+    if (m.cx >= ms.x - ms.lineSpacing * 1.5 && m.cx <= ms.x + ms.width + ms.lineSpacing * 1.5) {
+      const arr = byMeasure.get(ms.measureNumber) ?? [];
+      arr.push(ms);
+      byMeasure.set(ms.measureNumber, arr);
+    }
+  }
+  if (byMeasure.size === 0) return null;
+
+  // Pick closest measure horizontally
+  let bestM = -1;
+  let bestStaves: MeasureStaffGeometry[] = [];
+  let bestDist = Infinity;
+  for (const [mNum, staves] of byMeasure.entries()) {
+    const cx = staves[0].x + staves[0].width / 2;
+    const d = Math.abs(m.cx - cx);
+    if (d < bestDist) {
+      bestDist = d;
+      bestM = mNum;
+      bestStaves = staves.slice().sort((a, b) => a.staffTopY - b.staffTopY);
+    }
+  }
+  if (bestM < 0 || bestStaves.length === 0) return null;
+
+  const ls = bestStaves[0].lineSpacing;
+  // Grand staff (2+ staves): vertical stroke bridging from top staff into bottom staff
+  if (bestStaves.length >= 2) {
+    const topStaff = bestStaves[0];
+    const botStaff = bestStaves[bestStaves.length - 1];
+    const bridgeNeeded = Math.max(ls * 4.5, botStaff.staffTopY - topStaff.staffBottomY + ls * 2.5);
+    if (
+      m.minY <= topStaff.staffBottomY + ls * 0.6 &&
+      m.maxY >= botStaff.staffTopY - ls * 0.6 &&
+      m.height >= bridgeNeeded
+    ) {
+      return {
+        kind: 'barline',
+        measureNumber: bestM,
+        x: m.cx,
+        y: m.cy,
+        confidence: 0.96,
+        label: `Neuer Takt nach T.${bestM}`,
+      };
+    }
+    return null;
+  }
+
+  // Single staff: clean vertical line spanning full staff height with no notehead beside/under it
+  const s = bestStaves[0];
+  if (m.minY <= s.staffTopY + ls * 0.45 && m.maxY >= s.staffBottomY - ls * 0.45 && m.height >= ls * 3.8) {
+    const nearExistingNote = s.notes.some((n) => !n.isRest && Math.abs(n.x - m.cx) <= ls * 0.7);
+    if (nearExistingNote) return null;
+    const nearPendingHead = otherStrokes.some((os) => {
+      if (os.length === 0) return false;
+      const om = analyzeStroke(os, 0, ls);
+      return Math.abs(om.cx - m.cx) <= ls * 1.5 && om.cy >= m.minY - ls && om.cy <= m.maxY + ls;
+    });
+    if (nearPendingHead) return null;
+    return {
+      kind: 'barline',
+      measureNumber: bestM,
+      x: m.cx,
+      y: m.cy,
+      confidence: 0.9,
+      label: `Neuer Takt nach T.${bestM}`,
+    };
+  }
+  return null;
+}
+
 function detectScribbleDeleteFromMetrics(
   m: StrokeMetrics,
   geom: ScoreGeometryMap,
@@ -896,8 +1032,8 @@ function detectScribbleDeleteFromMetrics(
   const yRevs = countAxisReversals(m.points, 'y', Math.max(2.2, ls * 0.2));
   if (
     (xRevs >= 3 || yRevs >= 3) &&
-    Math.max(m.width, m.height) >= ls * 0.55 &&
-    m.pathLen >= (m.width + m.height) * 2.05 &&
+    Math.max(m.width, m.height) >= ls * 0.5 &&
+    m.pathLen >= (m.width + m.height) * 1.95 &&
     m.points.length >= 6
   ) {
     // Priority 1: small scribble over an augmentation dot right of an existing pitched note
