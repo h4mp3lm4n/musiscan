@@ -803,6 +803,8 @@ export const ScorePreview: React.FC<ScorePreviewProps> = ({
   const stepsRef = useRef<PlaybackStep[]>([]);
   const totalBeatsRef = useRef<number>(0);
   const rawXmlRef = useRef<string | null>(null);
+  const musicXmlUrlRef = useRef<string | null>(musicXmlUrl);
+  musicXmlUrlRef.current = musicXmlUrl;
   const xmlSystemBreaksRef = useRef<number[]>([]);
   const prevMusicXmlByProjectRef = useRef<{ projectId?: string; url: string | null }>({
     projectId: undefined,
@@ -1883,13 +1885,13 @@ export const ScorePreview: React.FC<ScorePreviewProps> = ({
     let maxBeats = 0;
     let maxMeasure = 1;
     let guard = 0;
+    const triggeredNotes = new Set<unknown>();
 
     while (!cursor.Iterator.EndReached && guard < 12000) {
       guard++;
       const iter = cursor.Iterator as unknown as {
         currentTimeStamp: { RealValue: number };
         CurrentMeasureIndex?: number;
-        CurrentRelativeInMeasureTimestamp?: { RealValue: number };
         JumpOccurred?: boolean;
       };
       const rawBeat = iter.currentTimeStamp.RealValue * 4;
@@ -1904,63 +1906,45 @@ export const ScorePreview: React.FC<ScorePreviewProps> = ({
           diff < -0.0001 ||
           (prevMeasureNumber !== null &&
             (measureNumber < prevMeasureNumber || measureNumber > prevMeasureNumber + 1));
-        if (!jumped && Math.abs(diff) <= 0.0001) {
-          // Grace note / ornament / simultaneous stop inside the same measure — keep cumBeat steady!
+        if (jumped) {
+          triggeredNotes.clear();
+          cumBeat += Math.max(0.125, lastAdvance);
+        } else if (Math.abs(diff) <= 0.0001) {
           sameSpotNoJump = true;
-        } else if (diff > 0.0001 && !jumped) {
+        } else {
           cumBeat += diff;
           lastAdvance = diff;
-        } else {
-          // Valid repeat jumped cursor backwards OR volta 2. jumped forward over ending 1. —
-          // advance timeline by previous step's musical duration (no silent gap)!
-          cumBeat += Math.max(0.125, lastAdvance);
         }
       }
       prevRawBeat = rawBeat;
       prevMeasureNumber = measureNumber;
 
-      const curRelTs = iter.CurrentRelativeInMeasureTimestamp?.RealValue;
-      const voiceEntries = cursor.VoicesUnderCursor();
+      const notesUnder = cursor.NotesUnderCursor();
       const stepNotes: StepNote[] = [];
 
-      for (const ve of voiceEntries) {
-        const veAny = ve as unknown as {
-          IsGrace?: boolean;
-          Timestamp?: { RealValue: number };
-          Notes?: typeof ve.Notes;
-        };
-        // Only trigger notes whose VoiceEntry actually starts at this exact timestamp
-        // so sustaining 8th notes in Voice 1 are NEVER re-triggered on intermediate 16th steps of Voice 2!
-        if (
-          !veAny.IsGrace &&
-          typeof curRelTs === 'number' &&
-          typeof veAny.Timestamp?.RealValue === 'number' &&
-          Math.abs(veAny.Timestamp.RealValue - curRelTs) > 0.00015
-        ) {
-          continue;
-        }
-        for (const n of ve.Notes ?? []) {
-          if (n.isRest()) continue;
-          if (n.NoteTie && n.NoteTie.StartNote !== n) continue;
+      for (const n of notesUnder) {
+        if (n.isRest()) continue;
+        if (n.NoteTie && n.NoteTie.StartNote !== n) continue;
+        if (triggeredNotes.has(n)) continue;
+        triggeredNotes.add(n);
 
-          const midi = n.halfTone + 12;
-          if (midi < 21 || midi > 108) continue;
+        const midi = n.halfTone + 12;
+        if (midi < 21 || midi > 108) continue;
 
-          let durBeats = n.Length.RealValue * 4;
-          if (n.NoteTie && n.NoteTie.Notes?.length > 1) {
-            durBeats = n.NoteTie.Notes.reduce((acc, tn) => acc + tn.Length.RealValue * 4, 0);
-          }
-          durBeats = Math.max(0.15, durBeats);
-          if (cumBeat + durBeats > maxBeats) {
-            maxBeats = cumBeat + durBeats;
-          }
-          stepNotes.push({
-            midi,
-            durationBeats: durBeats,
-            velocity: 90,
-            staffKey: n.ParentStaff?.idInMusicSheet ?? 0,
-          });
+        let durBeats = n.Length.RealValue * 4;
+        if (n.NoteTie && n.NoteTie.Notes?.length > 1) {
+          durBeats = n.NoteTie.Notes.reduce((acc, tn) => acc + tn.Length.RealValue * 4, 0);
         }
+        durBeats = Math.max(0.15, durBeats);
+        if (cumBeat + durBeats > maxBeats) {
+          maxBeats = cumBeat + durBeats;
+        }
+        stepNotes.push({
+          midi,
+          durationBeats: durBeats,
+          velocity: 90,
+          staffKey: n.ParentStaff?.idInMusicSheet ?? 0,
+        });
       }
 
       if (cumBeat > maxBeats) maxBeats = cumBeat + 0.5;
@@ -2403,7 +2387,13 @@ export const ScorePreview: React.FC<ScorePreviewProps> = ({
           return merged;
         });
 
-        const { steps, maxBeats, maxMeasure } = extractStepsFromOsmd(osmd);
+        let { steps, maxBeats, maxMeasure } = extractStepsFromOsmd(osmd);
+        if (steps.length === 0 && xmlText.includes('<note')) {
+          const fallbackParsed = parseMusicXmlForPlayback(xmlText, instrument);
+          steps = fallbackParsed.steps;
+          maxBeats = fallbackParsed.maxBeats;
+          maxMeasure = Math.max(maxMeasure, fallbackParsed.maxMeasure);
+        }
         stepsRef.current = steps;
         stepPosCacheRef.current.clear();
         totalBeatsRef.current = maxBeats;
@@ -3302,8 +3292,26 @@ export const ScorePreview: React.FC<ScorePreviewProps> = ({
       return;
     }
 
-    if (!musicXmlUrl || stepsRef.current.length === 0) {
-      setNoXmlHint(true);
+    const xmlSource = editedXml ?? rawXmlRef.current;
+    const hasXmlSource = Boolean(musicXmlUrlRef.current || xmlSource);
+    if (stepsRef.current.length === 0 && xmlSource) {
+      const parsedNow = parseMusicXmlForPlayback(xmlSource, instrument);
+      if (parsedNow.steps.length > 0) {
+        stepsRef.current = parsedNow.steps;
+        totalBeatsRef.current = parsedNow.maxBeats;
+        setTotalBeats(parsedNow.maxBeats);
+        setStepCount(parsedNow.steps.length);
+        setTotalMeasures(parsedNow.maxMeasure);
+      }
+    }
+
+    if (!hasXmlSource) {
+      if (originalPages.length > 0) {
+        setNoXmlHint(true);
+      }
+      return;
+    }
+    if (stepsRef.current.length === 0) {
       return;
     }
 
@@ -3360,10 +3368,13 @@ export const ScorePreview: React.FC<ScorePreviewProps> = ({
     countInBeat,
     countInOn,
     displayMode,
+    editedXml,
     instrument,
     isPaused,
     isPlaying,
     moveOsmdCursorToStep,
+    musicXmlUrl,
+    originalPages.length,
     playMetronomeClick,
     scheduleNextStep,
     stopMetronomeOnly,

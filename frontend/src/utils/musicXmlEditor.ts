@@ -1150,7 +1150,8 @@ function normalizeVoiceRhythmInMeasureDoc(
   measureEl: Element,
   measureNumber: number,
   staff: number,
-  voice: string
+  voice: string,
+  preserveExplicitRests = false
 ): void {
   const { divisions, beats, beatType, barTicks, stavesCount } = getMeasureTimeInfoDoc(
     doc,
@@ -1190,40 +1191,44 @@ function normalizeVoiceRhythmInMeasureDoc(
   const hasPitched = columns.some((c) => !c.isRest);
   const insertAnchorBeforeFirst = columns[0].elements[0];
 
-  // Case A: All rests -> single full-measure rest
+  // Case A: All rests -> collapse to single full-measure rest ONLY when not preserving explicit user rests
   if (!hasPitched) {
-    const firstEl = columns[0].elements[0];
-    const isAlreadyClean =
-      columns.length === 1 &&
-      columns[0].elements.length === 1 &&
-      firstEl.getElementsByTagName('rest')[0]?.getAttribute('measure') === 'yes' &&
-      columns[0].ticks === barTicks;
-    if (!isAlreadyClean) {
-      const fullRest = buildBeatAlignedRestElements(
-        doc,
-        divisions,
-        0,
-        barTicks,
-        beats,
-        beatType,
-        barTicks,
-        voice,
-        staff
-      )[0];
-      measureEl.insertBefore(fullRest, insertAnchorBeforeFirst);
-      for (const col of columns) {
-        for (const el of col.elements) {
-          if (el.parentNode === measureEl) measureEl.removeChild(el);
+    if (!preserveExplicitRests) {
+      const firstEl = columns[0].elements[0];
+      const isAlreadyClean =
+        columns.length === 1 &&
+        columns[0].elements.length === 1 &&
+        firstEl.getElementsByTagName('rest')[0]?.getAttribute('measure') === 'yes' &&
+        columns[0].ticks === barTicks;
+      if (!isAlreadyClean) {
+        const fullRest = buildBeatAlignedRestElements(
+          doc,
+          divisions,
+          0,
+          barTicks,
+          beats,
+          beatType,
+          barTicks,
+          voice,
+          staff
+        )[0];
+        measureEl.insertBefore(fullRest, insertAnchorBeforeFirst);
+        for (const col of columns) {
+          for (const el of col.elements) {
+            if (el.parentNode === measureEl) measureEl.removeChild(el);
+          }
         }
       }
     }
   } else {
-    // Case B: Pitched notes present -> strictly enforce sum(ticks) <= barTicks
+    // Case B: Pitched notes present -> NEVER shorten or delete existing pitched notes!
+    // Only shrink/drop placeholder rests when overfull; leave overfull pitched measures
+    // intact so the UI highlights them visually as rhythmically invalid.
     const activeCols = columns.filter((c) => !c.isGrace);
     const sumTicks = () => activeCols.reduce((acc, c) => acc + c.ticks, 0);
 
     let total = sumTicks();
-    if (total > barTicks) {
+    if (total > barTicks && !preserveExplicitRests) {
       // 1) Shrink / drop trailing rests from the end
       let excess = total - barTicks;
       for (let i = activeCols.length - 1; i >= 0 && excess > 0; i--) {
@@ -1232,44 +1237,15 @@ function normalizeVoiceRhythmInMeasureDoc(
         activeCols[i].ticks -= drop;
         excess -= drop;
       }
-      // 2) Shrink / drop interior rests from the end
-      for (let i = activeCols.length - 1; i >= 0 && excess > 0; i--) {
-        if (!activeCols[i].isRest || activeCols[i].ticks <= 0) continue;
-        const drop = Math.min(activeCols[i].ticks, excess);
-        activeCols[i].ticks -= drop;
-        excess -= drop;
-      }
-      // 3) Clamp overflowing pitched columns so measure NEVER exceeds barTicks
-      if (excess > 0) {
-        let cursor = 0;
-        const pitchedCount = activeCols.filter((c) => !c.isRest).length;
-        for (let i = 0; i < activeCols.length; i++) {
-          const col = activeCols[i];
-          if (col.ticks <= 0) continue;
-          if (cursor >= barTicks) {
-            if (pitchedCount > 1 || col.isRest) {
-              col.ticks = 0;
-            }
-          } else if (cursor + col.ticks > barTicks) {
-            const clamped = Math.max(1, barTicks - cursor);
-            col.ticks = clamped;
-            if (!col.isRest) {
-              setColumnTicks(doc, col.elements, divisions, clamped);
-            }
-            cursor = barTicks;
-          } else {
-            cursor += col.ticks;
-          }
-        }
-      }
+      // 2) Drop/shrink zeroed-out trailing rests cleanly without touching pitched notes
+      total = sumTicks();
     }
 
-    // Rebuild stream in place, merging consecutive rests into beat-aligned rests
-    // and appending remainder rests if underfull.
+    // Rebuild stream in place (merging consecutive rests ONLY when not preserving explicit user rests)
     const removedZeroCols: Element[] = [];
     const liveCols: VoiceCol[] = [];
     for (const col of columns) {
-      if (!col.isGrace && col.ticks <= 0) {
+      if (!col.isGrace && col.ticks <= 0 && col.isRest) {
         removedZeroCols.push(...col.elements);
       } else {
         liveCols.push(col);
@@ -1280,7 +1256,7 @@ function normalizeVoiceRhythmInMeasureDoc(
     let i = 0;
     while (i < liveCols.length) {
       const col = liveCols[i];
-      if (!col.isRest) {
+      if (!col.isRest || preserveExplicitRests) {
         if (!col.isGrace) cursor += col.ticks;
         i++;
         continue;
@@ -1699,267 +1675,16 @@ function insertSingleNoteIntoMeasureDoc(
   }
 
   const newTicks = computeTicks(divisions, opts.durationType, dots, !!opts.isTriplet);
+  const upperStep = opts.step.toUpperCase();
+  const { staffVoiceNotes, lastPitchedIdx, trailingRests } = findVoiceTrailingRests(
+    measureEl,
+    opts.staff,
+    voice
+  );
 
-  // TRUE NON-SEQUENTIAL REST REPLACEMENT (supports both pitched notes AND explicit rests!):
-  // When the user explicitly targets an existing pitched note (`!opts.isRest && explicitTargetEl && !isRest`),
-  // skip rest redirection so the splice-in logic below inserts strictly before that pitched note.
-  const explicitTargetsPitched = !opts.isRest && explicitTargetEl !== null && !isRestNoteEl(explicitTargetEl);
-  if (!explicitTargetsPitched) {
-    interface VoiceTimelineSlot {
-      el: Element;
-      indexInDirect: number;
-      isRest: boolean;
-      startTicks: number;
-      durTicks: number;
-    }
-    const voiceSlots: VoiceTimelineSlot[] = [];
-    let scanTicks = 0;
-    directNotes.forEach((n, idx) => {
-      if (getNoteStaff(n) !== opts.staff || getNoteVoice(n, opts.staff) !== voice) return;
-      const isChord = Array.from(n.children).some((c) => c.tagName === 'chord');
-      const isGrace = n.getElementsByTagName('grace').length > 0;
-      if (isChord || isGrace) return;
-      const dur = parseInt(n.getElementsByTagName('duration')[0]?.textContent || '0', 10) || 0;
-      voiceSlots.push({
-        el: n,
-        indexInDirect: idx,
-        isRest: isRestNoteEl(n),
-        startTicks: scanTicks,
-        durTicks: Math.max(0, dur),
-      });
-      scanTicks += Math.max(0, dur);
-    });
-
-    let targetRestIdx = -1;
-    if (explicitTargetEl && isRestNoteEl(explicitTargetEl)) {
-      targetRestIdx = voiceSlots.findIndex((s) => s.el === explicitTargetEl);
-    }
-    if (
-      targetRestIdx < 0 &&
-      typeof opts.targetBeatOffset === 'number' &&
-      Number.isFinite(opts.targetBeatOffset)
-    ) {
-      const targetTicks = Math.max(0, Math.round(opts.targetBeatOffset * divisions));
-      targetRestIdx = voiceSlots.findIndex(
-        (s) =>
-          s.isRest &&
-          ((targetTicks >= s.startTicks && targetTicks < s.startTicks + s.durTicks) ||
-            (targetTicks === 0 && s.startTicks <= Math.round(divisions / 4)))
-      );
-    }
-
-    if (targetRestIdx >= 0) {
-      const consumed: VoiceTimelineSlot[] = [voiceSlots[targetRestIdx]];
-      let j = targetRestIdx + 1;
-      while (j < voiceSlots.length && voiceSlots[j].isRest) {
-        consumed.push(voiceSlots[j]);
-        j++;
-      }
-      const spanStart = consumed[0].startTicks;
-      const spanTicks = consumed.reduce((acc, s) => acc + s.durTicks, 0);
-      if (spanTicks > 0) {
-        let insStart =
-          typeof opts.targetBeatOffset === 'number' && Number.isFinite(opts.targetBeatOffset)
-            ? Math.max(spanStart, Math.min(spanStart + spanTicks - 1, Math.round(opts.targetBeatOffset * divisions)))
-            : spanStart;
-        if (newTicks > spanStart + spanTicks - insStart && insStart > spanStart && newTicks <= spanTicks) {
-          insStart = spanStart + spanTicks - newTicks;
-        }
-        const beforeGap = Math.max(0, insStart - spanStart);
-        const availFromIns = Math.max(1, spanStart + spanTicks - insStart);
-        const effNoteTicks = Math.min(newTicks, availFromIns);
-        const afterGap = Math.max(0, availFromIns - effNoteTicks);
-        const upperStep = opts.step.toUpperCase();
-        const beforeNoteIndex = consumed[0].indexInDirect;
-        const smartPitch = opts.isRest
-          ? { soundingAlter: 0, accidentalTag: null }
-          : resolveSmartNotePitchAlter(
-              doc,
-              measureNumber,
-              upperStep,
-              opts.octave,
-              opts.staff,
-              opts.alter,
-              beforeNoteIndex
-            );
-        const anchorEl = consumed[0].el;
-
-        if (beforeGap > 0) {
-          const beforeRests = buildBeatAlignedRestElements(
-            doc,
-            divisions,
-            spanStart,
-            beforeGap,
-            timeInfo.beats,
-            timeInfo.beatType,
-            barTicks,
-            voice,
-            opts.staff
-          );
-          for (const br of beforeRests) measureEl.insertBefore(br, anchorEl);
-        }
-
-        if (effNoteTicks === newTicks) {
-          const newEl = buildNoteElement(doc, divisions, {
-            staff: opts.staff,
-            voice,
-            step: upperStep,
-            octave: opts.octave,
-            alter: (smartPitch.soundingAlter === 0 ? null : smartPitch.soundingAlter) as EditorAccidental,
-            explicitAccidentalTag: smartPitch.accidentalTag,
-            durationType: opts.durationType,
-            dots,
-            isRest: opts.isRest,
-            isChord: false,
-            isTriplet: opts.isTriplet,
-          });
-          measureEl.insertBefore(newEl, anchorEl);
-        } else {
-          const segs = decomposeTicksToStandardDurations(divisions, effNoteTicks);
-          segs.forEach((seg, idx) => {
-            const ties: Array<'start' | 'stop'> = [];
-            if (!opts.isRest) {
-              if (idx > 0) ties.push('stop');
-              if (idx < segs.length - 1) ties.push('start');
-            }
-            const segEl = buildNoteElement(doc, divisions, {
-              staff: opts.staff,
-              voice,
-              step: upperStep,
-              octave: opts.octave,
-              alter: (smartPitch.soundingAlter === 0 ? null : smartPitch.soundingAlter) as EditorAccidental,
-              explicitAccidentalTag: idx === 0 ? smartPitch.accidentalTag : null,
-              durationType: seg.type,
-              dots: seg.dots,
-              durationTicksOverride: seg.ticks,
-              isRest: opts.isRest,
-              isChord: false,
-              tieTypes: ties,
-            });
-            measureEl.insertBefore(segEl, anchorEl);
-          });
-        }
-
-        if (afterGap > 0) {
-          const afterRests = buildBeatAlignedRestElements(
-            doc,
-            divisions,
-            insStart + effNoteTicks,
-            afterGap,
-            timeInfo.beats,
-            timeInfo.beatType,
-            barTicks,
-            voice,
-            opts.staff
-          );
-          for (const ar of afterRests) measureEl.insertBefore(ar, anchorEl);
-        }
-
-        for (const cr of consumed) {
-          if (cr.el.parentNode === measureEl) measureEl.removeChild(cr.el);
-        }
-        normalizeVoiceRhythmInMeasureDoc(doc, measureEl, measureNumber, opts.staff, voice);
-        ensureTrailingBlankMeasuresDoc(doc, measureNumber, 2);
-        return true;
-      }
-    }
-  }
-
-  const capacity = getMeasureRemainingTicksDoc(doc, measureNumber, opts.staff, voice);
-
-  // TRUE SPLICE-IN ("Hineinflicken") inside a full measure: if the user explicitly inserts a
-  // shorter note before an existing pitched note and the adjacent note is strictly longer,
-  // subdivide that neighbor column so the new note fits cleanly without overflowing the bar!
-  if (explicitTargetsPitched && capacity.remainingTicks < newTicks && explicitTargetEl) {
-    const targetIdxInDirect = directNotes.indexOf(explicitTargetEl);
-    const targetGroup = getChordGroupElements(directNotes, targetIdxInDirect);
-    const targetRootEl = targetGroup.elements[0] || explicitTargetEl;
-    const sameVoiceNotes = directNotes.filter(
-      (n) =>
-        getNoteStaff(n) === opts.staff &&
-        getNoteVoice(n, opts.staff) === voice &&
-        !isChordNoteEl(n) &&
-        n.getElementsByTagName('grace').length === 0
-    );
-    const targetPos = sameVoiceNotes.indexOf(targetRootEl);
-    const prevEl = targetPos > 0 ? sameVoiceNotes[targetPos - 1] : null;
-    const candidateEl =
-      prevEl && !isRestNoteEl(prevEl)
-        ? prevEl
-        : !isRestNoteEl(targetRootEl)
-          ? targetRootEl
-          : null;
-    if (candidateEl) {
-      const candGroup = getChordGroupElements(directNotes, directNotes.indexOf(candidateEl));
-      const candTicks =
-        parseInt(candGroup.elements[0].getElementsByTagName('duration')[0]?.textContent || '0', 10) || 0;
-      if (candTicks > newTicks) {
-        const upperStep = opts.step.toUpperCase();
-        setColumnTicks(doc, candGroup.elements, divisions, candTicks - newTicks);
-        const smartPitch = resolveSmartNotePitchAlter(
-          doc,
-          measureNumber,
-          upperStep,
-          opts.octave,
-          opts.staff,
-          opts.alter,
-          targetGroup.rootIndex >= 0 ? targetGroup.rootIndex : targetIdxInDirect
-        );
-        const newEl = buildNoteElement(doc, divisions, {
-          staff: opts.staff,
-          voice,
-          step: upperStep,
-          octave: opts.octave,
-          alter: (smartPitch.soundingAlter === 0 ? null : smartPitch.soundingAlter) as EditorAccidental,
-          explicitAccidentalTag: smartPitch.accidentalTag,
-          durationType: opts.durationType,
-          dots,
-          isRest: false,
-          isChord: false,
-          isTriplet: opts.isTriplet,
-        });
-        measureEl.insertBefore(newEl, targetRootEl);
-        normalizeVoiceRhythmInMeasureDoc(doc, measureEl, measureNumber, opts.staff, voice);
-        ensureTrailingBlankMeasuresDoc(doc, measureNumber, 2);
-        return true;
-      }
-    }
-  }
-
-  // Measure full -> automatically overflow into measureNumber + 1 (auto-appending if last)
-  if (capacity.usedTicks >= capacity.barTicks) {
-    const nextNum = measureNumber + 1;
-    if (!findMeasureEl(doc, nextNum)) {
-      appendBlankMeasureDoc(doc);
-    }
-    return insertSingleNoteIntoMeasureDoc(
-      doc,
-      nextNum,
-      {
-        ...opts,
-        atNoteIndex: undefined,
-        chordTargetNoteIndex: undefined,
-        placementKind: 'single',
-      },
-      hopDepth + 1
-    );
-  }
-
-  // Partial capacity remaining (0 < remainingTicks < newTicks) -> split with tie across barline
-  if (capacity.remainingTicks > 0 && capacity.remainingTicks < newTicks) {
-    const firstPartTicks = capacity.remainingTicks;
-    const overflowTicks = newTicks - firstPartTicks;
-    const upperStep = opts.step.toUpperCase();
-
-    const { staffVoiceNotes, lastPitchedIdx, trailingRests } = findVoiceTrailingRests(
-      measureEl,
-      opts.staff,
-      voice
-    );
-    const beforeNoteIndex =
-      lastPitchedIdx >= 0
-        ? directNotes.indexOf(staffVoiceNotes[lastPitchedIdx]) + 1
-        : 0;
+  // Build element helper so both notes and explicit rests are inserted FULL length without
+  // mutating/shortening existing pitched notes or bouncing into the next measure.
+  const buildNewElAt = (beforeIdx: number) => {
     const smartPitch = opts.isRest
       ? { soundingAlter: 0, accidentalTag: null }
       : resolveSmartNotePitchAlter(
@@ -1969,183 +1694,185 @@ function insertSingleNoteIntoMeasureDoc(
           opts.octave,
           opts.staff,
           opts.alter,
-          beforeNoteIndex
+          beforeIdx
         );
-
-    const firstSegments = decomposeTicksToStandardDurations(divisions, firstPartTicks);
-    const firstEls = firstSegments.map((seg, idx) => {
-      const ties: Array<'start' | 'stop'> = [];
-      if (!opts.isRest) {
-        if (idx > 0) ties.push('stop');
-        ties.push('start');
-      }
-      return buildNoteElement(doc, divisions, {
-        staff: opts.staff,
-        voice,
-        step: upperStep,
-        octave: opts.octave,
-        alter: (smartPitch.soundingAlter === 0 ? null : smartPitch.soundingAlter) as EditorAccidental,
-        explicitAccidentalTag: idx === 0 ? smartPitch.accidentalTag : null,
-        durationType: seg.type,
-        dots: seg.dots,
-        durationTicksOverride: seg.ticks,
-        isRest: opts.isRest,
-        isChord: false,
-        tieTypes: ties,
-      });
+    return buildNoteElement(doc, divisions, {
+      staff: opts.staff,
+      voice,
+      step: upperStep,
+      octave: opts.octave,
+      alter: (smartPitch.soundingAlter === 0 ? null : smartPitch.soundingAlter) as EditorAccidental,
+      explicitAccidentalTag: smartPitch.accidentalTag,
+      durationType: opts.durationType,
+      dots,
+      isRest: opts.isRest,
+      isChord: false,
+      isTriplet: opts.isTriplet,
     });
+  };
 
-    // Place Part 1 at the end of used content on `(staff, voice)` and remove consumed trailing rests
-    const insertAnchor =
-      lastPitchedIdx >= 0
-        ? staffVoiceNotes[lastPitchedIdx].nextSibling
-        : trailingRests[0] || findStaffAppendAnchor(measureEl, opts.staff);
-    for (const el of firstEls) {
-      if (insertAnchor) measureEl.insertBefore(el, insertAnchor);
-      else measureEl.appendChild(el);
-    }
-    for (const r of trailingRests) {
-      if (r.parentNode === measureEl) measureEl.removeChild(r);
-    }
-    rebalanceTrailingRestsForVoice(doc, measureEl, opts.staff, voice, divisions, barTicks);
+  // CASE 1: Explicitly targeting an existing PITCHED note — works for BOTH pitched notes AND rests!
+  // Inserts directly BEFORE that chord group without altering ANY existing pitched note.
+  // If the measure becomes overfull, the UI highlights it visually instead of overwriting notes.
+  if (explicitTargetEl && !isRestNoteEl(explicitTargetEl)) {
+    const targetIdxInDirect = directNotes.indexOf(explicitTargetEl);
+    const group = getChordGroupElements(directNotes, targetIdxInDirect);
+    const rootEl = group.elements[0] || explicitTargetEl;
+    const beforeNoteIndex = group.rootIndex >= 0 ? group.rootIndex : targetIdxInDirect;
+    const newEl = buildNewElAt(beforeNoteIndex);
+    measureEl.insertBefore(newEl, rootEl);
 
-    // Ensure next measure exists and insert tied continuation at start of measureNumber + 1
-    const nextNum = measureNumber + 1;
-    let nextMeasureEl = findMeasureEl(doc, nextNum);
-    if (!nextMeasureEl) {
-      nextMeasureEl = appendBlankMeasureDoc(doc);
-    }
-    if (nextMeasureEl) {
-      const nextInfo = getMeasureTimeInfoDoc(doc, nextNum);
-      const nextVoice = detectPrimaryVoiceForStaffDoc(doc, opts.staff);
-      const contTicks = Math.min(overflowTicks, nextInfo.barTicks);
-      const contSegments = decomposeTicksToStandardDurations(nextInfo.divisions, contTicks);
-      const contEls = contSegments.map((seg, idx) => {
-        const ties: Array<'start' | 'stop'> = [];
-        if (!opts.isRest) {
-          ties.push('stop');
-          if (idx < contSegments.length - 1) ties.push('start');
+    // Only consume trailing placeholder rests (never alter pitched notes or explicit rests)
+    if (!opts.isRest && trailingRests.length > 0) {
+      let toConsume = newTicks;
+      for (let ri = trailingRests.length - 1; ri >= 0 && toConsume > 0; ri--) {
+        const rEl = trailingRests[ri];
+        const rDur = parseInt(rEl.getElementsByTagName('duration')[0]?.textContent || '0', 10) || 0;
+        if (rDur <= toConsume) {
+          if (rEl.parentNode === measureEl) measureEl.removeChild(rEl);
+          toConsume -= rDur;
+        } else {
+          const rem = buildRemainderRestElements(doc, divisions, rDur - toConsume, voice, opts.staff);
+          for (const rr of rem) measureEl.insertBefore(rr, rEl);
+          if (rEl.parentNode === measureEl) measureEl.removeChild(rEl);
+          toConsume = 0;
         }
-        return buildNoteElement(doc, nextInfo.divisions, {
-          staff: opts.staff,
-          voice: nextVoice,
-          step: upperStep,
-          octave: opts.octave,
-          alter: (smartPitch.soundingAlter === 0 ? null : smartPitch.soundingAlter) as EditorAccidental,
-          explicitAccidentalTag: null,
-          durationType: seg.type,
-          dots: seg.dots,
-          durationTicksOverride: seg.ticks,
-          isRest: opts.isRest,
-          isChord: false,
-          tieTypes: ties,
-        });
-      });
-
-      const nextStaffNotes = Array.from(nextMeasureEl.children).filter(
-        (c) => c.tagName === 'note' && getNoteStaff(c) === opts.staff
-      );
-      const nextInsertAnchor = nextStaffNotes[0] || findStaffAppendAnchor(nextMeasureEl, opts.staff);
-      for (const cel of contEls) {
-        if (nextInsertAnchor) nextMeasureEl.insertBefore(cel, nextInsertAnchor);
-        else nextMeasureEl.appendChild(cel);
       }
-      normalizeVoiceRhythmInMeasureDoc(
-        doc,
-        nextMeasureEl,
-        nextNum,
-        opts.staff,
-        nextVoice
-      );
-      ensureTrailingBlankMeasuresDoc(doc, nextNum, 2);
     }
 
-    normalizeVoiceRhythmInMeasureDoc(doc, measureEl, measureNumber, opts.staff, voice);
+    normalizeVoiceRhythmInMeasureDoc(doc, measureEl, measureNumber, opts.staff, voice, opts.isRest);
+    ensureTrailingBlankMeasuresDoc(doc, measureNumber, 2);
     return true;
   }
 
-  // Fits cleanly inside `measureNumber` (remainingTicks >= newTicks)
-  const upperStep = opts.step.toUpperCase();
-  const { staffVoiceNotes, lastPitchedIdx, trailingRests } = findVoiceTrailingRests(
-    measureEl,
-    opts.staff,
-    voice
-  );
+  // CASE 2: Explicitly targeting an existing REST (or beatOffset falling inside a rest span)
+  // Splits/replaces the rest span into [beforeRests, FULL newEl, afterRests] with ZERO truncation
+  // and preserves explicit user-inserted rests in empty measures!
+  interface VoiceTimelineSlot {
+    el: Element;
+    indexInDirect: number;
+    isRest: boolean;
+    startTicks: number;
+    durTicks: number;
+  }
+  const voiceSlots: VoiceTimelineSlot[] = [];
+  let scanTicks = 0;
+  directNotes.forEach((n, idx) => {
+    if (getNoteStaff(n) !== opts.staff || getNoteVoice(n, opts.staff) !== voice) return;
+    const isChord = Array.from(n.children).some((c) => c.tagName === 'chord');
+    const isGrace = n.getElementsByTagName('grace').length > 0;
+    if (isChord || isGrace) return;
+    const dur = parseInt(n.getElementsByTagName('duration')[0]?.textContent || '0', 10) || 0;
+    voiceSlots.push({
+      el: n,
+      indexInDirect: idx,
+      isRest: isRestNoteEl(n),
+      startTicks: scanTicks,
+      durTicks: Math.max(0, dur),
+    });
+    scanTicks += Math.max(0, dur);
+  });
 
-  // Determine exact DOM insertion target & beforeNoteIndex for smart accidental resolution
-  let insertBeforeEl: ChildNode | null = null;
-  let replaceRestEl: Element | null = null;
-  let beforeNoteIndex = directNotes.length;
+  let targetRestIdx = -1;
+  if (explicitTargetEl && isRestNoteEl(explicitTargetEl)) {
+    targetRestIdx = voiceSlots.findIndex((s) => s.el === explicitTargetEl);
+  }
+  if (
+    targetRestIdx < 0 &&
+    typeof opts.targetBeatOffset === 'number' &&
+    Number.isFinite(opts.targetBeatOffset)
+  ) {
+    const targetTicks = Math.max(0, Math.round(opts.targetBeatOffset * divisions));
+    targetRestIdx = voiceSlots.findIndex(
+      (s) =>
+        s.isRest &&
+        ((targetTicks >= s.startTicks && targetTicks < s.startTicks + s.durTicks) ||
+          (targetTicks === 0 && s.startTicks <= Math.round(divisions / 4)))
+    );
+  }
 
-  if (explicitTargetEl) {
-    if (isRestNoteEl(explicitTargetEl)) {
-      beforeNoteIndex = directNotes.indexOf(explicitTargetEl);
-      if (opts.isRest) {
-        replaceRestEl = explicitTargetEl;
-      } else {
-        insertBeforeEl = explicitTargetEl;
-      }
-    } else {
-      // Never split a chord group: snap insertion point to the root of the chord group
-      const group = getChordGroupElements(directNotes, directNotes.indexOf(explicitTargetEl));
-      const rootEl = group.elements[0] || explicitTargetEl;
-      insertBeforeEl = rootEl;
-      beforeNoteIndex = group.rootIndex >= 0 ? group.rootIndex : directNotes.indexOf(rootEl);
+  if (targetRestIdx >= 0) {
+    const consumed: VoiceTimelineSlot[] = [voiceSlots[targetRestIdx]];
+    let j = targetRestIdx + 1;
+    while (j < voiceSlots.length && voiceSlots[j].isRest) {
+      consumed.push(voiceSlots[j]);
+      j++;
     }
-  } else {
-    if (opts.isRest) {
-      replaceRestEl =
-        trailingRests[0] ||
-        staffVoiceNotes.find((n) => isRestNoteEl(n)) ||
-        null;
-      beforeNoteIndex = replaceRestEl ? directNotes.indexOf(replaceRestEl) : directNotes.length;
-    } else if (trailingRests.length > 0) {
-      insertBeforeEl = trailingRests[0];
-      beforeNoteIndex = directNotes.indexOf(trailingRests[0]);
-    } else if (lastPitchedIdx >= 0) {
-      insertBeforeEl = staffVoiceNotes[lastPitchedIdx].nextSibling;
-      beforeNoteIndex = directNotes.indexOf(staffVoiceNotes[lastPitchedIdx]) + 1;
-    } else {
-      insertBeforeEl = findStaffAppendAnchor(measureEl, opts.staff);
-      beforeNoteIndex = directNotes.length;
+    const spanStart = consumed[0].startTicks;
+    const spanTicks = consumed.reduce((acc, s) => acc + s.durTicks, 0);
+    if (spanTicks > 0) {
+      let insStart =
+        typeof opts.targetBeatOffset === 'number' && Number.isFinite(opts.targetBeatOffset)
+          ? Math.max(
+              spanStart,
+              Math.min(spanStart + spanTicks - 1, Math.round(opts.targetBeatOffset * divisions))
+            )
+          : spanStart;
+      if (
+        newTicks > spanStart + spanTicks - insStart &&
+        insStart > spanStart &&
+        newTicks <= spanTicks
+      ) {
+        insStart = spanStart + spanTicks - newTicks;
+      }
+      const beforeGap = Math.max(0, insStart - spanStart);
+      const availFromIns = Math.max(0, spanStart + spanTicks - insStart);
+      const afterGap = Math.max(0, availFromIns - newTicks);
+      const anchorEl = consumed[0].el;
+      const beforeNoteIndex = consumed[0].indexInDirect;
+
+      if (beforeGap > 0) {
+        const beforeRests = buildBeatAlignedRestElements(
+          doc,
+          divisions,
+          spanStart,
+          beforeGap,
+          timeInfo.beats,
+          timeInfo.beatType,
+          barTicks,
+          voice,
+          opts.staff
+        );
+        for (const br of beforeRests) measureEl.insertBefore(br, anchorEl);
+      }
+
+      // Insert FULL length element (never truncated, never tie-split!)
+      const newEl = buildNewElAt(beforeNoteIndex);
+      measureEl.insertBefore(newEl, anchorEl);
+
+      if (afterGap > 0) {
+        const afterRests = buildBeatAlignedRestElements(
+          doc,
+          divisions,
+          insStart + newTicks,
+          afterGap,
+          timeInfo.beats,
+          timeInfo.beatType,
+          barTicks,
+          voice,
+          opts.staff
+        );
+        for (const ar of afterRests) measureEl.insertBefore(ar, anchorEl);
+      }
+
+      for (const cr of consumed) {
+        if (cr.el.parentNode === measureEl) measureEl.removeChild(cr.el);
+      }
+      normalizeVoiceRhythmInMeasureDoc(doc, measureEl, measureNumber, opts.staff, voice, opts.isRest);
+      ensureTrailingBlankMeasuresDoc(doc, measureNumber, 2);
+      return true;
     }
   }
 
-  const smartPitch = opts.isRest
-    ? { soundingAlter: 0, accidentalTag: null }
-    : resolveSmartNotePitchAlter(
-        doc,
-        measureNumber,
-        upperStep,
-        opts.octave,
-        opts.staff,
-        opts.alter,
-        beforeNoteIndex
-      );
-
-  const newEl = buildNoteElement(doc, divisions, {
-    staff: opts.staff,
-    voice,
-    step: upperStep,
-    octave: opts.octave,
-    alter: (smartPitch.soundingAlter === 0 ? null : smartPitch.soundingAlter) as EditorAccidental,
-    explicitAccidentalTag: smartPitch.accidentalTag,
-    durationType: opts.durationType,
-    dots,
-    isRest: opts.isRest,
-    isChord: false,
-    isTriplet: opts.isTriplet,
-  });
-
-  // Rhythmic horizontal offset support (e.g., bass note on beat 1, treble note entered at beat 2/3):
-  // insert leading rest(s) so the note lands at the requested beat offset rather than stacking on beat 1.
+  // CASE 3: Append at the end of `(staff, voice)` (never mutating existing pitched notes or
+  // bouncing into measureNumber + 1 — an overfull measure stays put and is highlighted in red!)
+  const capacity = getMeasureRemainingTicksDoc(doc, measureNumber, opts.staff, voice);
   const canPadLeadingRests =
     !opts.isRest &&
     typeof opts.targetBeatOffset === 'number' &&
     Number.isFinite(opts.targetBeatOffset) &&
     opts.targetBeatOffset > 0 &&
-    (!explicitTargetEl || isRestNoteEl(explicitTargetEl));
-
+    !explicitTargetEl;
   const targetOffsetTicks = canPadLeadingRests
     ? Math.round((opts.targetBeatOffset as number) * divisions)
     : 0;
@@ -2172,50 +1899,104 @@ function insertSingleNoteIntoMeasureDoc(
       if (leadAnchor) measureEl.insertBefore(lr, leadAnchor);
       else measureEl.appendChild(lr);
     }
+    const newEl = buildNewElAt(directNotes.length);
     if (leadAnchor) measureEl.insertBefore(newEl, leadAnchor);
     else measureEl.appendChild(newEl);
     for (const tr of trailingRests) {
       if (tr.parentNode === measureEl) measureEl.removeChild(tr);
     }
     rebalanceTrailingRestsForVoice(doc, measureEl, opts.staff, voice, divisions, barTicks);
-  } else if (opts.isRest && replaceRestEl) {
-    replaceOrConsumeRest(doc, measureEl, replaceRestEl, newEl, divisions, newTicks, voice, opts.staff);
+  } else if (trailingRests.length > 0) {
+    const anchor = trailingRests[0];
+    const beforeNoteIndex = directNotes.indexOf(anchor);
+    const newEl = buildNewElAt(beforeNoteIndex);
+    measureEl.insertBefore(newEl, anchor);
+    let toConsume = newTicks;
+    for (const rEl of trailingRests) {
+      if (toConsume <= 0) break;
+      const rDur = parseInt(rEl.getElementsByTagName('duration')[0]?.textContent || '0', 10) || 0;
+      if (rDur <= toConsume) {
+        if (rEl.parentNode === measureEl) measureEl.removeChild(rEl);
+        toConsume -= rDur;
+      } else {
+        const rem = buildRemainderRestElements(doc, divisions, rDur - toConsume, voice, opts.staff);
+        for (const rr of rem) measureEl.insertBefore(rr, rEl);
+        if (rEl.parentNode === measureEl) measureEl.removeChild(rEl);
+        toConsume = 0;
+      }
+    }
   } else {
-    if (insertBeforeEl) measureEl.insertBefore(newEl, insertBeforeEl);
+    const anchor =
+      staffVoiceNotes.length > 0
+        ? staffVoiceNotes[staffVoiceNotes.length - 1].nextSibling
+        : findStaffAppendAnchor(measureEl, opts.staff);
+    const newEl = buildNewElAt(directNotes.length);
+    if (anchor) measureEl.insertBefore(newEl, anchor);
     else measureEl.appendChild(newEl);
-    // If we inserted right before an interior rest (non-trailing), shrink/consume that rest cleanly
-    if (
-      !opts.isRest &&
-      explicitTargetEl &&
-      isRestNoteEl(explicitTargetEl) &&
-      !trailingRests.includes(explicitTargetEl)
-    ) {
-      const oldTicks =
-        parseInt(explicitTargetEl.getElementsByTagName('duration')[0]?.textContent || '0', 10) || 0;
-      if (oldTicks > newTicks) {
-        const remRests = buildRemainderRestElements(
-          doc,
-          divisions,
-          oldTicks - newTicks,
-          voice,
-          opts.staff
-        );
-        for (const rr of remRests) {
-          measureEl.insertBefore(rr, explicitTargetEl);
-        }
-      }
-      if (explicitTargetEl.parentNode === measureEl) {
-        measureEl.removeChild(explicitTargetEl);
-      }
-    }
-    if (!opts.isRest) {
-      rebalanceTrailingRestsForVoice(doc, measureEl, opts.staff, voice, divisions, barTicks);
-    }
   }
 
-  normalizeVoiceRhythmInMeasureDoc(doc, measureEl, measureNumber, opts.staff, voice);
+  normalizeVoiceRhythmInMeasureDoc(doc, measureEl, measureNumber, opts.staff, voice, opts.isRest);
   ensureTrailingBlankMeasuresDoc(doc, measureNumber, 2);
   return true;
+}
+
+export interface MeasureRhythmValidity {
+  measureNumber: number;
+  staff: number;
+  usedBeats: number;
+  capacityBeats: number;
+  status: 'valid' | 'over' | 'under';
+}
+
+/**
+ * Checks every measure/staff primary voice against its time signature (`barTicks`) so the editor
+ * can visually tint overfull (red) or underfull (amber) measures without altering existing notes.
+ */
+export function getScoreMeasureRhythmValidity(xml: string): MeasureRhythmValidity[] {
+  const doc = parseXmlDoc(xml);
+  if (!doc) return [];
+  const part = doc.getElementsByTagName('part')[0];
+  if (!part) return [];
+  const out: MeasureRhythmValidity[] = [];
+  const measures = Array.from(part.children).filter((c) => c.tagName === 'measure');
+
+  for (let mIdx = 0; mIdx < measures.length; mIdx++) {
+    const m = measures[mIdx];
+    const measureNumber = getMeasureNumberAttr(m, mIdx);
+    if (measureNumber === 0) continue; // Pickup bar
+    const { divisions, barTicks, stavesCount } = getMeasureTimeInfoDoc(doc, measureNumber, part);
+    if (divisions <= 0 || barTicks <= 0) continue;
+    const directNotes = Array.from(m.children).filter((c) => c.tagName === 'note');
+
+    for (let staff = 1; staff <= Math.max(1, stavesCount); staff++) {
+      const staffNotes = directNotes.filter((n) => getNoteStaff(n) === staff);
+      if (staffNotes.length === 0) continue;
+      const primaryVoice = getNoteVoice(staffNotes[0], staff);
+      let totalTicks = 0;
+      let hasFullMeasureRest = false;
+      let countEvents = 0;
+      for (const n of staffNotes) {
+        if (getNoteVoice(n, staff) !== primaryVoice) continue;
+        if (isChordNoteEl(n) || n.getElementsByTagName('grace').length > 0) continue;
+        const rEl = n.getElementsByTagName('rest')[0];
+        if (rEl?.getAttribute('measure') === 'yes') hasFullMeasureRest = true;
+        const dur = Math.max(0, parseInt(n.getElementsByTagName('duration')[0]?.textContent || '0', 10) || 0);
+        totalTicks += dur;
+        countEvents++;
+      }
+      if (hasFullMeasureRest && countEvents === 1 && totalTicks === barTicks) continue;
+      if (Math.abs(totalTicks - barTicks) > 0) {
+        out.push({
+          measureNumber,
+          staff,
+          usedBeats: Math.round((totalTicks / divisions) * 100) / 100,
+          capacityBeats: Math.round((barTicks / divisions) * 100) / 100,
+          status: totalTicks > barTicks ? 'over' : 'under',
+        });
+      }
+    }
+  }
+  return out;
 }
 
 /**
@@ -3706,6 +3487,8 @@ export interface ScoreHairpinInfo {
   type: 'crescendo' | 'diminuendo';
   startMeasure: number;
   endMeasure: number;
+  startBeat?: number;
+  endBeat?: number;
   staff: number;
   placement?: 'above' | 'below';
 }
@@ -3728,6 +3511,7 @@ function scanScoreHairpinsDoc(doc: Document): InternalHairpinMatch[] {
   const openStack: Array<{
     type: 'crescendo' | 'diminuendo';
     startMeasure: number;
+    startBeat: number;
     staff: number;
     wedgeNumber: string | null;
     hasExplicitStaff: boolean;
@@ -3739,11 +3523,43 @@ function scanScoreHairpinsDoc(doc: Document): InternalHairpinMatch[] {
   for (let i = 0; i < measures.length; i++) {
     const m = measures[i];
     const mNum = getMeasureNumberAttr(m, i);
-    const dirs = Array.from(m.children).filter((c) => c.tagName === 'direction');
-    for (const dir of dirs) {
+    const { divisions, barTicks } = getMeasureTimeInfoDoc(doc, mNum, part);
+    const div = Math.max(1, divisions);
+    let curTicks = 0;
+    for (const ch of Array.from(m.children)) {
+      if (ch.tagName === 'note') {
+        const isCh = Array.from(ch.children).some((c) => c.tagName === 'chord');
+        const isGr = ch.getElementsByTagName('grace').length > 0;
+        if (!isCh && !isGr) {
+          curTicks += Math.max(
+            0,
+            parseInt(ch.getElementsByTagName('duration')[0]?.textContent || '0', 10) || 0
+          );
+        }
+        continue;
+      }
+      if (ch.tagName === 'forward') {
+        curTicks += Math.max(
+          0,
+          parseInt(ch.getElementsByTagName('duration')[0]?.textContent || '0', 10) || 0
+        );
+        continue;
+      }
+      if (ch.tagName === 'backup') {
+        curTicks = Math.max(
+          0,
+          curTicks -
+            (parseInt(ch.getElementsByTagName('duration')[0]?.textContent || '0', 10) || 0)
+        );
+        continue;
+      }
+      if (ch.tagName !== 'direction') continue;
+      const dir = ch;
       const staffEl = dir.getElementsByTagName('staff')[0];
       const hasExplicitStaff = !!staffEl?.textContent;
       const staff = staffEl?.textContent ? Math.max(1, parseInt(staffEl.textContent, 10) || 1) : 1;
+      const offTicks = parseInt(dir.getElementsByTagName('offset')[0]?.textContent || '0', 10) || 0;
+      const beatNow = Math.max(0, Math.min(barTicks / div, (curTicks + offTicks) / div));
       const wedges = Array.from(dir.getElementsByTagName('wedge'));
       for (const w of wedges) {
         const wType = (w.getAttribute('type') || '').trim().toLowerCase();
@@ -3753,6 +3569,7 @@ function scanScoreHairpinsDoc(doc: Document): InternalHairpinMatch[] {
           openStack.push({
             type: wType,
             startMeasure: mNum,
+            startBeat: Math.round(beatNow * 4) / 4,
             staff,
             wedgeNumber: wNumAttr,
             hasExplicitStaff,
@@ -3787,6 +3604,8 @@ function scanScoreHairpinsDoc(doc: Document): InternalHairpinMatch[] {
                 type: open.type,
                 startMeasure: open.startMeasure,
                 endMeasure: Math.max(open.startMeasure, mNum),
+                startBeat: open.startBeat,
+                endBeat: Math.round((curTicks === 0 && offTicks === 0 ? barTicks / div : beatNow) * 4) / 4,
                 staff: open.staff,
                 placement: open.startDir.getAttribute('placement') === 'above' ? 'above' : 'below',
               },
@@ -3811,6 +3630,8 @@ function scanScoreHairpinsDoc(doc: Document): InternalHairpinMatch[] {
         type: open.type,
         startMeasure: open.startMeasure,
         endMeasure: open.startMeasure,
+        startBeat: open.startBeat,
+        endBeat: open.startBeat + 2,
         staff: open.staff,
         placement: open.startDir.getAttribute('placement') === 'above' ? 'above' : 'below',
       },
@@ -4054,8 +3875,78 @@ export function moveScoreDynamic(
   return serializeXmlDoc(doc2);
 }
 
+function insertDirectionAtBeat(
+  doc: Document,
+  measureEl: Element,
+  dirEl: Element,
+  targetBeat: number | undefined,
+  divisions: number,
+  barTicks: number,
+  staff: number
+): void {
+  const children = Array.from(measureEl.children);
+  const firstBackup = children.find((c) => c.tagName === 'backup') || null;
+  const endBarline =
+    children.find((c) => c.tagName === 'barline' && c.getAttribute('location') === 'right') || null;
+  const segEndAnchor = staff === 1 && firstBackup ? firstBackup : endBarline;
+
+  if (typeof targetBeat !== 'number' || !Number.isFinite(targetBeat)) {
+    measureEl.insertBefore(dirEl, segEndAnchor);
+    return;
+  }
+
+  const targetTicks = Math.max(0, Math.min(barTicks, Math.round(targetBeat * divisions)));
+  if (targetTicks >= barTicks - Math.max(1, Math.round(divisions * 0.08))) {
+    measureEl.insertBefore(dirEl, segEndAnchor);
+    return;
+  }
+
+  // Walk notes belonging to target staff stream to find exact anchor node & optional sub-note <offset>
+  let curTicks = 0;
+  let anchor: Element | null = null;
+  let anchorTicks = 0;
+  for (const ch of children) {
+    if (ch.tagName === 'backup') {
+      if (staff === 1) break;
+      curTicks = Math.max(
+        0,
+        curTicks - (parseInt(ch.getElementsByTagName('duration')[0]?.textContent || '0', 10) || 0)
+      );
+      continue;
+    }
+    if (ch.tagName === 'forward') {
+      curTicks += Math.max(0, parseInt(ch.getElementsByTagName('duration')[0]?.textContent || '0', 10) || 0);
+      continue;
+    }
+    if (ch.tagName !== 'note') continue;
+    if (getNoteStaff(ch) !== staff) continue;
+    const isCh = Array.from(ch.children).some((c) => c.tagName === 'chord');
+    const isGr = ch.getElementsByTagName('grace').length > 0;
+    if (isCh || isGr) continue;
+    const dur = Math.max(0, parseInt(ch.getElementsByTagName('duration')[0]?.textContent || '0', 10) || 0);
+    if (curTicks >= targetTicks) {
+      anchor = ch;
+      anchorTicks = curTicks;
+      break;
+    }
+    if (curTicks + dur > targetTicks) {
+      anchor = ch;
+      anchorTicks = curTicks;
+      break;
+    }
+    curTicks += dur;
+  }
+
+  if (anchor && targetTicks > anchorTicks) {
+    const offEl = createTextEl(doc, 'offset', String(Math.round(targetTicks - anchorTicks)));
+    const staffChild = dirEl.getElementsByTagName('staff')[0] || null;
+    dirEl.insertBefore(offEl, staffChild);
+  }
+  measureEl.insertBefore(dirEl, anchor || segEndAnchor);
+}
+
 /**
- * Updates a hairpin's start measure, end measure, staff, placement (`above`/`below`),
+ * Updates a hairpin's start measure/beat, end measure/beat, staff, placement (`above`/`below`),
  * and/or direction (`crescendo` <-> `diminuendo`).
  * Automatically appends blank measures if dragged past the end of the score.
  */
@@ -4066,6 +3957,8 @@ export function updateScoreHairpin(
   patch: {
     newStartMeasure?: number;
     newEndMeasure?: number;
+    newStartBeat?: number;
+    newEndBeat?: number;
     newType?: 'crescendo' | 'diminuendo';
     newStaff?: number;
     newPlacement?: 'above' | 'below';
@@ -4079,11 +3972,19 @@ export function updateScoreHairpin(
   );
   if (!target) return xml;
 
-  const rawStart = Math.max(1, Math.round(patch.newStartMeasure ?? target.info.startMeasure));
-  const rawEnd = Math.max(1, Math.round(patch.newEndMeasure ?? target.info.endMeasure));
-  const flipped = rawStart > rawEnd;
-  const nextStart = flipped ? rawEnd : rawStart;
-  const nextEnd = flipped ? rawStart : rawEnd;
+  const rawStartM = Math.max(1, Math.round(patch.newStartMeasure ?? target.info.startMeasure));
+  const rawEndM = Math.max(1, Math.round(patch.newEndMeasure ?? target.info.endMeasure));
+  const rawStartB = patch.newStartBeat ?? target.info.startBeat ?? 0;
+  const rawEndB = patch.newEndBeat ?? target.info.endBeat;
+  const flipped =
+    rawStartM > rawEndM ||
+    (rawStartM === rawEndM &&
+      typeof rawEndB === 'number' &&
+      rawStartB > rawEndB);
+  const nextStart = flipped ? rawEndM : rawStartM;
+  const nextEnd = flipped ? rawStartM : rawEndM;
+  const nextStartBeat = flipped ? rawEndB : rawStartB;
+  const nextEndBeat = flipped ? rawStartB : rawEndB;
   const nextType: 'crescendo' | 'diminuendo' =
     patch.newType ?? (flipped ? (type === 'crescendo' ? 'diminuendo' : 'crescendo') : type);
   const staff = patch.newStaff ?? target.info.staff;
@@ -4106,6 +4007,9 @@ export function updateScoreHairpin(
   const endEl = findMeasureEl(doc2, nextEnd);
   if (!startEl || !endEl) return withoutOld;
 
+  const startInfo = getMeasureTimeInfoDoc(doc2, nextStart);
+  const endInfo = getMeasureTimeInfoDoc(doc2, nextEnd);
+
   const startDir = doc2.createElement('direction');
   startDir.setAttribute('placement', placement);
   const sdt = doc2.createElement('direction-type');
@@ -4114,8 +4018,15 @@ export function updateScoreHairpin(
   sdt.appendChild(sw);
   startDir.appendChild(sdt);
   if (staff > 1) startDir.appendChild(createTextEl(doc2, 'staff', String(staff)));
-  const firstNote = Array.from(startEl.children).find((c) => c.tagName === 'note') || null;
-  startEl.insertBefore(startDir, firstNote);
+  insertDirectionAtBeat(
+    doc2,
+    startEl,
+    startDir,
+    nextStartBeat ?? 0,
+    startInfo.divisions,
+    startInfo.barTicks,
+    staff
+  );
 
   const stopDir = doc2.createElement('direction');
   stopDir.setAttribute('placement', placement);
@@ -4125,8 +4036,15 @@ export function updateScoreHairpin(
   edt.appendChild(ew);
   stopDir.appendChild(edt);
   if (staff > 1) stopDir.appendChild(createTextEl(doc2, 'staff', String(staff)));
-  const endBarline = Array.from(endEl.children).find((c) => c.tagName === 'barline') || null;
-  endEl.insertBefore(stopDir, endBarline);
+  insertDirectionAtBeat(
+    doc2,
+    endEl,
+    stopDir,
+    nextEndBeat ?? endInfo.barTicks / Math.max(1, endInfo.divisions),
+    endInfo.divisions,
+    endInfo.barTicks,
+    staff
+  );
 
   return serializeXmlDoc(doc2);
 }

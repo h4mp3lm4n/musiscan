@@ -34,6 +34,7 @@ import {
   getMeasureHarmonies,
   getMeasureNoteSlots,
   getMeasureRehearsalMark,
+  getScoreMeasureRhythmValidity,
   groupNotesIntoSubdivision,
   insertBlankMeasureAfter,
   insertMultiMeasureHairpin,
@@ -137,6 +138,8 @@ export interface ScoreEditorCanvasOverlayProps {
     patch: {
       newStartMeasure?: number;
       newEndMeasure?: number;
+      newStartBeat?: number;
+      newEndBeat?: number;
       newType?: 'crescendo' | 'diminuendo';
       newStaff?: number;
       newPlacement?: 'above' | 'below';
@@ -396,12 +399,17 @@ export const ScoreEditorCanvasOverlay: React.FC<ScoreEditorCanvasOverlayProps> =
     startClientY: number;
     origStart: number;
     origEnd: number;
+    origStartBeat: number;
+    origEndBeat: number;
     origStaff: number;
     origPlacement: 'above' | 'below';
+    origSpanBeats: number;
     type?: 'crescendo' | 'diminuendo';
     dyn?: ScoreDynamicInfo;
     currentStart: number;
     currentEnd: number;
+    currentStartBeat: number;
+    currentEndBeat: number;
     currentStaff: number;
     currentPlacement: 'above' | 'below';
     moved: boolean;
@@ -410,9 +418,35 @@ export const ScoreEditorCanvasOverlay: React.FC<ScoreEditorCanvasOverlayProps> =
     id: string;
     startMeasure: number;
     endMeasure: number;
+    startBeat?: number;
+    endBeat?: number;
     staff: number;
     placement: 'above' | 'below';
+    xStart?: number;
+    xEnd?: number;
+    y?: number;
+    type?: 'crescendo' | 'diminuendo';
   } | null>(null);
+
+  const invalidMeasureMap = useMemo(() => {
+    const map = new Map<
+      string,
+      { measureNumber: number; staff: number; usedBeats: number; capacityBeats: number; status: 'over' | 'under' }
+    >();
+    if (!xml) return map;
+    for (const item of getScoreMeasureRhythmValidity(xml)) {
+      if (item.status === 'over' || item.status === 'under') {
+        map.set(`${item.measureNumber}:${item.staff}`, {
+          measureNumber: item.measureNumber,
+          staff: item.staff,
+          usedBeats: item.usedBeats,
+          capacityBeats: item.capacityBeats,
+          status: item.status,
+        });
+      }
+    }
+    return map;
+  }, [xml]);
 
   const [noteClipboard, setNoteClipboard] = useState<NoteClipItem[] | null>(null);
   const stampPendingRef = useRef<{
@@ -3198,8 +3232,77 @@ export const ScoreEditorCanvasOverlay: React.FC<ScoreEditorCanvasOverlayProps> =
           if (mode === 'manual' && !manualDownRef.current) setGhost(null);
         }}
       >
-        {/* SVG Overlay for Ghost Notes, Chord Guides, Selection Rings & Marquee */}
+        {/* SVG Overlay for Invalid Measure Tints, Ghost Notes, Hairpin Preview, Selection Rings & Marquee */}
         <svg className="sec-overlay-svg" aria-hidden="true">
+          {geom &&
+            invalidMeasureMap.size > 0 &&
+            geom.measures.map((m) => {
+              const inv = invalidMeasureMap.get(`${m.measureNumber}:${m.staff}`);
+              if (!inv) return null;
+              const isOver = inv.status === 'over';
+              const padY = Math.max(5, m.lineSpacing * 0.55);
+              return (
+                <rect
+                  key={`inv-${m.measureNumber}-${m.staff}`}
+                  x={m.x + 1}
+                  y={m.staffTopY - padY}
+                  width={Math.max(8, m.width - 2)}
+                  height={Math.max(16, m.staffBottomY - m.staffTopY + padY * 2)}
+                  rx={4}
+                  fill={isOver ? 'rgba(239, 68, 68, 0.13)' : 'rgba(245, 158, 11, 0.13)'}
+                  stroke={isOver ? 'rgba(239, 68, 68, 0.65)' : 'rgba(245, 158, 11, 0.65)'}
+                  strokeWidth={1.5}
+                  strokeDasharray="5 3"
+                  pointerEvents="none"
+                />
+              );
+            })}
+
+          {exprDragPreview &&
+            exprDragPreview.type &&
+            typeof exprDragPreview.xStart === 'number' &&
+            typeof exprDragPreview.xEnd === 'number' &&
+            typeof exprDragPreview.y === 'number' && (() => {
+              const x0 = Math.min(exprDragPreview.xStart, exprDragPreview.xEnd);
+              const x1 = Math.max(exprDragPreview.xStart, exprDragPreview.xEnd);
+              const yMid = exprDragPreview.y;
+              const halfOpen = 9;
+              const isCresc = exprDragPreview.type === 'crescendo';
+              const pts = isCresc
+                ? `${x1},${yMid - halfOpen} ${x0},${yMid} ${x1},${yMid + halfOpen}`
+                : `${x0},${yMid - halfOpen} ${x1},${yMid} ${x0},${yMid + halfOpen}`;
+              return (
+                <g pointerEvents="none">
+                  <polyline
+                    points={pts}
+                    fill="none"
+                    stroke="#0284c7"
+                    strokeWidth={2.4}
+                    strokeLinecap="round"
+                    strokeLinejoin="round"
+                  />
+                  <line
+                    x1={exprDragPreview.xStart}
+                    y1={yMid - 14}
+                    x2={exprDragPreview.xStart}
+                    y2={yMid + 14}
+                    stroke="#0284c7"
+                    strokeWidth={1.2}
+                    strokeDasharray="2 2"
+                  />
+                  <line
+                    x1={exprDragPreview.xEnd}
+                    y1={yMid - 14}
+                    x2={exprDragPreview.xEnd}
+                    y2={yMid + 14}
+                    stroke="#0284c7"
+                    strokeWidth={1.2}
+                    strokeDasharray="2 2"
+                  />
+                </g>
+              );
+            })()}
+
           {mode === 'select' &&
             selectedHits.map((h) => (
               <rect
@@ -3247,6 +3350,40 @@ export const ScoreEditorCanvasOverlay: React.FC<ScoreEditorCanvasOverlayProps> =
           )}
           {activeGhost && renderGhostSvg(activeGhost)}
         </svg>
+
+        {/* Compact Invalid-Measure Beat Pills (non-blocking indicator for overfull/underfull bars) */}
+        {geom &&
+          invalidMeasureMap.size > 0 &&
+          geom.measures.map((m) => {
+            const inv = invalidMeasureMap.get(`${m.measureNumber}:${m.staff}`);
+            if (!inv) return null;
+            const isOver = inv.status === 'over';
+            return (
+              <div
+                key={`inv-pill-${m.measureNumber}-${m.staff}`}
+                style={{
+                  position: 'absolute',
+                  left: `${m.x + m.width - 4}px`,
+                  top: `${Math.max(2, m.staffTopY - Math.max(18, m.lineSpacing * 1.9))}px`,
+                  transform: 'translateX(-100%)',
+                  padding: '0 5px',
+                  borderRadius: 999,
+                  fontSize: 9.5,
+                  fontWeight: 800,
+                  lineHeight: '15px',
+                  color: '#fff',
+                  background: isOver ? '#dc2626' : '#d97706',
+                  boxShadow: '0 2px 6px rgba(0,0,0,0.22)',
+                  pointerEvents: 'none',
+                  whiteSpace: 'nowrap',
+                  zIndex: 14,
+                }}
+                aria-hidden="true"
+              >
+                {formatBeatValue(inv.usedBeats)} / {formatBeatValue(inv.capacityBeats)}
+              </div>
+            );
+          })}
 
         {/* Live Handwriting Recognition Preview Badges (shown BEFORE committing with "Set") */}
         {mode === 'handwriting' &&
@@ -3331,6 +3468,46 @@ export const ScoreEditorCanvasOverlay: React.FC<ScoreEditorCanvasOverlayProps> =
             placement === 'above'
               ? Math.max(2, mBox.staffTopY - Math.max(20 + offset, mBox.lineSpacing * 2.2 + offset))
               : mBox.staffBottomY + Math.max(10 + offset, mBox.lineSpacing * 1.15 + offset);
+          const measureBeatToX = (mBox: MeasureStaffGeometry, beatVal?: number): number => {
+            const span = Math.max(16, mBox.noteAreaRightX - mBox.noteAreaLeftX);
+            const frac =
+              typeof beatVal === 'number' && Number.isFinite(beatVal)
+                ? Math.max(0, Math.min(1, beatVal / Math.max(1, mBox.beats)))
+                : 0;
+            return Math.max(mBox.x + 6, Math.min(mBox.x + mBox.width - 6, mBox.noteAreaLeftX + frac * span));
+          };
+          const findMeasureBeatAtClientPos = (
+            clientX: number,
+            clientY: number
+          ): { measureNumber: number; beat: number; staff: number; placement: 'above' | 'below'; x: number; yMid: number; mBox: MeasureStaffGeometry } | null => {
+            const pt = toLocalCoords(clientX, clientY);
+            let best: { ms: MeasureStaffGeometry; score: number } | null = null;
+            for (const m of geom.measures) {
+              const dx =
+                pt.x < m.x ? m.x - pt.x : pt.x > m.x + m.width ? pt.x - (m.x + m.width) : 0;
+              const midY = (m.staffTopY + m.staffBottomY) / 2;
+              const dy = Math.abs(pt.y - midY);
+              const score = dx * 1.4 + dy;
+              if (!best || score < best.score) best = { ms: m, score };
+            }
+            if (!best) return null;
+            const mBox = best.ms;
+            const midY = (mBox.staffTopY + mBox.staffBottomY) / 2;
+            const placement: 'above' | 'below' = pt.y < midY ? 'above' : 'below';
+            const span = Math.max(16, mBox.noteAreaRightX - mBox.noteAreaLeftX);
+            const rawFrac = Math.max(0, Math.min(1, (pt.x - mBox.noteAreaLeftX) / span));
+            const beat = Math.round(rawFrac * Math.max(1, mBox.beats) * 4) / 4; // smooth 16th-note resolution
+            const clampedX = Math.max(mBox.x + 6, Math.min(mBox.x + mBox.width - 6, pt.x));
+            return {
+              measureNumber: mBox.measureNumber,
+              beat,
+              staff: mBox.staff,
+              placement,
+              x: clampedX,
+              yMid: placementTop(mBox, placement, 14) + 14,
+              mBox,
+            };
+          };
           return (
             <>
               {dynamics.map((dyn) => {
@@ -3386,11 +3563,16 @@ export const ScoreEditorCanvasOverlay: React.FC<ScoreEditorCanvasOverlayProps> =
                         startClientY: ev.clientY,
                         origStart: dyn.measureNumber,
                         origEnd: dyn.measureNumber,
+                        origStartBeat: 0,
+                        origEndBeat: 0,
+                        origSpanBeats: 0,
                         origStaff: dyn.staff,
                         origPlacement: dPlace,
                         dyn,
                         currentStart: dyn.measureNumber,
                         currentEnd: dyn.measureNumber,
+                        currentStartBeat: 0,
+                        currentEndBeat: 0,
                         currentStaff: dyn.staff,
                         currentPlacement: dPlace,
                         moved: false,
@@ -3487,15 +3669,171 @@ export const ScoreEditorCanvasOverlay: React.FC<ScoreEditorCanvasOverlayProps> =
                 const effPlacement: 'above' | 'below' = preview?.placement ?? hp.placement ?? 'below';
                 const loM = Math.min(sM, eM);
                 const hiM = Math.max(sM, eM);
+                const effStartBeat = preview?.startBeat ?? hp.startBeat ?? 0;
+                const effEndBeat = preview?.endBeat ?? hp.endBeat;
                 const b0 = resolveMeasureBox(loM, effStaff);
                 const b1 = resolveMeasureBox(hiM, effStaff);
                 if (!b0 || !b1) return null;
                 const sameRow = Math.abs(b0.staffBottomY - b1.staffBottomY) < b0.lineSpacing * 3;
-                const left = b0.x + 14;
-                const right = sameRow ? b1.x + b1.width - 10 : b0.x + b0.width - 10;
-                const top = placementTop(b0, effPlacement, 14);
+                const baseLeft =
+                  preview && typeof preview.xStart === 'number'
+                    ? Math.min(preview.xStart, preview.xEnd ?? preview.xStart)
+                    : measureBeatToX(b0, effStartBeat);
+                const baseRight =
+                  preview && typeof preview.xEnd === 'number'
+                    ? Math.max(preview.xStart ?? preview.xEnd, preview.xEnd)
+                    : sameRow
+                      ? measureBeatToX(b1, typeof effEndBeat === 'number' ? effEndBeat : b1.beats)
+                      : b0.x + b0.width - 10;
+                const left = baseLeft;
+                const right = Math.max(left + 36, baseRight);
+                const top =
+                  preview && typeof preview.y === 'number'
+                    ? preview.y - 14
+                    : placementTop(b0, effPlacement, 14);
                 const isSel = selectedHairpinKey === key;
-                const width = Math.max(40, right - left);
+                const width = Math.max(44, right - left);
+                const handleStartDrag = (ev: React.PointerEvent<HTMLElement>, kind: 'hp-move' | 'hp-start' | 'hp-end') => {
+                  ev.stopPropagation();
+                  ev.currentTarget.setPointerCapture(ev.pointerId);
+                  setSelectedHairpinKey(key);
+                  setSelectedDynId(null);
+                  const hPlace = hp.placement ?? 'below';
+                  const sBeat = hp.startBeat ?? 0;
+                  const eBeat = typeof hp.endBeat === 'number' ? hp.endBeat : b1.beats;
+                  const spanBeats = (hp.endMeasure - hp.startMeasure) * b0.beats + (eBeat - sBeat);
+                  exprDragRef.current = {
+                    kind,
+                    id: key,
+                    startClientX: ev.clientX,
+                    startClientY: ev.clientY,
+                    origStart: hp.startMeasure,
+                    origEnd: hp.endMeasure,
+                    origStartBeat: sBeat,
+                    origEndBeat: eBeat,
+                    origSpanBeats: Math.max(0.5, spanBeats),
+                    origStaff: hp.staff,
+                    origPlacement: hPlace,
+                    type: hp.type,
+                    currentStart: hp.startMeasure,
+                    currentEnd: hp.endMeasure,
+                    currentStartBeat: sBeat,
+                    currentEndBeat: eBeat,
+                    currentStaff: hp.staff,
+                    currentPlacement: hPlace,
+                    moved: kind !== 'hp-move',
+                  };
+                  setExprDragPreview({
+                    id: key,
+                    startMeasure: hp.startMeasure,
+                    endMeasure: hp.endMeasure,
+                    startBeat: sBeat,
+                    endBeat: eBeat,
+                    staff: hp.staff,
+                    placement: hPlace,
+                    xStart: left,
+                    xEnd: right,
+                    y: top + 14,
+                    type: hp.type,
+                  });
+                };
+
+                const handleMoveDrag = (ev: React.PointerEvent<HTMLElement>) => {
+                  const st = exprDragRef.current;
+                  if (!st || st.id !== key) return;
+                  if (st.kind === 'hp-move' && !st.moved && Math.hypot(ev.clientX - st.startClientX, ev.clientY - st.startClientY) <= 5) {
+                    return;
+                  }
+                  st.moved = true;
+                  const hit = findMeasureBeatAtClientPos(ev.clientX, ev.clientY);
+                  if (!hit) return;
+                  const bPerM = Math.max(1, hit.mBox.beats);
+                  if (st.kind === 'hp-move') {
+                    const totalStart = (hit.measureNumber - 1) * bPerM + hit.beat;
+                    const totalEnd = totalStart + st.origSpanBeats;
+                    const nextStartM = Math.max(1, Math.floor(totalStart / bPerM) + 1);
+                    const nextStartB = Math.round((totalStart % bPerM) * 4) / 4;
+                    const nextEndM = Math.max(nextStartM, Math.floor(Math.max(0, totalEnd - 0.01) / bPerM) + 1);
+                    const nextEndB = Math.round((totalEnd - (nextEndM - 1) * bPerM) * 4) / 4;
+                    st.currentStart = nextStartM;
+                    st.currentStartBeat = nextStartB;
+                    st.currentEnd = nextEndM;
+                    st.currentEndBeat = Math.max(0.25, Math.min(bPerM, nextEndB));
+                    st.currentStaff = hit.staff;
+                    st.currentPlacement = hit.placement;
+                    const curW = Math.max(40, right - left);
+                    setExprDragPreview({
+                      id: key,
+                      startMeasure: st.currentStart,
+                      endMeasure: st.currentEnd,
+                      startBeat: st.currentStartBeat,
+                      endBeat: st.currentEndBeat,
+                      staff: hit.staff,
+                      placement: hit.placement,
+                      xStart: hit.x,
+                      xEnd: hit.x + curW,
+                      y: hit.yMid,
+                      type: hp.type,
+                    });
+                  } else if (st.kind === 'hp-start') {
+                    st.currentStart = hit.measureNumber;
+                    st.currentStartBeat = hit.beat;
+                    setExprDragPreview({
+                      id: key,
+                      startMeasure: hit.measureNumber,
+                      endMeasure: st.origEnd,
+                      startBeat: hit.beat,
+                      endBeat: st.origEndBeat,
+                      staff: st.origStaff,
+                      placement: st.origPlacement,
+                      xStart: hit.x,
+                      xEnd: right,
+                      y: top + 14,
+                      type: hp.type,
+                    });
+                  } else if (st.kind === 'hp-end') {
+                    st.currentEnd = hit.measureNumber;
+                    st.currentEndBeat = Math.max(0.25, hit.beat);
+                    setExprDragPreview({
+                      id: key,
+                      startMeasure: st.origStart,
+                      endMeasure: hit.measureNumber,
+                      startBeat: st.origStartBeat,
+                      endBeat: st.currentEndBeat,
+                      staff: st.origStaff,
+                      placement: st.origPlacement,
+                      xStart: left,
+                      xEnd: hit.x,
+                      y: top + 14,
+                      type: hp.type,
+                    });
+                  }
+                };
+
+                const handleEndDrag = (ev: React.PointerEvent<HTMLElement>) => {
+                  const st = exprDragRef.current;
+                  if (!st || st.id !== key) return;
+                  exprDragRef.current = null;
+                  setExprDragPreview(null);
+                  try { ev.currentTarget.releasePointerCapture(ev.pointerId); } catch { /* ignore */ }
+                  const changed =
+                    st.currentStart !== st.origStart ||
+                    st.currentEnd !== st.origEnd ||
+                    Math.abs(st.currentStartBeat - st.origStartBeat) > 0.05 ||
+                    Math.abs(st.currentEndBeat - st.origEndBeat) > 0.05 ||
+                    st.currentStaff !== st.origStaff ||
+                    st.currentPlacement !== st.origPlacement;
+                  if (st.moved && changed && onUpdateHairpin) {
+                    onUpdateHairpin(hp.startMeasure, hp.type, {
+                      newStartMeasure: st.currentStart,
+                      newEndMeasure: st.currentEnd,
+                      newStartBeat: st.currentStartBeat,
+                      newEndBeat: st.currentEndBeat,
+                      newStaff: st.currentStaff,
+                      newPlacement: st.currentPlacement,
+                    });
+                  }
+                };
 
                 return (
                   <div
@@ -3505,278 +3843,166 @@ export const ScoreEditorCanvasOverlay: React.FC<ScoreEditorCanvasOverlayProps> =
                       left,
                       top,
                       width,
-                      height: 18,
+                      height: 28,
                       zIndex: isSel ? 27 : 17,
                       pointerEvents: 'auto',
                       display: 'flex',
                       alignItems: 'center',
                       justifyContent: 'space-between',
-                      borderRadius: 8,
+                      borderRadius: 10,
                       background: preview
-                        ? 'rgba(14,165,233,0.28)'
+                        ? 'rgba(14,165,233,0.16)'
                         : isSel
-                          ? 'rgba(14,165,233,0.16)'
-                          : 'rgba(14,165,233,0.06)',
-                      border: preview || isSel ? '1.5px solid #0284c7' : '1px dashed rgba(2,132,199,0.35)',
+                          ? 'rgba(14,165,233,0.14)'
+                          : 'rgba(14,165,233,0.04)',
+                      border: preview || isSel ? '1.5px solid #0284c7' : '1px dashed rgba(2,132,199,0.28)',
                       cursor: 'grab',
                       touchAction: 'none',
                       userSelect: 'none',
                     }}
-                    title="Crescendo / Diminuendo · Ziehen auf Takt / System / über-unter System"
-                    onPointerDown={(ev) => {
-                      ev.stopPropagation();
-                      ev.currentTarget.setPointerCapture(ev.pointerId);
-                      setSelectedHairpinKey(key);
-                      setSelectedDynId(null);
-                      const hPlace = hp.placement ?? 'below';
-                      exprDragRef.current = {
-                        kind: 'hp-move',
-                        id: key,
-                        startClientX: ev.clientX,
-                        startClientY: ev.clientY,
-                        origStart: hp.startMeasure,
-                        origEnd: hp.endMeasure,
-                        origStaff: hp.staff,
-                        origPlacement: hPlace,
-                        type: hp.type,
-                        currentStart: hp.startMeasure,
-                        currentEnd: hp.endMeasure,
-                        currentStaff: hp.staff,
-                        currentPlacement: hPlace,
-                        moved: false,
-                      };
-                    }}
-                    onPointerMove={(ev) => {
-                      const st = exprDragRef.current;
-                      if (!st || st.id !== key || st.kind !== 'hp-move') return;
-                      if (Math.hypot(ev.clientX - st.startClientX, ev.clientY - st.startClientY) > 6) {
-                        st.moved = true;
-                        const hit = findStaffPlacementAtClientPos(ev.clientX, ev.clientY);
-                        if (hit) {
-                          const span = st.origEnd - st.origStart;
-                          st.currentStart = Math.max(1, hit.measureNumber);
-                          st.currentEnd = Math.max(1, hit.measureNumber + span);
-                          st.currentStaff = hit.staff;
-                          st.currentPlacement = hit.placement;
-                          setExprDragPreview({
-                            id: key,
-                            startMeasure: st.currentStart,
-                            endMeasure: st.currentEnd,
-                            staff: hit.staff,
-                            placement: hit.placement,
-                          });
-                        }
-                      }
-                    }}
-                    onPointerUp={(ev) => {
-                      const st = exprDragRef.current;
-                      if (!st || st.id !== key || st.kind !== 'hp-move') return;
-                      exprDragRef.current = null;
-                      setExprDragPreview(null);
-                      try { ev.currentTarget.releasePointerCapture(ev.pointerId); } catch { /* ignore */ }
-                      if (
-                        st.moved &&
-                        (st.currentStart !== st.origStart ||
-                          st.currentEnd !== st.origEnd ||
-                          st.currentStaff !== st.origStaff ||
-                          st.currentPlacement !== st.origPlacement) &&
-                        onUpdateHairpin
-                      ) {
-                        onUpdateHairpin(hp.startMeasure, hp.type, {
-                          newStartMeasure: st.currentStart,
-                          newEndMeasure: st.currentEnd,
-                          newStaff: st.currentStaff,
-                          newPlacement: st.currentPlacement,
-                        });
-                      }
-                    }}
+                    title="Crescendo / Diminuendo · Direkt verschieben oder an den Punkten ziehen"
+                    onPointerDown={(ev) => handleStartDrag(ev, 'hp-move')}
+                    onPointerMove={handleMoveDrag}
+                    onPointerUp={handleEndDrag}
+                    onPointerCancel={handleEndDrag}
                   >
-                    {/* Left endpoint resize handle */}
-                    {isSel && (
-                      <span
-                        title="Start-Takt ziehen"
+                    {/* Floating action pill ABOVE hairpin when selected (never blocks drag grab!) */}
+                    {isSel && !preview && (
+                      <div
                         style={{
-                          width: 14,
-                          height: 14,
+                          position: 'absolute',
+                          left: '50%',
+                          bottom: 'calc(100% + 4px)',
+                          transform: 'translateX(-50%)',
+                          display: 'inline-flex',
+                          alignItems: 'center',
+                          gap: 4,
+                          padding: '2px 6px',
+                          borderRadius: 999,
+                          background: 'rgba(15,23,42,0.9)',
+                          color: '#fff',
+                          fontSize: 10,
+                          fontWeight: 700,
+                          whiteSpace: 'nowrap',
+                          boxShadow: '0 4px 12px rgba(0,0,0,0.28)',
+                        }}
+                        onPointerDown={(ev) => ev.stopPropagation()}
+                      >
+                        <span>{hp.type === 'crescendo' ? '<' : '>'} T.{loM}–{hiM}</span>
+                        {onUpdateHairpin && (
+                          <button
+                            type="button"
+                            onClick={(ev) => {
+                              ev.stopPropagation();
+                              onUpdateHairpin(hp.startMeasure, hp.type, {
+                                newType: hp.type === 'crescendo' ? 'diminuendo' : 'crescendo',
+                              });
+                            }}
+                            style={{
+                              border: 'none',
+                              background: '#0284c7',
+                              color: '#fff',
+                              borderRadius: 99,
+                              padding: '1px 5px',
+                              fontSize: 9,
+                              cursor: 'pointer',
+                              display: 'inline-flex',
+                              alignItems: 'center',
+                            }}
+                            title="Richtung umkehren (< ↔ >)"
+                          >
+                            <ArrowLeftRight size={10} />
+                          </button>
+                        )}
+                        {onDeleteHairpin && (
+                          <button
+                            type="button"
+                            onClick={(ev) => {
+                              ev.stopPropagation();
+                              onDeleteHairpin(hp.startMeasure, hp.type);
+                              setSelectedHairpinKey(null);
+                            }}
+                            style={{
+                              border: 'none',
+                              background: '#ef4444',
+                              color: '#fff',
+                              borderRadius: 99,
+                              width: 16,
+                              height: 16,
+                              fontSize: 11,
+                              lineHeight: '16px',
+                              padding: 0,
+                              cursor: 'pointer',
+                            }}
+                            title="Crescendo/Diminuendo löschen"
+                          >
+                            ×
+                          </button>
+                        )}
+                      </div>
+                    )}
+
+                    {/* Always-visible generous left touch resize handle */}
+                    <span
+                      title="Start ziehen"
+                      style={{
+                        width: 26,
+                        height: 26,
+                        marginLeft: -13,
+                        display: 'inline-flex',
+                        alignItems: 'center',
+                        justifyContent: 'center',
+                        cursor: 'ew-resize',
+                        flexShrink: 0,
+                        touchAction: 'none',
+                      }}
+                      onPointerDown={(ev) => handleStartDrag(ev, 'hp-start')}
+                      onPointerMove={handleMoveDrag}
+                      onPointerUp={handleEndDrag}
+                      onPointerCancel={handleEndDrag}
+                    >
+                      <span
+                        style={{
+                          width: isSel || preview ? 12 : 9,
+                          height: isSel || preview ? 12 : 9,
                           borderRadius: 99,
-                          background: '#0284c7',
+                          background: isSel || preview ? '#0284c7' : 'rgba(2,132,199,0.55)',
                           border: '2px solid #fff',
-                          marginLeft: -7,
-                          cursor: 'ew-resize',
-                          flexShrink: 0,
-                        }}
-                        onPointerDown={(ev) => {
-                          ev.stopPropagation();
-                          ev.currentTarget.setPointerCapture(ev.pointerId);
-                          exprDragRef.current = {
-                            kind: 'hp-start',
-                            id: key,
-                            startClientX: ev.clientX,
-                            startClientY: ev.clientY,
-                            origStart: hp.startMeasure,
-                            origEnd: hp.endMeasure,
-                            origStaff: hp.staff,
-                            origPlacement: hp.placement ?? 'below',
-                            type: hp.type,
-                            currentStart: hp.startMeasure,
-                            currentEnd: hp.endMeasure,
-                            currentStaff: hp.staff,
-                            currentPlacement: hp.placement ?? 'below',
-                            moved: true,
-                          };
-                        }}
-                        onPointerMove={(ev) => {
-                          const st = exprDragRef.current;
-                          if (!st || st.id !== key || st.kind !== 'hp-start') return;
-                          const hit = findStaffPlacementAtClientPos(ev.clientX, ev.clientY);
-                          if (hit) {
-                            st.currentStart = hit.measureNumber;
-                            setExprDragPreview({
-                              id: key,
-                              startMeasure: hit.measureNumber,
-                              endMeasure: st.origEnd,
-                              staff: st.origStaff,
-                              placement: st.origPlacement,
-                            });
-                          }
-                        }}
-                        onPointerUp={(ev) => {
-                          const st = exprDragRef.current;
-                          if (!st || st.id !== key || st.kind !== 'hp-start') return;
-                          exprDragRef.current = null;
-                          setExprDragPreview(null);
-                          try { ev.currentTarget.releasePointerCapture(ev.pointerId); } catch { /* ignore */ }
-                          if (onUpdateHairpin && st.currentStart !== st.origStart) {
-                            onUpdateHairpin(hp.startMeasure, hp.type, {
-                              newStartMeasure: st.currentStart,
-                              newEndMeasure: st.origEnd,
-                            });
-                          }
+                          boxShadow: '0 1px 4px rgba(0,0,0,0.3)',
                         }}
                       />
-                    )}
-                    <span style={{ fontSize: 10, fontWeight: 700, color: '#0369a1', margin: '0 auto', display: 'inline-flex', alignItems: 'center', gap: 4 }}>
-                      <span>
-                        {hp.type === 'crescendo' ? '<' : '>'} T.{loM}–{hiM}
-                        {preview ? ` · Sys ${preview.staff} (${preview.placement === 'above' ? 'über' : 'unter'})` : ''}
-                      </span>
-                      {isSel && onUpdateHairpin && (
-                        <button
-                          type="button"
-                          onPointerDown={(ev) => ev.stopPropagation()}
-                          onClick={(ev) => {
-                            ev.stopPropagation();
-                            onUpdateHairpin(hp.startMeasure, hp.type, {
-                              newType: hp.type === 'crescendo' ? 'diminuendo' : 'crescendo',
-                            });
-                          }}
-                          style={{
-                            border: 'none',
-                            background: '#0284c7',
-                            color: '#fff',
-                            borderRadius: 99,
-                            padding: '1px 5px',
-                            fontSize: 9,
-                            cursor: 'pointer',
-                            display: 'inline-flex',
-                            alignItems: 'center',
-                          }}
-                          title="Richtung umkehren (< ↔ >)"
-                        >
-                          <ArrowLeftRight size={10} />
-                        </button>
-                      )}
-                      {isSel && onDeleteHairpin && (
-                        <button
-                          type="button"
-                          onPointerDown={(ev) => ev.stopPropagation()}
-                          onClick={(ev) => {
-                            ev.stopPropagation();
-                            onDeleteHairpin(hp.startMeasure, hp.type);
-                            setSelectedHairpinKey(null);
-                          }}
-                          style={{
-                            border: 'none',
-                            background: '#ef4444',
-                            color: '#fff',
-                            borderRadius: 99,
-                            width: 14,
-                            height: 14,
-                            fontSize: 10,
-                            lineHeight: '14px',
-                            padding: 0,
-                            cursor: 'pointer',
-                          }}
-                          title="Crescendo/Diminuendo löschen"
-                        >
-                          ×
-                        </button>
-                      )}
                     </span>
-                    {/* Right endpoint resize handle */}
-                    {isSel && (
+
+                    {/* Always-visible generous right touch resize handle */}
+                    <span
+                      title="Ende ziehen"
+                      style={{
+                        width: 26,
+                        height: 26,
+                        marginRight: -13,
+                        display: 'inline-flex',
+                        alignItems: 'center',
+                        justifyContent: 'center',
+                        cursor: 'ew-resize',
+                        flexShrink: 0,
+                        touchAction: 'none',
+                      }}
+                      onPointerDown={(ev) => handleStartDrag(ev, 'hp-end')}
+                      onPointerMove={handleMoveDrag}
+                      onPointerUp={handleEndDrag}
+                      onPointerCancel={handleEndDrag}
+                    >
                       <span
-                        title="End-Takt ziehen"
                         style={{
-                          width: 14,
-                          height: 14,
+                          width: isSel || preview ? 12 : 9,
+                          height: isSel || preview ? 12 : 9,
                           borderRadius: 99,
-                          background: '#0284c7',
+                          background: isSel || preview ? '#0284c7' : 'rgba(2,132,199,0.55)',
                           border: '2px solid #fff',
-                          marginRight: -7,
-                          cursor: 'ew-resize',
-                          flexShrink: 0,
-                        }}
-                        onPointerDown={(ev) => {
-                          ev.stopPropagation();
-                          ev.currentTarget.setPointerCapture(ev.pointerId);
-                          exprDragRef.current = {
-                            kind: 'hp-end',
-                            id: key,
-                            startClientX: ev.clientX,
-                            startClientY: ev.clientY,
-                            origStart: hp.startMeasure,
-                            origEnd: hp.endMeasure,
-                            origStaff: hp.staff,
-                            origPlacement: hp.placement ?? 'below',
-                            type: hp.type,
-                            currentStart: hp.startMeasure,
-                            currentEnd: hp.endMeasure,
-                            currentStaff: hp.staff,
-                            currentPlacement: hp.placement ?? 'below',
-                            moved: true,
-                          };
-                        }}
-                        onPointerMove={(ev) => {
-                          const st = exprDragRef.current;
-                          if (!st || st.id !== key || st.kind !== 'hp-end') return;
-                          const hit = findStaffPlacementAtClientPos(ev.clientX, ev.clientY);
-                          if (hit) {
-                            st.currentEnd = hit.measureNumber;
-                            setExprDragPreview({
-                              id: key,
-                              startMeasure: st.origStart,
-                              endMeasure: hit.measureNumber,
-                              staff: st.origStaff,
-                              placement: st.origPlacement,
-                            });
-                          }
-                        }}
-                        onPointerUp={(ev) => {
-                          const st = exprDragRef.current;
-                          if (!st || st.id !== key || st.kind !== 'hp-end') return;
-                          exprDragRef.current = null;
-                          setExprDragPreview(null);
-                          try { ev.currentTarget.releasePointerCapture(ev.pointerId); } catch { /* ignore */ }
-                          if (onUpdateHairpin && st.currentEnd !== st.origEnd) {
-                            onUpdateHairpin(hp.startMeasure, hp.type, {
-                              newStartMeasure: st.origStart,
-                              newEndMeasure: st.currentEnd,
-                            });
-                          }
+                          boxShadow: '0 1px 4px rgba(0,0,0,0.3)',
                         }}
                       />
-                    )}
+                    </span>
                   </div>
                 );
               })}
