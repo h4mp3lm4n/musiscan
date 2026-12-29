@@ -2947,6 +2947,39 @@ export const ScorePreview: React.FC<ScorePreviewProps> = ({
     setShowMeasureJump(false);
   };
 
+  /** Immediately jumps the editor visual cursor & measure indicator to the exact beat being written (without scrolling). */
+  const seekEditorCursorToMeasureBeat = useCallback(
+    (measureNumber: number, beatOffset?: number) => {
+      editorTargetMeasureRef.current = measureNumber;
+      setEditorTargetMeasure(measureNumber);
+      const steps = stepsRef.current;
+      if (steps.length === 0) return;
+      const matching: number[] = [];
+      for (let i = 0; i < steps.length; i++) {
+        if (steps[i].measureNumber === measureNumber) matching.push(i);
+      }
+      if (matching.length === 0) return;
+      let targetIdx = matching[0];
+      if (typeof beatOffset === 'number' && Number.isFinite(beatOffset)) {
+        const baseBeat = steps[matching[0]].beat;
+        let bestDiff = Infinity;
+        for (const si of matching) {
+          const d = Math.abs(steps[si].beat - baseBeat - beatOffset);
+          if (d < bestDiff) {
+            bestDiff = d;
+            targetIdx = si;
+          }
+        }
+      }
+      stepIndexRef.current = targetIdx;
+      setCurrentStepIdx(targetIdx);
+      setCurrentBeat(steps[targetIdx].beat);
+      setCurrentMeasure(measureNumber);
+      moveOsmdCursorToStep(targetIdx, false);
+    },
+    [moveOsmdCursorToStep]
+  );
+
   /** Computes normalized X fraction within a measure using OSMD's actual note-entry coordinates
    * so Measure 1 clef, key signature & time signature headers never shift clicks off Beat 1. */
   const computeNoteContentFracX = (
@@ -5217,8 +5250,9 @@ export const ScorePreview: React.FC<ScorePreviewProps> = ({
                     if (!editorAccidentalPinned) setEditorAccidental(null);
                   }}
                   onSelectNoteSeek={(measureNum, _noteIdx) => {
-                    seekToMeasure(measureNum);
+                    seekEditorCursorToMeasureBeat(measureNum);
                   }}
+                  onSeekMeasureBeat={seekEditorCursorToMeasureBeat}
                   onBatchGroupSubdivision={(targets, dur, asTriplet) => {
                     const cur = editedXml ?? rawXmlRef.current;
                     if (cur) applyXmlEdit(groupNotesIntoSubdivision(cur, targets, dur, asTriplet));

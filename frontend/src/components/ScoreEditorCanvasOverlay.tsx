@@ -103,6 +103,7 @@ export interface ScoreEditorCanvasOverlayProps {
   onRedo?: () => void;
   onAccidentalConsumed?: () => void;
   onSelectNoteSeek?: (measureNumber: number, noteIndex: number) => void;
+  onSeekMeasureBeat?: (measureNumber: number, beatOffset?: number) => void;
   onBatchGroupSubdivision?: (
     targets: NoteTarget[],
     dur: 'eighth' | '16th' | '32nd',
@@ -268,6 +269,7 @@ export const ScoreEditorCanvasOverlay: React.FC<ScoreEditorCanvasOverlayProps> =
   onRedo,
   onAccidentalConsumed,
   onSelectNoteSeek,
+  onSeekMeasureBeat,
   onBatchGroupSubdivision,
   onApplyHairpin,
   onPreviewMidi,
@@ -325,9 +327,30 @@ export const ScoreEditorCanvasOverlay: React.FC<ScoreEditorCanvasOverlayProps> =
     pressure?: number;
   } | null>(null);
 
-  // Double-tap + drag horizontal pan (for linear single-line editor mode)
-  const lastQuickTapRef = useRef<{ t: number; x: number; y: number } | null>(null);
-  const doubleTapPanRef = useRef<{ startClientX: number; startScrollLeft: number; pointerId: number } | null>(null);
+  // Unified double-tap pan/zoom across handwriting, select, and manual modes
+  const lastTapGestureRef = useRef<{
+    t: number;
+    clientX: number;
+    clientY: number;
+    hadDotStroke: boolean;
+  } | null>(null);
+  const doubleTapGestureRef = useRef<{
+    startClientX: number;
+    startClientY: number;
+    startScrollLeft: number;
+    startScrollTop: number;
+    pointerId: number;
+    moved: boolean;
+    localX: number;
+    localY: number;
+  } | null>(null);
+
+  // Authentic cloned Measure-1 OSMD SVG header for linear single-line mode
+  const [stickyHeaderSvg, setStickyHeaderSvg] = useState<{
+    html: string;
+    width: number;
+    height: number;
+  } | null>(null);
 
   // Interactive Dynamics & Hairpins state
   const [selectedDynId, setSelectedDynId] = useState<string | null>(null);
@@ -486,6 +509,52 @@ export const ScoreEditorCanvasOverlay: React.FC<ScoreEditorCanvasOverlayProps> =
     window.addEventListener('resize', onResize);
     return () => window.removeEventListener('resize', onResize);
   }, [refreshGeometry]);
+
+  // Capture an authentic 1:1 SVG clone of Measure 1's engraved clefs, brace, key & time signature
+  // for the linear single-line editor view (fades to translucent opacity when scrolling past Measure 1).
+  useEffect(() => {
+    if (!linearMode || !geom || geom.measures.length === 0 || !containerRef.current) {
+      setStickyHeaderSvg(null);
+      return;
+    }
+    const svg = containerRef.current.querySelector('svg');
+    if (!svg) {
+      setStickyHeaderSvg(null);
+      return;
+    }
+    const m1Num = Math.min(...geom.measures.map((m) => m.measureNumber));
+    const m1Staves = geom.measures.filter((m) => m.measureNumber === m1Num);
+    if (m1Staves.length === 0) {
+      setStickyHeaderSvg(null);
+      return;
+    }
+    const rawLeft = Math.max(...m1Staves.map((m) => m.noteAreaLeftX));
+    const headerW = Math.max(46, Math.min(240, Math.ceil(rawLeft - 4)));
+    const vb = svg.viewBox?.baseVal;
+    const svgFullW = vb && vb.width > 0 ? vb.width : svg.getBoundingClientRect().width || overlaySize.w;
+    const svgFullH = vb && vb.height > 0 ? vb.height : svg.getBoundingClientRect().height || overlaySize.h;
+    const dispScale = overlaySize.w > 0 && svgFullW > 0 ? svgFullW / overlaySize.w : 1;
+    const vbW = Math.ceil(headerW * dispScale);
+    const vbH = Math.ceil(svgFullH);
+    const outH = Math.ceil(overlaySize.h || svg.getBoundingClientRect().height || 180);
+
+    try {
+      const clone = svg.cloneNode(true) as SVGSVGElement;
+      clone.setAttribute('viewBox', `0 0 ${vbW} ${vbH}`);
+      clone.setAttribute('width', String(headerW));
+      clone.setAttribute('height', String(outH));
+      clone.style.display = 'block';
+      clone.style.overflow = 'hidden';
+      // Prune noteheads/beams/modifiers so the cloned header holds only clefs, brace, key & time sig
+      clone
+        .querySelectorAll('.vf-stavenote, .vf-beam, .vf-tuplet, .vf-curve, .vf-ties, .vf-textnote')
+        .forEach((el) => el.remove());
+      const html = new XMLSerializer().serializeToString(clone);
+      setStickyHeaderSvg({ html, width: headerW, height: outH });
+    } catch {
+      setStickyHeaderSvg(null);
+    }
+  }, [containerRef, geom, linearMode, overlaySize.h, overlaySize.w, renderVersion]);
 
   // Clear stale ghosts/lasso/popovers when switching modes
   useEffect(() => {
@@ -729,7 +798,7 @@ export const ScoreEditorCanvasOverlay: React.FC<ScoreEditorCanvasOverlayProps> =
       if (rafId) return;
       rafId = window.requestAnimationFrame(() => {
         rafId = 0;
-        const past = scroller.scrollLeft > 42;
+        const past = scroller.scrollLeft > 14;
         setScrolledPastClef((prev) => (prev === past ? prev : past));
         if (mode === 'handwriting') {
           const hadWork =
@@ -1107,42 +1176,92 @@ export const ScoreEditorCanvasOverlay: React.FC<ScoreEditorCanvasOverlayProps> =
         mt.maxMovePx = 0;
 
         if (wasLocked && allowTapGesture) {
-          if (elapsed < MULTI_TOUCH_TAP_MAX_MS && maxMovePx < MULTI_TOUCH_TAP_MAX_PX) {
-            if (maxTouches === 2) {
+          // Pure stationary multi-finger taps only — zero conflict with 2-finger pan/scroll/pinch-zoom!
+          if (maxTouches === 2 && elapsed < 240 && maxMovePx < 12) {
+            if (pendingUndoHandlerRef?.current?.()) {
+              showToast(t(lang, 'editor.inkUndoStroke'), false);
+            } else {
               onUndo();
               showToast(t(lang, 'editor.undoToast'), false);
-            } else if (maxTouches === 3 && onRedo) {
-              onRedo();
-              showToast(t(lang, 'editor.redoToast'), false);
             }
-          } else if (
-            maxTouches === 2 &&
-            elapsed < MULTI_TOUCH_TAP_MAX_MS &&
-            Math.abs(totalDx) >= MULTI_TOUCH_SWIPE_MIN_PX &&
-            Math.abs(totalDx) > Math.abs(totalDy) * 2.2
-          ) {
-            const scrollEl = scrollContainerRef?.current;
-            if (scrollEl) {
-              scrollEl.scrollLeft += scrolledX;
-              scrollEl.scrollTop += scrolledY;
-            }
-            if (totalDx < 0) {
-              onUndo();
-              showToast(t(lang, 'editor.undoToast'), false);
-            } else if (onRedo) {
-              onRedo();
-              showToast(t(lang, 'editor.redoToast'), false);
-            }
+          } else if (maxTouches === 3 && elapsed < 280 && maxMovePx < 14 && onRedo) {
+            onRedo();
+            showToast(t(lang, 'editor.redoToast'), false);
           }
         }
       }
       return wasLocked || wasTouchPan;
     },
-    [getFirstTwoMidpoint, lang, onRedo, onUndo, scrollContainerRef, showToast]
+    [getFirstTwoMidpoint, lang, onRedo, onUndo, pendingUndoHandlerRef, showToast]
   );
+
+  const tryStartDoubleTap = useCallback(
+    (e: React.PointerEvent, localPt: { x: number; y: number }, popStrayDot = false): boolean => {
+      const prev = lastTapGestureRef.current;
+      const now = Date.now();
+      if (prev && now - prev.t <= 340 && Math.hypot(e.clientX - prev.clientX, e.clientY - prev.clientY) <= 34) {
+        lastTapGestureRef.current = null;
+        if (popStrayDot && prev.hadDotStroke && inkStrokesRef.current.length > 0) {
+          inkStrokesRef.current.pop();
+          setInkStrokeCount(inkStrokesRef.current.length);
+          redrawInk();
+        }
+        setLassoPoints(null);
+        selectDragRef.current = null;
+        setGhost(null);
+        const scroller = scrollContainerRef?.current;
+        doubleTapGestureRef.current = {
+          startClientX: e.clientX,
+          startClientY: e.clientY,
+          startScrollLeft: scroller?.scrollLeft ?? 0,
+          startScrollTop: scroller?.scrollTop ?? 0,
+          pointerId: e.pointerId,
+          moved: false,
+          localX: localPt.x,
+          localY: localPt.y,
+        };
+        return true;
+      }
+      return false;
+    },
+    [redrawInk, scrollContainerRef]
+  );
+
+  const handleDoubleTapMove = useCallback(
+    (e: React.PointerEvent): boolean => {
+      const dt = doubleTapGestureRef.current;
+      if (!dt) return false;
+      e.preventDefault();
+      const dx = e.clientX - dt.startClientX;
+      const dy = e.clientY - dt.startClientY;
+      if (!dt.moved && Math.hypot(dx, dy) > 6) dt.moved = true;
+      const scroller = scrollContainerRef?.current;
+      if (scroller) {
+        scroller.scrollLeft = dt.startScrollLeft - dx;
+        scroller.scrollTop = dt.startScrollTop - dy;
+      }
+      return true;
+    },
+    [scrollContainerRef]
+  );
+
+  const handleDoubleTapUp = useCallback((): boolean => {
+    const dt = doubleTapGestureRef.current;
+    if (!dt) return false;
+    doubleTapGestureRef.current = null;
+    if (!dt.moved && onRequestZoomFocus) {
+      if (writingFocusActive) {
+        onRequestZoomFocus(null);
+      } else {
+        onRequestZoomFocus(1.75, { x: dt.localX, y: dt.localY });
+      }
+    }
+    return true;
+  }, [onRequestZoomFocus, writingFocusActive]);
 
   // ---------- MANUAL MODE POINTER HANDLERS ----------
   const handleManualMove = (e: React.PointerEvent<HTMLDivElement>) => {
+    if (handleDoubleTapMove(e)) return;
     if (trackPointerMove(e)) return;
     if (!geom) return;
     const pt = toLocalCoords(e.clientX, e.clientY);
@@ -1167,15 +1286,17 @@ export const ScoreEditorCanvasOverlay: React.FC<ScoreEditorCanvasOverlayProps> =
       // ignore
     }
     if (trackPointerDown(e)) return;
+    const pt = toLocalCoords(e.clientX, e.clientY);
+    if (tryStartDoubleTap(e, pt, false)) return;
     activePointerIdRef.current = e.pointerId;
     manualDownRef.current = true;
     lastPreviewMidiRef.current = null;
     setDragActive(true);
-    const pt = toLocalCoords(e.clientX, e.clientY);
     const placement = resolvePointerPlacement(geom, pt.x, pt.y, chordMode, isRest);
     setGhost(placement);
     if (placement) {
       onActiveMeasureChange?.(placement.measureNumber);
+      onSeekMeasureBeat?.(placement.measureNumber, placement.targetBeatOffset);
       if (!isRest) {
         triggerPreviewOnce(pitchToMidi(placement.step, placement.octave, accidental));
       }
@@ -1190,6 +1311,7 @@ export const ScoreEditorCanvasOverlay: React.FC<ScoreEditorCanvasOverlayProps> =
     } catch {
       // ignore
     }
+    if (handleDoubleTapUp()) return;
     if (trackPointerEnd(e, true)) return;
     if (activePointerIdRef.current !== null && e.pointerId !== activePointerIdRef.current) return;
     const wasDown = manualDownRef.current;
@@ -1277,6 +1399,7 @@ export const ScoreEditorCanvasOverlay: React.FC<ScoreEditorCanvasOverlayProps> =
     if (trackPointerDown(e)) return;
 
     const pt = toLocalCoords(e.clientX, e.clientY);
+    if (tryStartDoubleTap(e, pt, false)) return;
 
     // Clone-Stamp mode: tap any measure/staff to stamp the captured motif copy!
     if (stampClip && stampClip.length > 0) {
@@ -1349,6 +1472,7 @@ export const ScoreEditorCanvasOverlay: React.FC<ScoreEditorCanvasOverlayProps> =
   };
 
   const handleSelectMove = (e: React.PointerEvent<HTMLDivElement>) => {
+    if (handleDoubleTapMove(e)) return;
     if (trackPointerMove(e)) return;
     const st = selectDragRef.current;
     if (!st || !geom) return;
@@ -1399,6 +1523,7 @@ export const ScoreEditorCanvasOverlay: React.FC<ScoreEditorCanvasOverlayProps> =
     } catch {
       // ignore
     }
+    if (handleDoubleTapUp()) return;
     if (trackPointerEnd(e, true)) return;
     if (activePointerIdRef.current !== null && e.pointerId !== activePointerIdRef.current) return;
     const st = selectDragRef.current;
@@ -1418,6 +1543,12 @@ export const ScoreEditorCanvasOverlay: React.FC<ScoreEditorCanvasOverlayProps> =
       }
       if (pts.length < 3 || pathLen < 16) {
         onSelectedTargetsChange([]);
+        lastTapGestureRef.current = {
+          t: Date.now(),
+          clientX: e.clientX,
+          clientY: e.clientY,
+          hadDotStroke: false,
+        };
       } else {
         const hits = findNotesInPolygon(geom, [...pts, pt]);
         onSelectedTargetsChange(
@@ -1906,20 +2037,9 @@ export const ScoreEditorCanvasOverlay: React.FC<ScoreEditorCanvasOverlayProps> =
 
     const pt = toLocalCoords(e.clientX, e.clientY);
 
-    // Double-tap + drag horizontal pan in linear editor mode
-    if (linearMode && scrollContainerRef?.current && inkStrokesRef.current.length === 0) {
-      const now = Date.now();
-      const prev = lastQuickTapRef.current;
-      if (prev && now - prev.t <= 320 && Math.hypot(e.clientX - prev.x, e.clientY - prev.y) <= 28) {
-        lastQuickTapRef.current = null;
-        doubleTapPanRef.current = {
-          startClientX: e.clientX,
-          startScrollLeft: scrollContainerRef.current.scrollLeft,
-          pointerId: e.pointerId,
-        };
-        return;
-      }
-      lastQuickTapRef.current = { t: now, x: e.clientX, y: e.clientY };
+    // Unified double-tap pan/zoom across handwriting mode (pops stray tap #1 dot automatically!)
+    if (tryStartDoubleTap(e, pt, true)) {
+      return;
     }
 
     // Hardware pen eraser tip / barrel button / force-erase / toggled Eraser tool
@@ -2002,18 +2122,16 @@ export const ScoreEditorCanvasOverlay: React.FC<ScoreEditorCanvasOverlayProps> =
       inkStaffRef.current = hitStaff.staff;
       setActiveInkStaff(hitStaff);
       onActiveMeasureChange?.(hitStaff.measureNumber);
+      const relFrac = Math.max(0, Math.min(1, (pt.x - hitStaff.noteAreaLeftX) / Math.max(1, hitStaff.noteAreaRightX - hitStaff.noteAreaLeftX)));
+      const approxBeat = Math.round(relFrac * Math.max(1, hitStaff.beats) * 2) / 2;
+      onSeekMeasureBeat?.(hitStaff.measureNumber, approxBeat);
     }
     redrawInk();
   };
 
   const handleInkMove = (e: React.PointerEvent<HTMLCanvasElement>) => {
+    if (handleDoubleTapMove(e)) return;
     if (trackPointerMove(e)) return;
-    if (doubleTapPanRef.current && scrollContainerRef?.current) {
-      e.preventDefault();
-      const dx = e.clientX - doubleTapPanRef.current.startClientX;
-      scrollContainerRef.current.scrollLeft = doubleTapPanRef.current.startScrollLeft - dx;
-      return;
-    }
     const pt = toLocalCoords(e.clientX, e.clientY);
 
     if (penDragRef.current && geom) {
@@ -2097,13 +2215,9 @@ export const ScoreEditorCanvasOverlay: React.FC<ScoreEditorCanvasOverlayProps> =
     } catch {
       // ignore
     }
+    if (handleDoubleTapUp()) return;
     if (trackPointerEnd(e, true)) {
       setRailDimmed(false);
-      return;
-    }
-
-    if (doubleTapPanRef.current) {
-      doubleTapPanRef.current = null;
       return;
     }
 
@@ -2391,8 +2505,31 @@ export const ScoreEditorCanvasOverlay: React.FC<ScoreEditorCanvasOverlayProps> =
           setInkStrokeCount(0);
           setLivePreviewActions([]);
           redrawInk();
+          lastTapGestureRef.current = {
+            t: Date.now(),
+            clientX: e.clientX,
+            clientY: e.clientY,
+            hadDotStroke: false,
+          };
           return;
         }
+      }
+    }
+
+    // Track compact dot tap inside handwriting mode so a rapid second tap cleanly enters double-tap pan/zoom
+    if (finishedStroke && finishedStroke.length >= 1) {
+      const p0 = finishedStroke[0];
+      let maxDisp = 0;
+      for (let i = 1; i < finishedStroke.length; i++) {
+        maxDisp = Math.max(maxDisp, Math.hypot(finishedStroke[i].x - p0.x, finishedStroke[i].y - p0.y));
+      }
+      if (maxDisp <= 10 && Date.now() - (p0.t ?? Date.now()) <= 240) {
+        lastTapGestureRef.current = {
+          t: Date.now(),
+          clientX: e.clientX,
+          clientY: e.clientY,
+          hadDotStroke: true,
+        };
       }
     }
 
@@ -2411,7 +2548,7 @@ export const ScoreEditorCanvasOverlay: React.FC<ScoreEditorCanvasOverlayProps> =
 
   const handleInkCancel = (e: React.PointerEvent<HTMLDivElement | HTMLCanvasElement>) => {
     trackPointerEnd(e, false);
-    doubleTapPanRef.current = null;
+    doubleTapGestureRef.current = null;
     penDragRef.current = null;
     setPitchDragGhost(null);
     startedOutsideAllStavesRef.current = false;
@@ -3247,84 +3384,38 @@ export const ScoreEditorCanvasOverlay: React.FC<ScoreEditorCanvasOverlayProps> =
           );
         })()}
 
-        {/* Pixel-Accurate Translucent Sticky Clef & Key Gutter (Linear Single-Line Mode) */}
-        {linearMode && scrolledPastClef && geom && geom.measures.length > 0 && (() => {
-          const staffMap = new Map<number, MeasureStaffGeometry>();
-          for (const ms of geom.measures) {
-            if (!staffMap.has(ms.staff)) staffMap.set(ms.staff, ms);
-          }
-          const staves = Array.from(staffMap.values()).sort((a, b) => a.staff - b.staff);
-          if (staves.length === 0) return null;
-          return (
+        {/* Authentic 1:1 SVG-Cloned Sticky Measure-1 Header (Clefs, Brace, Key & Time Sig) */}
+        {linearMode && stickyHeaderSvg && (
+          <div
+            aria-hidden="true"
+            style={{
+              position: 'sticky',
+              left: 0,
+              top: 0,
+              width: 0,
+              height: 0,
+              zIndex: 15,
+              pointerEvents: 'none',
+              overflow: 'visible',
+            }}
+          >
             <div
-              aria-hidden="true"
               style={{
-                position: 'sticky',
+                position: 'absolute',
                 left: 0,
                 top: 0,
-                width: 0,
-                height: 0,
-                zIndex: 15,
+                width: `${stickyHeaderSvg.width}px`,
+                height: `${stickyHeaderSvg.height}px`,
+                background: 'linear-gradient(90deg, rgba(255,255,255,0.92) 78%, rgba(255,255,255,0) 100%)',
+                opacity: scrolledPastClef ? 0.5 : 0,
+                transition: 'opacity 160ms ease',
+                overflow: 'hidden',
                 pointerEvents: 'none',
-                overflow: 'visible',
               }}
-            >
-              {staves.map((st) => {
-                const ls = st.lineSpacing || 10;
-                const glyph = st.clef.startsWith('F') ? '𝄢' : st.clef.startsWith('C') ? '𝄡' : '𝄞';
-                const topPx = st.clef.startsWith('F')
-                  ? st.staffTopY - ls * 0.45
-                  : st.clef.startsWith('C')
-                    ? st.staffTopY - ls * 0.25
-                    : st.staffTopY - ls * 1.45;
-                const fontPx = st.clef.startsWith('F') ? ls * 4.3 : st.clef.startsWith('C') ? ls * 4.4 : ls * 6.8;
-                return (
-                  <div
-                    key={st.staff}
-                    style={{
-                      position: 'absolute',
-                      left: 0,
-                      top: `${st.staffTopY - ls * 0.6}px`,
-                      width: `${Math.max(42, ls * 5.2)}px`,
-                      height: `${st.staffBottomY - st.staffTopY + ls * 1.2}px`,
-                      background: 'linear-gradient(90deg, rgba(255,255,255,0.88) 68%, rgba(255,255,255,0) 100%)',
-                      pointerEvents: 'none',
-                    }}
-                  >
-                    <span
-                      style={{
-                        position: 'absolute',
-                        left: `${Math.max(4, ls * 0.5)}px`,
-                        top: `${topPx - (st.staffTopY - ls * 0.6)}px`,
-                        fontSize: `${fontPx}px`,
-                        lineHeight: 1,
-                        color: 'rgba(15, 23, 42, 0.52)',
-                        fontFamily: '"Noto Music", "Bravura", "Apple Symbols", "Segoe UI Symbol", serif',
-                      }}
-                    >
-                      {glyph}
-                    </span>
-                    {st.keyFifths !== 0 && (
-                      <span
-                        style={{
-                          position: 'absolute',
-                          left: `${Math.max(26, ls * 3.1)}px`,
-                          top: `${ls * 1.1}px`,
-                          fontSize: `${Math.max(10, ls * 1.15)}px`,
-                          fontWeight: 700,
-                          color: 'rgba(15, 23, 42, 0.55)',
-                          fontFamily: 'Georgia, serif',
-                        }}
-                      >
-                        {st.keyFifths > 0 ? `${st.keyFifths}♯` : `${Math.abs(st.keyFifths)}♭`}
-                      </span>
-                    )}
-                  </div>
-                );
-              })}
-            </div>
-          );
-        })()}
+              dangerouslySetInnerHTML={{ __html: stickyHeaderSvg.html }}
+            />
+          </div>
+        )}
 
         {/* Viewport-Pinned 120FPS Handwriting Ink Canvas */}
         {mode === 'handwriting' && (

@@ -2701,6 +2701,23 @@ export function recognizeDirectInk(
       const chordSuffix = placement.placementKind === 'chord' ? ' (Akkord)' : '';
       const tripletSuffix = beamHasTriplet ? ' ³' : '';
 
+      // If drawn directly over an existing rest (leading, interior, or trailing), target that
+      // exact rest's noteIndex and beatOffset for true in-place non-sequential replacement!
+      let targetAtIdx = placement.insertAtNoteIndex;
+      let targetBeatOff =
+        placement.placementKind === 'single' ? placement.targetBeatOffset : undefined;
+      if (placement.placementKind === 'single') {
+        const restHit = measure.notes
+          .filter((h) => h.isRest && h.staff === placement.staff)
+          .find((h) => Math.abs(h.x - head.cx) <= Math.max(ls * 2.2, h.width * 0.85));
+        if (restHit) {
+          targetAtIdx = restHit.noteIndex;
+          if (typeof restHit.beatOffset === 'number' && Number.isFinite(restHit.beatOffset)) {
+            targetBeatOff = Math.round(restHit.beatOffset * 2) / 2;
+          }
+        }
+      }
+
       const insertAction: DirectInkInsertAction = {
         kind: 'insert',
         measureNumber: placement.measureNumber,
@@ -2716,9 +2733,8 @@ export function recognizeDirectInk(
         beamGroupId: colBeamGroupId,
         hasOwnStem: colHasStem,
         chordTargetNoteIndex: placement.chordTargetNoteIndex,
-        atNoteIndex: placement.insertAtNoteIndex,
-        targetBeatOffset:
-          placement.placementKind === 'single' ? placement.targetBeatOffset : undefined,
+        atNoteIndex: targetAtIdx,
+        targetBeatOffset: targetBeatOff,
         x: placement.snapX,
         y: resolvedPitch.snapY,
         confidence: colHasStem || allHollow ? 0.88 : 0.78,
