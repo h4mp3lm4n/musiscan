@@ -1787,6 +1787,92 @@ mod tests {
     }
 
     #[test]
+    fn pathetique_mvt2_measure3_misread_quarters_over_16ths_repaired_to_single_bar_of_eighths() {
+        let mk = |rhythm: &str, pitch: &str, pos: &str| EncodedSymbol {
+            rhythm: rhythm.into(),
+            pitch: pitch.into(),
+            lift: "empty".into(),
+            articulation: "empty".into(),
+            slur: "empty".into(),
+            position: pos.into(),
+        };
+        let mk_flat = |rhythm: &str, pitch: &str, pos: &str| EncodedSymbol {
+            rhythm: rhythm.into(),
+            pitch: pitch.into(),
+            lift: "flat".into(),
+            articulation: "empty".into(),
+            slur: "empty".into(),
+            position: pos.into(),
+        };
+        // 2/4 grand-staff score (16 divisions => bar = 8 ticks)
+        // Measure 1: clean 2/4 so meter inference selects 2/4
+        // Measure 2: RH Voice 1 (upper) misread as 3 quarters + 1 eighth (14 ticks, excess = 6)
+        //            RH Voice 2 (upper2) eight 16ths (8 ticks = exact 1 bar)
+        //            LH (lower) half note (8 ticks = exact 1 bar)
+        let syms = vec![
+            mk("clef_G2", "nonote", "upper"),
+            mk("clef_F4", "nonote", "lower"),
+            mk("timeSignature/4", "nonote", "upper"),
+            // Measure 1 (clean 2/4)
+            mk("note_4", "C5", "upper"),
+            mk("chord", "nonote", "nonote"),
+            mk("note_2", "C3", "lower"),
+            mk("note_4", "D5", "upper"),
+            mk("barline", "nonote", "nonote"),
+            // Measure 2 — Beat 1
+            mk_flat("note_4", "E5", "upper"),
+            mk("chord", "nonote", "nonote"),
+            mk_flat("note_16", "A3", "upper2"),
+            mk("chord", "nonote", "nonote"),
+            mk_flat("note_2", "A2", "lower"),
+            mk("note_16", "C4", "upper2"),
+            mk("note_4", "D5", "upper"),
+            mk("chord", "nonote", "nonote"),
+            mk_flat("note_16", "E4", "upper2"),
+            mk("note_16", "C4", "upper2"),
+            // Measure 2 — Beat 2
+            mk("note_4", "C5", "upper"),
+            mk("chord", "nonote", "nonote"),
+            mk_flat("note_16", "A3", "upper2"),
+            mk("note_16", "C4", "upper2"),
+            mk_flat("note_8", "B4", "upper"),
+            mk("chord", "nonote", "nonote"),
+            mk_flat("note_16", "E4", "upper2"),
+            mk("note_16", "C4", "upper2"),
+            mk("barline", "nonote", "nonote"),
+        ];
+        let xml = super::musicxml::generate_musicxml(&syms, "Polyphonic RH Multi-Note Halving");
+        let measure_count = xml.matches("<measure number=").count();
+        assert_eq!(
+            measure_count, 2,
+            "Measure with misread quarters over valid 1-bar concurrent voices must stay 1 measure (total 2, got {measure_count}):\n{xml}"
+        );
+        let m2 = xml
+            .split("<measure number=\"2\">")
+            .nth(1)
+            .and_then(|s| s.split("</measure>").next())
+            .unwrap_or("");
+        assert!(
+            !m2.contains("<type>quarter</type>"),
+            "All 3 misread quarters in Measure 2 RH Voice 1 must be halved to eighths:\n{m2}"
+        );
+        assert_eq!(
+            m2.matches("<type>eighth</type>").count(),
+            4,
+            "Expected 4 eighth notes in Measure 2 RH Voice 1:\n{m2}"
+        );
+        assert_eq!(
+            m2.matches("<type>16th</type>").count(),
+            8,
+            "Expected 8 sixteenth notes in Measure 2 RH Voice 2:\n{m2}"
+        );
+        assert!(
+            !m2.contains("<rest"),
+            "No phantom rests should be emitted in Measure 2:\n{m2}"
+        );
+    }
+
+    #[test]
     fn generates_synchronized_multipart_vocal_and_piano_musicxml() {
         let mk = |rhythm: &str, pitch: &str, pos: &str| EncodedSymbol {
             rhythm: rhythm.into(),

@@ -1303,8 +1303,14 @@ fn finalize_measure(
             by_staff_tmp.entry(e.staff).or_default().push(e);
         }
         let mut max_real_dur: i64 = 0;
+        let mut total_tracks: usize = 0;
+        let mut has_single_bar_track = false;
+        let mut staff_max_durs: Vec<i64> = Vec::new();
+        let min_single = (expected_ticks * 3) / 4;
+        let max_single = expected_ticks + (expected_ticks / 4);
         for mut st_evs in by_staff_tmp.into_values() {
             st_evs.sort_by_key(|e| (e.start, std::cmp::Reverse(e.dur)));
+            let mut track_starts: Vec<i64> = Vec::new();
             let mut track_ends: Vec<i64> = Vec::new();
             let mut track_durs: Vec<i64> = Vec::new();
             for e in st_evs {
@@ -1312,13 +1318,39 @@ fn finalize_measure(
                     track_ends[ti] = e.start + e.dur;
                     track_durs[ti] += e.dur;
                 } else {
+                    track_starts.push(e.start);
                     track_ends.push(e.start + e.dur);
                     track_durs.push(e.dur);
                 }
             }
+            total_tracks += track_durs.len();
+            for ((&t_start, &t_end), &t_dur) in track_starts
+                .iter()
+                .zip(track_ends.iter())
+                .zip(track_durs.iter())
+            {
+                if t_start <= expected_ticks / 4
+                    && t_dur >= min_single
+                    && t_dur <= max_single
+                    && t_end <= max_single
+                {
+                    has_single_bar_track = true;
+                }
+            }
             if let Some(&m) = track_durs.iter().max() {
                 max_real_dur = max_real_dur.max(m);
+                staff_max_durs.push(m);
             }
+        }
+        let has_single_bar_concurrent_track = (total_tracks >= 2 && has_single_bar_track)
+            || (staff_max_durs.len() >= 2
+                && staff_max_durs
+                    .iter()
+                    .any(|&d| d >= min_single && d <= max_single));
+        if has_single_bar_concurrent_track
+            && max_real_dur <= expected_ticks * 2 + (expected_ticks / 4)
+        {
+            break;
         }
         if max_end <= expected_ticks + (expected_ticks / 3)
             || max_real_dur <= expected_ticks + (expected_ticks / 3)
@@ -1783,17 +1815,23 @@ fn repair_overfull_voice(
 
     // Pass 1: Remove a single spurious dot whose extra length exactly matches `excess`
     // (a dotted note's total duration is 3x the dot's value, so dot_ticks == dur / 3)
-    for ev in events.iter_mut().rev() {
+    for idx in (0..events.len()).rev() {
         if excess <= 0 {
             break;
         }
-        let has_dot = ev.notes.first().map(|n| n.dots > 0).unwrap_or(false);
-        if has_dot && ev.dur % 3 == 0 && ev.dur / 3 == excess {
-            let new_dur = ev.dur - excess;
-            ev.dur = new_dur;
-            for n in &mut ev.notes {
+        let (has_dot, dur) = {
+            let ev = &events[idx];
+            (ev.notes.first().map(|n| n.dots > 0).unwrap_or(false), ev.dur)
+        };
+        if has_dot && dur % 3 == 0 && dur / 3 == excess {
+            let new_dur = dur - excess;
+            events[idx].dur = new_dur;
+            for n in &mut events[idx].notes {
                 n.dots = n.dots.saturating_sub(1);
                 n.duration = Some(new_dur);
+            }
+            for ev in &mut events[idx + 1..] {
+                ev.start = ev.start.saturating_sub(excess);
             }
             excess = 0;
             break;
@@ -1803,21 +1841,78 @@ fn repair_overfull_voice(
     // Pass 2: Halve a single note whose half-duration exactly matches `excess`
     // (e.g. an 8th misread as quarter, or quarter misread as half)
     if excess > 0 {
-        for ev in events.iter_mut().rev() {
-            if ev.dur % 2 == 0 && ev.dur / 2 == excess && ev.dur >= 2 {
-                let is_undotted = ev.notes.first().map(|n| n.dots == 0).unwrap_or(false);
-                if is_undotted {
-                    let new_dur = ev.dur / 2;
-                    ev.dur = new_dur;
-                    for n in &mut ev.notes {
+        for idx in (0..events.len()).rev() {
+            let (dur, is_undotted) = {
+                let ev = &events[idx];
+                (ev.dur, ev.notes.first().map(|n| n.dots == 0).unwrap_or(false))
+            };
+            if dur % 2 == 0 && dur / 2 == excess && dur >= 2 && is_undotted {
+                let new_dur = dur / 2;
+                let delta = dur - new_dur;
+                events[idx].dur = new_dur;
+                for n in &mut events[idx].notes {
+                    n.duration = Some(new_dur);
+                    if let Some(nt) = n.note_type {
+                        n.note_type = Some(halve_note_type(nt));
+                    }
+                }
+                for ev in &mut events[idx + 1..] {
+                    ev.start = ev.start.saturating_sub(delta);
+                }
+                excess = 0;
+                break;
+            }
+        }
+    }
+
+    // Pass 2b: Multi-note halving for missed beams (e.g. 3 quarters + 1 eighth over 16ths in 2/4
+    // => excess = 6, halve all 3 quarters to eighths so the bar becomes 4 eighths cleanly)
+    if excess > 0 {
+        let mut candidate_durs: Vec<i64> = events
+            .iter()
+            .filter(|ev| {
+                ev.dur >= 2
+                    && ev.dur % 2 == 0
+                    && ev.notes.first().map(|n| n.dots == 0).unwrap_or(false)
+            })
+            .map(|ev| ev.dur)
+            .collect();
+        candidate_durs.sort_unstable_by(|a, b| b.cmp(a));
+        candidate_durs.dedup();
+
+        for dur in candidate_durs {
+            let step = dur / 2;
+            if excess % step != 0 {
+                continue;
+            }
+            let needed = (excess / step) as usize;
+            if needed < 2 {
+                continue;
+            }
+            let matching_indices: Vec<usize> = events
+                .iter()
+                .enumerate()
+                .filter(|(_, ev)| {
+                    ev.dur == dur && ev.notes.first().map(|n| n.dots == 0).unwrap_or(false)
+                })
+                .map(|(idx, _)| idx)
+                .collect();
+            if matching_indices.len() >= needed {
+                for &idx in &matching_indices[..needed] {
+                    let new_dur = dur / 2;
+                    events[idx].dur = new_dur;
+                    for n in &mut events[idx].notes {
                         n.duration = Some(new_dur);
                         if let Some(nt) = n.note_type {
                             n.note_type = Some(halve_note_type(nt));
                         }
                     }
-                    excess = 0;
-                    break;
+                    for ev in &mut events[idx + 1..] {
+                        ev.start = ev.start.saturating_sub(step);
+                    }
                 }
+                excess = 0;
+                break;
             }
         }
     }
