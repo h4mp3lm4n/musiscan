@@ -275,7 +275,7 @@ const INSTRUMENT_GROUPS: { group: string; items: { id: InstrumentId; label: stri
   },
 ];
 
-const ZOOM_PRESETS = [0.4, 0.55, 0.72, 0.9, 1.1, 1.35, 1.7, 2.1, 2.6, 3.2];
+const ZOOM_PRESETS = [0.4, 0.55, 0.72, 0.9, 1.1, 1.35, 1.7, 2.1, 2.6, 3.2, 4.0, 5.0];
 
 const STAMP_PRESETS = ['p', 'mp', 'mf', 'f', '𝄐', '👓', "'", '∨', '∏', '1', '2', '3', '4', '5'];
 
@@ -1164,7 +1164,7 @@ export const ScorePreview: React.FC<ScorePreviewProps> = ({
     ref: scoreScrollRef,
     zoom,
     min: 0.4,
-    max: 3.2,
+    max: 5.0,
     enabled: displayMode !== 'scan' && drawTool === 'off',
     commitOnEnd: true,
     onLiveScale: setLiveScoreScale,
@@ -4008,7 +4008,7 @@ export const ScorePreview: React.FC<ScorePreviewProps> = ({
       setZoom(computeSmartZoom(w));
     } else {
       setZoomMode('manual');
-      setZoom(Math.max(0.4, Math.min(3.2, parseFloat(val))));
+      setZoom(Math.max(0.4, Math.min(5.0, parseFloat(val))));
     }
   };
 
@@ -4019,8 +4019,13 @@ export const ScorePreview: React.FC<ScorePreviewProps> = ({
     }
     setZoomMode('manual');
     setZoom((z) => {
-      const step = z >= 1.4 || (delta > 0 && z >= 1.35) ? Math.sign(delta) * 0.25 : delta;
-      return Math.max(0.4, Math.min(3.2, +(z + step).toFixed(2)));
+      const step =
+        z >= 3.0 || (delta > 0 && z >= 2.8)
+          ? Math.sign(delta) * 0.4
+          : z >= 1.4 || (delta > 0 && z >= 1.35)
+            ? Math.sign(delta) * 0.25
+            : delta;
+      return Math.max(0.4, Math.min(5.0, +(z + step).toFixed(2)));
     });
   };
 

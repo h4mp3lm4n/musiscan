@@ -39,8 +39,11 @@ import {
   insertBlankMeasureAfter,
   insertMultiMeasureHairpin,
   insertNoteSmart,
+  measureHasCustomBarline,
   pasteNoteClipIntoMeasure,
   pasteNoteClipWithTargets,
+  reduceBeamedNotesOneLevel,
+  setMeasureBarlineRepeat,
   setMeasureRehearsalMark,
   type ChordPlacementMode,
   type EditorAccidental,
@@ -226,7 +229,7 @@ function sameTarget(a: NoteTarget, b: NoteTarget): boolean {
 }
 
 const AUTO_SLOW_DELAY_MS = 2400;
-const MULTI_TOUCH_INK_ABORT_MS = 280;
+const MULTI_TOUCH_INK_ABORT_MS = 650;
 const MULTI_TOUCH_TAP_MAX_MS = 320;
 const MULTI_TOUCH_TAP_MAX_PX = 18;
 const MULTI_TOUCH_SWIPE_MIN_PX = 52;
@@ -550,6 +553,7 @@ export const ScoreEditorCanvasOverlay: React.FC<ScoreEditorCanvasOverlayProps> =
   // Multi-touch guard refs (shared across manual, select, and handwriting)
   const activePointersRef = useRef<Map<number, TrackedPointer>>(new Map());
   const multiTouchLockRef = useRef(false);
+  const lastMultiTouchEndRef = useRef(0);
   const multiTouchStateRef = useRef<{
     maxTouches: number;
     startTime: number;
@@ -617,9 +621,26 @@ export const ScoreEditorCanvasOverlay: React.FC<ScoreEditorCanvasOverlayProps> =
 
   useEffect(() => {
     const onResize = () => refreshGeometry();
+    const timerIds: number[] = [];
+    const onOrient = () => {
+      refreshGeometry();
+      timerIds.push(window.setTimeout(() => refreshGeometry(), 220));
+    };
     window.addEventListener('resize', onResize);
-    return () => window.removeEventListener('resize', onResize);
-  }, [refreshGeometry]);
+    window.addEventListener('orientationchange', onOrient);
+    let ro: ResizeObserver | null = null;
+    if (typeof ResizeObserver !== 'undefined') {
+      ro = new ResizeObserver(() => refreshGeometry());
+      if (containerRef.current) ro.observe(containerRef.current);
+      if (scrollContainerRef?.current) ro.observe(scrollContainerRef.current);
+    }
+    return () => {
+      timerIds.forEach((id) => window.clearTimeout(id));
+      window.removeEventListener('resize', onResize);
+      window.removeEventListener('orientationchange', onOrient);
+      ro?.disconnect();
+    };
+  }, [containerRef, refreshGeometry, scrollContainerRef]);
 
   // Capture an authentic 1:1 SVG clone of Measure 1's engraved clefs, brace, key & time signature
   // for the linear single-line editor view (fades to translucent opacity when scrolling past Measure 1).
@@ -778,13 +799,16 @@ export const ScoreEditorCanvasOverlay: React.FC<ScoreEditorCanvasOverlayProps> =
   // ---------- DIRECT HANDWRITING INK CANVAS (viewport-pinned + 120fps incremental) ----------
   const syncCanvasViewport = useCallback((): { left: number; top: number; w: number; h: number; dpr: number } => {
     const scroller = scrollContainerRef?.current;
+    const container = containerRef.current;
     const dpr = Math.min(2, window.devicePixelRatio || 1);
-    const maxW = Math.max(1, Math.round(overlaySize.w));
-    const maxH = Math.max(1, Math.round(overlaySize.h));
-    const rawW = scroller ? scroller.clientWidth || maxW : maxW;
-    const rawH = scroller ? scroller.clientHeight || maxH : maxH;
-    const vpW = Math.max(1, Math.min(2048, rawW, maxW || rawW));
-    const vpH = Math.max(1, Math.min(1600, rawH, maxH || rawH));
+    const liveScrollW = container ? container.scrollWidth || container.clientWidth || 0 : 0;
+    const liveScrollH = container ? container.scrollHeight || container.clientHeight || 0 : 0;
+    const rawW = scroller ? scroller.clientWidth || liveScrollW || overlaySize.w : liveScrollW || overlaySize.w;
+    const rawH = scroller ? scroller.clientHeight || liveScrollH || overlaySize.h : liveScrollH || overlaySize.h;
+    const maxW = Math.max(1, Math.round(Math.max(liveScrollW, overlaySize.w, rawW)));
+    const maxH = Math.max(1, Math.round(Math.max(liveScrollH, overlaySize.h, rawH)));
+    const vpW = Math.max(1, Math.min(2048, rawW || maxW, maxW));
+    const vpH = Math.max(1, Math.min(1600, rawH || maxH, maxH));
     const vpLeft = scroller ? Math.max(0, Math.min(Math.max(0, maxW - vpW), scroller.scrollLeft)) : 0;
     const vpTop = scroller ? Math.max(0, Math.min(Math.max(0, maxH - vpH), scroller.scrollTop)) : 0;
     viewportRef.current = { left: vpLeft, top: vpTop, w: vpW, h: vpH };
@@ -801,7 +825,7 @@ export const ScoreEditorCanvasOverlay: React.FC<ScoreEditorCanvasOverlayProps> =
       canvas.style.transform = `translate3d(${Math.round(vpLeft)}px, ${Math.round(vpTop)}px, 0)`;
     }
     return { left: vpLeft, top: vpTop, w: vpW, h: vpH, dpr };
-  }, [overlaySize.h, overlaySize.w, scrollContainerRef]);
+  }, [containerRef, overlaySize.h, overlaySize.w, scrollContainerRef]);
 
   const redrawInk = useCallback(() => {
     const canvas = inkCanvasRef.current;
@@ -955,7 +979,7 @@ export const ScoreEditorCanvasOverlay: React.FC<ScoreEditorCanvasOverlayProps> =
     if (mode === 'handwriting') {
       redrawInk();
     }
-  }, [mode, redrawInk]);
+  }, [mode, overlaySize.h, overlaySize.w, redrawInk, renderVersion, zoom]);
 
   const clearInk = useCallback(() => {
     if (inkTimerRef.current !== null) {
@@ -1054,10 +1078,14 @@ export const ScoreEditorCanvasOverlay: React.FC<ScoreEditorCanvasOverlayProps> =
     erasedTargetsRef.current.clear();
     setRailDimmed(false);
 
-    // Pop any handwriting stroke started within the last 280ms so pinch/scroll never commits stray ink
+    // Unconditionally pop the active in-progress stroke, then any trailing stroke started within MULTI_TOUCH_INK_ABORT_MS
     if (inkDrawingRef.current || inkStrokesRef.current.length > 0) {
       const now = Date.now();
       let popped = false;
+      if (inkDrawingRef.current && inkStrokesRef.current.length > 0) {
+        inkStrokesRef.current.pop();
+        popped = true;
+      }
       while (inkStrokesRef.current.length > 0) {
         const lastStroke = inkStrokesRef.current[inkStrokesRef.current.length - 1];
         const startedAt = lastStroke[0]?.t ?? 0;
@@ -1123,6 +1151,34 @@ export const ScoreEditorCanvasOverlay: React.FC<ScoreEditorCanvasOverlayProps> =
     };
   }, [resetMultiTouchState]);
 
+  // Native capture-phase touch guard: immediately cancels & ignores ink/pen input the instant 2+ fingers touch down
+  useEffect(() => {
+    const target = scrollContainerRef?.current ?? overlayRef.current;
+    if (!target) return;
+    const onTouchStartCapture = (e: TouchEvent) => {
+      if (e.touches.length >= 2) {
+        multiTouchLockRef.current = true;
+        touchPanRef.current = null;
+        abortActiveSingleTouch();
+      }
+    };
+    const onTouchEndCapture = (e: TouchEvent) => {
+      if (e.touches.length === 0 && multiTouchLockRef.current) {
+        lastMultiTouchEndRef.current = Date.now();
+        multiTouchLockRef.current = false;
+        activePointersRef.current.clear();
+      }
+    };
+    target.addEventListener('touchstart', onTouchStartCapture, { capture: true, passive: true });
+    target.addEventListener('touchend', onTouchEndCapture, { capture: true, passive: true });
+    target.addEventListener('touchcancel', onTouchEndCapture, { capture: true, passive: true });
+    return () => {
+      target.removeEventListener('touchstart', onTouchStartCapture, { capture: true });
+      target.removeEventListener('touchend', onTouchEndCapture, { capture: true });
+      target.removeEventListener('touchcancel', onTouchEndCapture, { capture: true });
+    };
+  }, [abortActiveSingleTouch, scrollContainerRef]);
+
   const registerPointerType = useCallback((e: React.PointerEvent) => {
     if (e.pointerType === 'pen' && !hasHardwarePen) {
       setHasHardwarePen(true);
@@ -1145,8 +1201,24 @@ export const ScoreEditorCanvasOverlay: React.FC<ScoreEditorCanvasOverlayProps> =
           map.delete(pid);
         }
       }
-      if (map.size < 2 && multiTouchLockRef.current) {
-        multiTouchLockRef.current = false;
+
+      if (multiTouchLockRef.current) {
+        map.set(e.pointerId, {
+          startX: e.clientX,
+          startY: e.clientY,
+          x: e.clientX,
+          y: e.clientY,
+          t: now,
+        });
+        multiTouchStateRef.current.maxTouches = Math.max(
+          multiTouchStateRef.current.maxTouches,
+          map.size
+        );
+        return true;
+      }
+
+      if (e.pointerType !== 'pen' && now - lastMultiTouchEndRef.current < 160) {
+        return true;
       }
 
       map.set(e.pointerId, {
@@ -1297,6 +1369,9 @@ export const ScoreEditorCanvasOverlay: React.FC<ScoreEditorCanvasOverlayProps> =
         const scrolledX = mt.scrolledX;
         const scrolledY = mt.scrolledY;
 
+        if (wasLocked) {
+          lastMultiTouchEndRef.current = Date.now();
+        }
         multiTouchLockRef.current = false;
         mt.maxTouches = 0;
         mt.startTime = 0;
@@ -1849,7 +1924,12 @@ export const ScoreEditorCanvasOverlay: React.FC<ScoreEditorCanvasOverlayProps> =
         const xmlBefore = nextXml;
         if (act.kind === 'delete') {
           if (act.targets.length > 0) {
-            nextXml = batchDeleteNotes(nextXml, act.targets);
+            nextXml =
+              act.modifier === 'dot' || act.modifier === 'accidental' || act.modifier === 'beam'
+                ? act.modifier === 'beam'
+                  ? reduceBeamedNotesOneLevel(nextXml, act.targets)
+                  : eraseNoteModifier(nextXml, act.targets[0], act.modifier)
+                : batchDeleteNotes(nextXml, act.targets);
             if (nextXml !== xmlBefore) {
               changed = true;
               stepXmls.push(nextXml);
@@ -2282,6 +2362,37 @@ export const ScoreEditorCanvasOverlay: React.FC<ScoreEditorCanvasOverlayProps> =
     [eraserActive]
   );
 
+  const findCustomBarlineAtPoint = useCallback(
+    (x: number, y: number): number | null => {
+      if (!geom || !xml) return null;
+      for (const m of geom.measures) {
+        const tolX = Math.max(18, m.lineSpacing * 1.9);
+        const minY = m.staffTopY - m.lineSpacing;
+        const maxY = m.staffBottomY + m.lineSpacing;
+        if (y < minY || y > maxY) continue;
+        const nearRight = Math.abs(x - (m.x + m.width)) <= tolX;
+        const nearLeft = Math.abs(x - m.x) <= tolX;
+        if ((nearRight || nearLeft) && measureHasCustomBarline(xml, m.measureNumber)) {
+          return m.measureNumber;
+        }
+      }
+      return null;
+    },
+    [geom, xml]
+  );
+
+  const isEraserHitDeletable = useCallback(
+    (hit: RenderedNoteHit): boolean => {
+      if (!hit.isRest) return true;
+      const ms = geom?.measures.find(
+        (m) => m.measureNumber === hit.measureNumber && m.staff === hit.staff
+      );
+      if (ms && ms.notes.length === 1 && ms.notes[0].isRest) return false;
+      return true;
+    },
+    [geom]
+  );
+
   const handleInkDown = (e: React.PointerEvent<HTMLCanvasElement>) => {
     if (e.button !== 0 && e.button !== 5 && e.pointerType === 'mouse') return;
     e.preventDefault();
@@ -2314,7 +2425,7 @@ export const ScoreEditorCanvasOverlay: React.FC<ScoreEditorCanvasOverlayProps> =
       erasedTargetsRef.current.clear();
       if (geom) {
         const hit = findNearestNoteHit(geom, pt.x, pt.y, 18);
-        if (hit) {
+        if (hit && isEraserHitDeletable(hit)) {
           erasedTargetsRef.current.set(`${hit.measureNumber}:${hit.noteIndex}`, {
             measureNumber: hit.measureNumber,
             noteIndex: hit.noteIndex,
@@ -2459,7 +2570,7 @@ export const ScoreEditorCanvasOverlay: React.FC<ScoreEditorCanvasOverlayProps> =
       }
       if (geom) {
         const hit = findNearestNoteHit(geom, pt.x, pt.y, 18);
-        if (hit) {
+        if (hit && isEraserHitDeletable(hit)) {
           erasedTargetsRef.current.set(`${hit.measureNumber}:${hit.noteIndex}`, {
             measureNumber: hit.measureNumber,
             noteIndex: hit.noteIndex,
@@ -2525,6 +2636,7 @@ export const ScoreEditorCanvasOverlay: React.FC<ScoreEditorCanvasOverlayProps> =
       erasingNowRef.current = false;
       const startPt = eraserStartPtRef.current;
       const moved = eraserMovedRef.current;
+      const trail = eraserTrailRef.current.slice();
       const collected = Array.from(erasedTargetsRef.current.values());
       eraserTrailRef.current = [];
       erasedTargetsRef.current.clear();
@@ -2576,6 +2688,22 @@ export const ScoreEditorCanvasOverlay: React.FC<ScoreEditorCanvasOverlayProps> =
           onActiveMeasureChange?.(collected[0].measureNumber);
           onApplyXml(nextXml, { measureNumber: collected[0].measureNumber });
           showToast(collected.length > 1 ? `Gelöscht (${collected.length})` : 'Gelöscht', true);
+        }
+        return;
+      }
+
+      // Check double/final/repeat/volta barline erase along the tap or drag trail
+      const probePts = startPt ? [startPt, ...trail.filter((_, idx) => idx % 3 === 0)] : trail;
+      for (const p of probePts) {
+        const barMeasure = findCustomBarlineAtPoint(p.x, p.y);
+        if (barMeasure !== null) {
+          const nextXml = setMeasureBarlineRepeat(xml, barMeasure, 'clear');
+          if (nextXml !== xml) {
+            onActiveMeasureChange?.(barMeasure);
+            onApplyXml(nextXml, { measureNumber: barMeasure });
+            showToast('Taktstrich zurückgesetzt', true);
+            return;
+          }
         }
       }
       return;
@@ -2743,7 +2871,36 @@ export const ScoreEditorCanvasOverlay: React.FC<ScoreEditorCanvasOverlayProps> =
         }
       }
 
-      // 2d) Instant scribble-delete over existing rendered notes / dots / accidentals
+      // 2c-bis) Check double / final / repeat / volta barline scribble-delete
+      if (scrib) {
+        const barMeasure =
+          findCustomBarlineAtPoint(scrib.cx, scrib.cy) ??
+          findCustomBarlineAtPoint(scrib.minX, scrib.cy) ??
+          findCustomBarlineAtPoint(scrib.maxX, scrib.cy);
+        if (barMeasure !== null) {
+          const nextXml = setMeasureBarlineRepeat(xml, barMeasure, 'clear');
+          if (nextXml !== xml) {
+            inkStrokesRef.current.pop();
+            const remaining = inkStrokesRef.current.length;
+            setInkStrokeCount(remaining);
+            if (remaining === 0) {
+              inkMeasureRef.current = null;
+              inkStaffRef.current = null;
+              setActiveInkStaff(null);
+              setLivePreviewActions([]);
+            } else {
+              scheduleLivePreview();
+            }
+            redrawInk();
+            onActiveMeasureChange?.(barMeasure);
+            onApplyXml(nextXml, { measureNumber: barMeasure });
+            showToast('Taktstrich zurückgesetzt', true);
+            return;
+          }
+        }
+      }
+
+      // 2d) Instant scribble-delete over existing rendered notes / rests / beams / dots / accidentals
       const delAct = detectScribbleDeleteStroke(finishedStroke, geom);
       if (delAct && delAct.targets.length > 0) {
         inkStrokesRef.current.pop();
@@ -2759,14 +2916,37 @@ export const ScoreEditorCanvasOverlay: React.FC<ScoreEditorCanvasOverlayProps> =
         }
         redrawInk();
         const nextXml =
-          delAct.modifier === 'dot' || delAct.modifier === 'accidental'
-            ? eraseNoteModifier(xml, delAct.targets[0], delAct.modifier)
-            : batchDeleteNotes(xml, delAct.targets);
+          delAct.modifier === 'beam'
+            ? reduceBeamedNotesOneLevel(xml, delAct.targets)
+            : delAct.modifier === 'dot' || delAct.modifier === 'accidental'
+              ? eraseNoteModifier(xml, delAct.targets[0], delAct.modifier)
+              : batchDeleteNotes(xml, delAct.targets);
         if (nextXml !== xml) {
           onActiveMeasureChange?.(delAct.targets[0].measureNumber);
           onApplyXml(nextXml, { measureNumber: delAct.targets[0].measureNumber });
           showToast(delAct.label, true);
         }
+        return;
+      }
+
+      // 2e) Reject unambiguous zigzag scribbles that missed a symbol so they never turn into phantom quarter rests
+      if (
+        scrib &&
+        ((scrib.xRevs >= 3 && scrib.yRevs >= 2) || scrib.xRevs >= 4 || scrib.yRevs >= 4)
+      ) {
+        inkStrokesRef.current.pop();
+        const remaining = inkStrokesRef.current.length;
+        setInkStrokeCount(remaining);
+        if (remaining === 0) {
+          inkMeasureRef.current = null;
+          inkStaffRef.current = null;
+          setActiveInkStaff(null);
+          setLivePreviewActions([]);
+        } else {
+          scheduleLivePreview();
+        }
+        redrawInk();
+        showToast('Kein Symbol zum Löschen', false);
         return;
       }
 
@@ -2826,6 +3006,7 @@ export const ScoreEditorCanvasOverlay: React.FC<ScoreEditorCanvasOverlayProps> =
   };
 
   const handleInkCancel = (e: React.PointerEvent<HTMLDivElement | HTMLCanvasElement>) => {
+    abortActiveSingleTouch();
     trackPointerEnd(e, false);
     doubleTapGestureRef.current = null;
     penDragRef.current = null;

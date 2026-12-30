@@ -74,7 +74,7 @@ export interface DirectInkChordAction {
 export interface DirectInkDeleteAction {
   kind: 'delete';
   targets: NoteTarget[];
-  modifier?: 'dot' | 'accidental';
+  modifier?: 'dot' | 'accidental' | 'beam';
   x: number;
   y: number;
   confidence: number;
@@ -1001,9 +1001,23 @@ function boxesClose(a: StrokeMetrics, b: StrokeMetrics, hGap: number, vGap: numb
   return dx <= hGap && dy <= vGap;
 }
 
+function isScribbleGestureMetrics(
+  m: StrokeMetrics,
+  ls: number
+): { xRevs: number; yRevs: number } | null {
+  if (m.points.length < 6 || Math.max(m.width, m.height) < ls * 0.45) return null;
+  const revStep = Math.max(2.0, ls * 0.18);
+  const xRevs = countAxisReversals(m.points, 'x', revStep);
+  const yRevs = countAxisReversals(m.points, 'y', revStep);
+  const hasZigZag = xRevs >= 3 || yRevs >= 3 || (xRevs >= 2 && yRevs >= 2);
+  if (!hasZigZag) return null;
+  if (m.pathLen < Math.max(m.width, m.height) * 2.1) return null;
+  return { xRevs, yRevs };
+}
+
 /**
  * Checks whether a single ink stroke is a compact/fast scratch-out scribble gesture.
- * Shared across note, dot, accidental, dynamic, hairpin, chord, and form-marker deletion.
+ * Shared across note, rest, beam, dot, accidental, dynamic, hairpin, chord, barline, and form-marker deletion.
  */
 export function isQuickScribbleStroke(
   stroke: InkStroke,
@@ -1018,6 +1032,8 @@ export function isQuickScribbleStroke(
   width: number;
   height: number;
   ls: number;
+  xRevs: number;
+  yRevs: number;
   measure: MeasureStaffGeometry | null;
 } | null {
   if (!stroke || stroke.length < 6 || !geom.measures.length) return null;
@@ -1025,13 +1041,8 @@ export function isQuickScribbleStroke(
   const m = analyzeStroke(stroke, 0, avgLs);
   const measure = findMeasureForPoint(geom, m.cx, m.cy);
   const ls = measure?.lineSpacing ?? avgLs;
-  const xRevs = countAxisReversals(m.points, 'x', Math.max(2.2, ls * 0.2));
-  const yRevs = countAxisReversals(m.points, 'y', Math.max(2.2, ls * 0.2));
-  if (
-    (xRevs >= 3 || yRevs >= 3) &&
-    Math.max(m.width, m.height) >= ls * 0.5 &&
-    m.pathLen >= (m.width + m.height) * 1.95
-  ) {
+  const scrib = isScribbleGestureMetrics(m, ls);
+  if (scrib) {
     return {
       cx: m.cx,
       cy: m.cy,
@@ -1042,6 +1053,8 @@ export function isQuickScribbleStroke(
       width: m.width,
       height: m.height,
       ls,
+      xRevs: scrib.xRevs,
+      yRevs: scrib.yRevs,
       measure,
     };
   }
@@ -1151,73 +1164,123 @@ function detectScribbleDeleteFromMetrics(
 ): DirectInkDeleteAction | null {
   const measure = findMeasureForPoint(geom, m.cx, m.cy);
   const ls = measure?.lineSpacing ?? avgLs;
-  const xRevs = countAxisReversals(m.points, 'x', Math.max(2.2, ls * 0.2));
-  const yRevs = countAxisReversals(m.points, 'y', Math.max(2.2, ls * 0.2));
-  if (
-    (xRevs >= 3 || yRevs >= 3) &&
-    Math.max(m.width, m.height) >= ls * 0.5 &&
-    m.pathLen >= (m.width + m.height) * 1.95 &&
-    m.points.length >= 6
-  ) {
-    // Priority 1: small scribble over an augmentation dot right of an existing pitched note
-    if (measure && m.width <= ls * 1.55 && m.height <= ls * 1.45) {
+  if (!isScribbleGestureMetrics(m, ls)) {
+    return null;
+  }
+
+  // Priority 1: small scribble over an augmentation dot right of an existing pitched note
+  if (measure && m.width <= ls * 1.65 && m.height <= ls * 1.55) {
+    for (const h of measure.notes) {
+      if (h.isRest) continue;
+      const dx = m.cx - h.x;
+      const dy = Math.abs(m.cy - h.y);
+      if (dx >= ls * 0.3 && dx <= ls * 2.2 && dy <= ls * 1.2) {
+        return {
+          kind: 'delete',
+          modifier: 'dot',
+          targets: [{ measureNumber: h.measureNumber, noteIndex: h.chordRootNoteIndex ?? h.noteIndex }],
+          x: m.cx,
+          y: m.cy,
+          confidence: 0.9,
+          label: 'Punktierung gelöscht',
+        };
+      }
+    }
+  }
+
+  // Priority 2: small scribble over an accidental left of an existing pitched note
+  if (measure && m.width <= ls * 1.85 && m.height <= ls * 2.3) {
+    for (const h of measure.notes) {
+      if (h.isRest) continue;
+      const dx = h.x - m.cx;
+      const dy = Math.abs(m.cy - h.y);
+      if (dx >= ls * 0.35 && dx <= ls * 2.35 && dy <= ls * 1.35) {
+        return {
+          kind: 'delete',
+          modifier: 'accidental',
+          targets: [{ measureNumber: h.measureNumber, noteIndex: h.noteIndex }],
+          x: m.cx,
+          y: m.cy,
+          confidence: 0.9,
+          label: 'Vorzeichen gelöscht',
+        };
+      }
+    }
+  }
+
+  // Priority 2b: compact scribble in the stem/beam zone above or below beamed/flagged note(s)
+  // (reduces 64th->32nd->16th->8th->quarter without deleting the notehead itself)
+  if (measure && m.height <= ls * 1.95) {
+    const noteheadHits = findOverlappingNotes(geom, m, Math.max(4, ls * 0.35));
+    const hitsAnyNotehead = noteheadHits.some((h) => !h.isRest);
+    if (!hitsAnyNotehead) {
+      const beamDurations = new Set<EditorDuration>(['eighth', '16th', '32nd', '64th']);
+      const beamTargets = new Map<string, NoteTarget>();
       for (const h of measure.notes) {
-        if (h.isRest) continue;
-        const dx = m.cx - h.x;
-        const dy = Math.abs(m.cy - h.y);
-        if (dx >= ls * 0.35 && dx <= ls * 2.15 && dy <= ls * 1.15) {
-          return {
-            kind: 'delete',
-            modifier: 'dot',
-            targets: [{ measureNumber: h.measureNumber, noteIndex: h.chordRootNoteIndex ?? h.noteIndex }],
-            x: m.cx,
-            y: m.cy,
-            confidence: 0.9,
-            label: 'Punktierung gelöscht',
-          };
+        if (h.isRest || !beamDurations.has(h.durationType)) continue;
+        const absDy = Math.abs(m.cy - h.y);
+        if (
+          absDy >= ls * 1.35 &&
+          absDy <= ls * 5.0 &&
+          h.x >= m.minX - ls * 0.85 &&
+          h.x <= m.maxX + ls * 0.85
+        ) {
+          beamTargets.set(`${h.measureNumber}:${h.noteIndex}`, {
+            measureNumber: h.measureNumber,
+            noteIndex: h.noteIndex,
+          });
         }
       }
-    }
-
-    // Priority 2: small scribble over an accidental left of an existing pitched note
-    if (measure && m.width <= ls * 1.85 && m.height <= ls * 2.3) {
-      for (const h of measure.notes) {
-        if (h.isRest) continue;
-        const dx = h.x - m.cx;
-        const dy = Math.abs(m.cy - h.y);
-        if (dx >= ls * 0.35 && dx <= ls * 2.35 && dy <= ls * 1.35) {
-          return {
-            kind: 'delete',
-            modifier: 'accidental',
-            targets: [{ measureNumber: h.measureNumber, noteIndex: h.noteIndex }],
-            x: m.cx,
-            y: m.cy,
-            confidence: 0.9,
-            label: 'Vorzeichen gelöscht',
-          };
-        }
+      if (beamTargets.size > 0) {
+        return {
+          kind: 'delete',
+          modifier: 'beam',
+          targets: Array.from(beamTargets.values()),
+          x: m.cx,
+          y: m.cy,
+          confidence: 0.89,
+          label: 'Balken reduziert',
+        };
       }
     }
+  }
 
-    // Priority 3: whole-note scribble delete (still ignores empty-measure rests)
-    const hits = findOverlappingNotes(geom, m, Math.max(5, ls * 0.5)).filter((h) => !h.isRest);
-    if (hits.length > 0) {
-      const dedupTargets = new Map<string, NoteTarget>();
-      for (const h of hits) {
-        dedupTargets.set(`${h.measureNumber}:${h.noteIndex}`, {
-          measureNumber: h.measureNumber,
-          noteIndex: h.noteIndex,
-        });
-      }
-      return {
-        kind: 'delete',
-        targets: Array.from(dedupTargets.values()),
-        x: m.cx,
-        y: m.cy,
-        confidence: 0.92,
-        label: dedupTargets.size > 1 ? `Löschen (${dedupTargets.size})` : 'Löschen',
-      };
+  // Priority 3: whole-note OR explicit rest scribble delete
+  // (prefer pitched notes if overlapped; skip only a single empty-measure placeholder rest)
+  const rawHits = findOverlappingNotes(geom, m, Math.max(6, ls * 0.55));
+  const pitchedHits = rawHits.filter((h) => !h.isRest);
+  const deletableRestHits = rawHits.filter((h) => {
+    if (!h.isRest) return false;
+    const ms = geom.measures.find(
+      (gm) => gm.measureNumber === h.measureNumber && gm.staff === h.staff
+    );
+    if (ms && ms.notes.length === 1 && ms.notes[0].isRest) return false;
+    return true;
+  });
+  const hits = pitchedHits.length > 0 ? pitchedHits : deletableRestHits;
+  if (hits.length > 0) {
+    const dedupTargets = new Map<string, NoteTarget>();
+    for (const h of hits) {
+      dedupTargets.set(`${h.measureNumber}:${h.noteIndex}`, {
+        measureNumber: h.measureNumber,
+        noteIndex: h.noteIndex,
+      });
     }
+    const deletingRests = pitchedHits.length === 0;
+    return {
+      kind: 'delete',
+      targets: Array.from(dedupTargets.values()),
+      x: m.cx,
+      y: m.cy,
+      confidence: 0.92,
+      label: deletingRests
+        ? dedupTargets.size > 1
+          ? `Pausen gelöscht (${dedupTargets.size})`
+          : 'Pause gelöscht'
+        : dedupTargets.size > 1
+          ? `Löschen (${dedupTargets.size})`
+          : 'Löschen',
+    };
   }
   return null;
 }
@@ -2260,7 +2323,24 @@ export function recognizeDirectInk(
       const restPred = classifyHomusCluster(cluster.map((s) => s.points));
       if (restPred && restPred.confidence >= 0.72) {
         let restDur: EditorDuration | null = null;
-        if (restPred.label === 'Quarter-Rest') restDur = 'quarter';
+        if (restPred.label === 'Quarter-Rest') {
+          const rejectQuarterRest =
+            cluster.length === 1 &&
+            (() => {
+              const s0 = cluster[0];
+              const sc = isScribbleGestureMetrics(s0, ls);
+              const revStep = Math.max(2.0, ls * 0.18);
+              const xRevs = countAxisReversals(s0.points, 'x', revStep);
+              const yRevs = countAxisReversals(s0.points, 'y', revStep);
+              return (
+                !!sc ||
+                yRevs >= 2 ||
+                xRevs >= 4 ||
+                s0.pathLen >= Math.max(s0.width, s0.height) * 2.5
+              );
+            })();
+          if (!rejectQuarterRest) restDur = 'quarter';
+        }
         else if (restPred.label === 'Eighth-Rest') restDur = 'eighth';
         else if (restPred.label === 'Sixteenth-Rest') restDur = '16th';
         else if (restPred.label === 'Thirty-Two-Rest') restDur = '32nd';
@@ -2333,13 +2413,20 @@ export function recognizeDirectInk(
         }
       }
 
-      // Quarter rest: tall vertical zig-zag / squiggle
-      const xRevs = countAxisReversals(s.points, 'x', Math.max(2.5, ls * 0.22));
+      // Quarter rest: tall narrow vertical zig-zag drawn top-to-bottom (never matches back-and-forth scribbles)
+      const qRevStep = Math.max(2.5, ls * 0.22);
+      const xRevs = countAxisReversals(s.points, 'x', qRevStep);
+      const yRevs = countAxisReversals(s.points, 'y', qRevStep);
       if (
-        s.height >= ls * 1.55 &&
-        s.width <= s.height * 0.95 &&
+        !isScribbleGestureMetrics(s, ls) &&
+        s.height >= ls * 1.75 &&
+        s.width <= s.height * 0.78 &&
+        s.end.y > s.start.y + s.height * 0.35 &&
+        yRevs <= 1 &&
         xRevs >= 2 &&
-        s.pathLen >= s.height * 1.32
+        xRevs <= 3 &&
+        s.pathLen >= s.height * 1.32 &&
+        s.pathLen <= s.height * 2.55
       ) {
         const placement = resolvePointerPlacement(geom, s.cx, s.cy, 'single', true);
         if (placement) {

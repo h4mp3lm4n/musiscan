@@ -2527,6 +2527,15 @@ export function setMeasureBarlineRepeat(
   return serializeXmlDoc(doc);
 }
 
+/** Returns true if the target measure currently carries any explicit `<barline>` element (double, final, repeat, volta). */
+export function measureHasCustomBarline(xml: string, measureNumber: number): boolean {
+  const doc = parseXmlDoc(xml);
+  if (!doc) return false;
+  const measureEl = findMeasureEl(doc, measureNumber);
+  if (!measureEl) return false;
+  return Array.from(measureEl.children).some((c) => c.tagName === 'barline');
+}
+
 /** Inserts a blank full-rest measure after `measureNumber` and renumbers subsequent measures. */
 export function insertBlankMeasureAfter(xml: string, measureNumber: number): string {
   const doc = parseXmlDoc(xml);
@@ -5182,13 +5191,51 @@ export function pasteNoteClipWithTargets(
  * Granularly removes only a note's augmentation dot(s) or explicit accidental (reverting alter
  * to the active key signature / measure context) without deleting the note itself.
  */
+/**
+ * Reduces each beamed/flagged note's duration by one beam level (64th->32nd, 32nd->16th, 16th->8th, 8th->quarter)
+ * while preserving pitch, dots, and accidentals.
+ */
+export function reduceBeamedNotesOneLevel(xml: string, targets: NoteTarget[]): string {
+  if (!targets.length) return xml;
+  const downgrade: Partial<Record<EditorDuration, EditorDuration>> = {
+    '64th': '32nd',
+    '32nd': '16th',
+    '16th': 'eighth',
+    eighth: 'quarter',
+  };
+  const byNextDur = new Map<EditorDuration, NoteTarget[]>();
+  const slotCache = new Map<number, MeasureNoteSlot[]>();
+  for (const tgt of targets) {
+    let slots = slotCache.get(tgt.measureNumber);
+    if (!slots) {
+      slots = getMeasureNoteSlots(xml, tgt.measureNumber);
+      slotCache.set(tgt.measureNumber, slots);
+    }
+    const sl = slots.find((s) => s.noteIndex === tgt.noteIndex);
+    if (!sl || sl.isRest) continue;
+    const nextDur = downgrade[sl.durationType];
+    if (!nextDur) continue;
+    const arr = byNextDur.get(nextDur) ?? [];
+    arr.push(tgt);
+    byNextDur.set(nextDur, arr);
+  }
+  let nextXml = xml;
+  for (const [nextDur, group] of byNextDur.entries()) {
+    nextXml = batchModifyNotes(nextXml, group, { durationType: nextDur });
+  }
+  return nextXml;
+}
+
 export function eraseNoteModifier(
   xml: string,
   target: NoteTarget,
-  modifier: 'dot' | 'accidental'
+  modifier: 'dot' | 'accidental' | 'beam'
 ): string {
   if (modifier === 'dot') {
     return batchModifyNotes(xml, [target], { dots: 0 });
+  }
+  if (modifier === 'beam') {
+    return reduceBeamedNotesOneLevel(xml, [target]);
   }
   return batchModifyNotes(xml, [target], { alter: null });
 }
